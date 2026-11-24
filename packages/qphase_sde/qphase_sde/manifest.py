@@ -29,6 +29,11 @@ from qphase.resources import (
 
 __all__ = ["MANIFEST"]
 
+#: Release version of this distribution. Python Semantic Release rewrites this
+#: literal (``version_variables`` in the root ``pyproject.toml``), so the
+#: manifest never has to be edited by hand.
+_PACKAGE_VERSION = "2.0.0"
+
 #: The SDE resource package manifest. Plugin-class namespaces mirror the
 #: entry-point namespaces declared in ``pyproject.toml``, plus overlay-only
 #: namespaces (``model``: concrete models ship as project-local or
@@ -37,7 +42,7 @@ __all__ = ["MANIFEST"]
 #: plugin-class protocols; concrete child plugins are registered separately.
 MANIFEST = ResourcePackageManifest(
     resource_id="sde",
-    package_version="2.0.0",
+    package_version=_PACKAGE_VERSION,
     engine=EngineDeclaration(
         entry_point="engine.sde",
         target="qphase_sde.engine:Engine",

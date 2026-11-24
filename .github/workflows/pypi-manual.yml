@@ -1,5 +1,14 @@
 name: Publish to PyPI (manual)
 
+# This workflow is the ONLY path to PyPI.  Python Semantic Release on the
+# stable branch (.github/workflows/release.yml) only writes versions, tags the
+# commit and creates the GitHub release; it never builds or uploads anything.
+#
+# Exactly three distributions are published here: qphase, qphase-sde and
+# qphase-viz.  qphase-cam is project-specific and is never published, and the
+# root qphase-workspace project is not a distribution at all, so both are
+# excluded from the checks below.
+
 on:
   workflow_dispatch:
     inputs:
@@ -7,6 +16,9 @@ on:
         description: "Git ref to publish (tag or branch)"
         required: true
         default: "stable"
+
+env:
+  PUBLISH_PACKAGES: "qphase qphase_sde qphase_viz"
 
 jobs:
   pypi-publish:
@@ -25,6 +37,64 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Fail before building anything if the release metadata has drifted.
+      - name: Verify release metadata
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          publish = os.environ["PUBLISH_PACKAGES"].split()
+          packages = pathlib.Path("packages")
+
+          # The package tree holds the three release packages plus CAM, and
+          # nothing else may become publishable by accident.
+          on_disk = sorted(
+              path.name
+              for path in packages.iterdir()
+              if (path / "pyproject.toml").is_file()
+          )
+          assert on_disk == sorted(publish + ["qphase_cam"]), on_disk
+
+          versions = {}
+          for package in publish:
+              pyproject = packages / package / "pyproject.toml"
+              project = tomllib.loads(pyproject.read_text("utf-8"))["project"]
+              versions[package] = project["version"]
+          assert len(set(versions.values())) == 1, versions
+          version = versions[publish[0]]
+          # Stable SemVer only: no prerelease, dev or local segment.
+          assert re.fullmatch(r"\d+\.\d+\.\d+", version), version
+          print(f"release version: {version}")
+
+          # Every hand-maintained version literal must match its pyproject.
+          declarations = {
+              "packages/qphase/qphase/__init__.py": ("__version__", "qphase"),
+              "packages/qphase_sde/qphase_sde/__init__.py": (
+                  "__version__",
+                  "qphase_sde",
+              ),
+              "packages/qphase_sde/qphase_sde/manifest.py": (
+                  "_PACKAGE_VERSION",
+                  "qphase_sde",
+              ),
+          }
+          for path, (name, package) in declarations.items():
+              tree = ast.parse(pathlib.Path(path).read_text("utf-8"))
+              declared = [
+                  node.value.value
+                  for node in tree.body
+                  if isinstance(node, ast.Assign)
+                  for target in node.targets
+                  if isinstance(target, ast.Name) and target.id == name
+              ]
+              assert declared == [versions[package]], (path, name, declared)
+          print("declared versions agree with pyproject.toml")
+          PY
+
       - name: Install build tools
         run: |
           python -m pip install --upgrade pip
@@ -32,11 +102,40 @@ jobs:
 
       - name: Build packages
         run: |
-          python -m build packages/qphase
-          python -m build packages/qphase_sde
-          python -m build packages/qphase_viz
+          for package in $PUBLISH_PACKAGES; do
+            python -m build --outdir dist "packages/$package"
+          done
+
+      # One wheel and one sdist per package, and no fourth distribution.
+      - name: Verify built distributions
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import tomllib
+
+          publish = os.environ["PUBLISH_PACKAGES"].split()
+          dist = pathlib.Path("dist")
+          names = sorted(
+              path.name
+              for path in dist.iterdir()
+              if path.suffix in {".whl", ".gz"}
+          )
+          built = set()
+          for package in publish:
+              pyproject = pathlib.Path("packages") / package / "pyproject.toml"
+              project = tomllib.loads(pyproject.read_text("utf-8"))["project"]
+              prefix = f"{project['name'].replace('-', '_')}-{project['version']}"
+              artifacts = [name for name in names if name.startswith(prefix)]
+              assert len(artifacts) == 2, artifacts
+              assert sum(name.endswith(".whl") for name in artifacts) == 1
+              assert sum(name.endswith(".tar.gz") for name in artifacts) == 1
+              built.update(artifacts)
+          assert set(names) == built, names
+          print(f"distributions: {sorted(built)}")
+          PY
 
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages_dir: packages/*/dist/
+          packages_dir: dist/

@@ -1,5 +1,11 @@
 name: Release
 
+# Version, tag and GitHub release for the three publishable packages
+# (qphase, qphase-sde, qphase-viz) on the stable branch.
+#
+# PyPI is NOT touched here: python-semantic-release runs with the default
+# ``build_command`` of none, so nothing is built, and uploading is done only by
+# the manually triggered .github/workflows/pypi-manual.yml.
 on:
   push:
     branches:
@@ -10,7 +16,6 @@ jobs:
     runs-on: ubuntu-latest
     concurrency: release
     permissions:
-      id-token: write
       contents: write
 
     steps:

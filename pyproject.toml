@@ -158,16 +158,25 @@ markers = [
 ]
 
 [tool.semantic_release]
+# Only the three PyPI distributions are versioned. The root workspace project
+# and qphase-cam are development-only and never released, so they are absent
+# from both lists below.
 version_toml = [
-    "pyproject.toml:project.version",
     "packages/qphase/pyproject.toml:project.version",
     "packages/qphase_sde/pyproject.toml:project.version",
     "packages/qphase_viz/pyproject.toml:project.version",
 ]
+# Version literals that a TOML rewrite cannot reach. The SDE manifest keeps
+# its copy in a private module constant so the pattern replace stays unambiguous.
+version_variables = [
+    "packages/qphase/qphase/__init__.py:__version__",
+    "packages/qphase_sde/qphase_sde/__init__.py:__version__",
+    "packages/qphase_sde/qphase_sde/manifest.py:_PACKAGE_VERSION",
+]
+# No build_command: semantic-release only commits the version, tags it and
+# creates the GitHub release. Building and uploading to PyPI is the job of
+# .github/workflows/pypi-manual.yml and of nothing else.
+
 [tool.semantic_release.branches.stable]
 match = "stable"
 prerelease = false
-
-upload_to_pypi = true
-upload_to_release = true
-build_command = "pip install build && python -m build"
