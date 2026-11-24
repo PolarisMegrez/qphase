@@ -32,6 +32,10 @@ jobs:
     name: Upload release to PyPI
     runs-on: ubuntu-latest
     permissions:
+      # Read-only repository access so actions/checkout can fetch the tag and
+      # full history this job verifies against; the token is also the OIDC
+      # credential for PyPI trusted publishing.
+      contents: read
       id-token: write
 
     steps:
