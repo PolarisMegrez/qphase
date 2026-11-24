@@ -37,7 +37,7 @@ __all__ = ["MANIFEST"]
 #: plugin-class protocols; concrete child plugins are registered separately.
 MANIFEST = ResourcePackageManifest(
     resource_id="sde",
-    package_version="2.0.0.dev0",
+    package_version="2.0.0",
     engine=EngineDeclaration(
         entry_point="engine.sde",
         target="qphase_sde.engine:Engine",
@@ -91,7 +91,9 @@ MANIFEST = ResourcePackageManifest(
         ),
         PluginClassDeclaration(
             namespace="coherence_frequency",
-            protocol=("qphase_sde.estimators.coherence_frequency.base:CoherenceFrequencyProtocol"),
+            protocol=(
+                "qphase_sde.estimators.coherence_frequency.base:CoherenceFrequencyProtocol"
+            ),
             description="Coherence-frequency estimators (short-delay, "
             "band-limited, finite-delay).",
         ),
@@ -167,7 +169,7 @@ MANIFEST = ResourcePackageManifest(
             required_for=["backend"],
         ),
     ],
-    compatibility=CompatibilityRange(qphase_core=">=2.0a0,<3.0"),
+    compatibility=CompatibilityRange(qphase_core=">=2.0.0,<3.0"),
     extra_assets=[
         ResourceAssetDeclaration(
             path="numerics",

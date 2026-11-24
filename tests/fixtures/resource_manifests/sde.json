@@ -102,7 +102,7 @@
     }
   ],
   "compatibility": {
-    "qphase_core": ">=2.0a0,<3.0"
+    "qphase_core": ">=2.0.0,<3.0"
   },
   "extra_assets": [
     {

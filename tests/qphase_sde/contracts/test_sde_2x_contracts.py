@@ -45,12 +45,29 @@ _ALLOWED_IMPORT_ROOTS = {
 def test_package_dependency_matches_resource_core_compatibility():
     pyproject = tomllib.loads((SDE_ROOT / "pyproject.toml").read_text("utf-8"))
     dependencies = pyproject["project"]["dependencies"]
-    assert "qphase>=2.0.0a0,<3.0" in dependencies
+    assert "qphase>=2.0.0,<3.0" in dependencies
     requirements = (SDE_ROOT / "requirements.txt").read_text("utf-8").splitlines()
-    assert "qphase>=2.0.0a0,<3.0" in requirements
+    assert "qphase>=2.0.0,<3.0" in requirements
     assert MANIFEST_FIXTURE.exists()
     fixture = json.loads(MANIFEST_FIXTURE.read_text("utf-8"))
-    assert fixture["compatibility"]["qphase_core"] == ">=2.0a0,<3.0"
+    assert fixture["compatibility"]["qphase_core"] == ">=2.0.0,<3.0"
+
+
+def test_version_and_core_range_agree_across_declarations():
+    """pyproject, ``__version__``, the manifest and metadata agree."""
+    from importlib.metadata import version as installed_version
+
+    import qphase_sde
+    from qphase_sde.manifest import MANIFEST
+
+    pyproject = tomllib.loads((SDE_ROOT / "pyproject.toml").read_text("utf-8"))
+    version = pyproject["project"]["version"]
+    assert version == "2.0.0"
+    assert qphase_sde.__version__ == version
+    assert MANIFEST.package_version == version
+    assert MANIFEST.compatibility.qphase_core == ">=2.0.0,<3.0"
+    # The installed metadata must agree too, or entry-point discovery is stale.
+    assert installed_version("qphase-sde") == version
 
 
 def test_sde_provenance_is_resource_versioned():

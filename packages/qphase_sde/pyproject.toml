@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qphase-sde"
-version = "2.0.0.dev0"
+version = "2.0.0"
 description = "Physics engine for QPhase: Stochastic Differential Equations in Phase Space"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -29,7 +29,7 @@ classifiers = [
 ]
 dependencies = [
   "numpy>=1.23",
-  "qphase>=2.0.0a0,<3.0",
+  "qphase>=2.0.0,<3.0",
   "pydantic>=2.4",
   "scipy>=1.10"
 ]
