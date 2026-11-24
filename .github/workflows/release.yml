@@ -3,9 +3,12 @@ name: Release
 # Version, tag and GitHub release for the three publishable packages
 # (qphase, qphase-sde, qphase-viz) on the stable branch.
 #
-# PyPI is NOT touched here: python-semantic-release runs with the default
-# ``build_command`` of none, so nothing is built, and uploading is done only by
-# the manually triggered .github/workflows/pypi-manual.yml.
+# This job builds no distributions and never touches PyPI: semantic-release's
+# ``build_command`` only refreshes ``uv.lock`` (``python -m pip install uv &&
+# uv lock``) so the release commit carries a lock whose workspace member
+# versions match the bump, and ``assets`` stages that lock into the commit.
+# Building and uploading is done only by the manually triggered
+# .github/workflows/pypi-manual.yml.
 #
 # Bootstrap vs. steady state.  Python Semantic Release derives the next version
 # from the newest ``vX.Y.Z`` tag plus the commits since that tag, so it can only
@@ -42,7 +45,6 @@ jobs:
           import pathlib
           import re
           import subprocess
-          import sys
           import tomllib
 
           PUBLISH = ("qphase", "qphase_sde", "qphase_viz")
@@ -87,7 +89,7 @@ jobs:
           if latest != f"v{version}":
               fail(
                   f"the packages declare {version} but the newest release tag is "
-                  f"{latest}. Tag the 2.0.0 release as v{version} by hand "
+                  f"{latest}. Tag the declared release as v{version} by hand "
                   "(GitHub release included) before relying on semantic-release, "
                   f"which would otherwise derive a version from {latest} + the "
                   "commits since then."

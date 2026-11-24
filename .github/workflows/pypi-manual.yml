@@ -9,7 +9,8 @@ name: Publish to PyPI (manual)
 # the GitHub release and dispatches this workflow with ``v2.0.0``.  Later
 # releases get their tag from semantic-release and are published the same way.
 # The metadata check rejects any ref that does not carry exactly the
-# ``v<version>`` tag matching the versions declared in the checked out tree.
+# ``v<version>`` tag matching the versions declared in the checked out tree, and
+# it requires the committed ``uv.lock`` to record those same versions.
 #
 # Exactly three distributions are published here: qphase, qphase-sde and
 # qphase-viz.  qphase-cam is project-specific and is never published, and the
@@ -56,7 +57,6 @@ jobs:
           import pathlib
           import re
           import subprocess
-          import sys
           import tomllib
 
           PUBLISH = os.environ["PUBLISH_PACKAGES"].split()
@@ -141,6 +141,20 @@ jobs:
               if declared != [versions[package]]:
                   fail(f"{path} declares {name}={declared}, expected {versions[package]}")
           print("declared versions agree with pyproject.toml")
+
+          # The release commit must also carry the refreshed workspace lock.
+          lock = tomllib.loads(pathlib.Path("uv.lock").read_text("utf-8"))
+          locked = {entry["name"]: entry["version"] for entry in lock["package"]}
+          for package in PUBLISH:
+              name = tomllib.loads(
+                  (packages / package / "pyproject.toml").read_text("utf-8")
+              )["project"]["name"]
+              if locked.get(name) != versions[package]:
+                  fail(
+                      f"uv.lock records {name} {locked.get(name)}, expected "
+                      f"{versions[package]}; refresh the lock in the release commit"
+                  )
+          print("uv.lock agrees with the declared versions")
           PY
 
       - name: Install build tools

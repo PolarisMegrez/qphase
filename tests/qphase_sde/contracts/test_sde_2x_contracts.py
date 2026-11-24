@@ -62,7 +62,6 @@ def test_version_and_core_range_agree_across_declarations():
 
     pyproject = tomllib.loads((SDE_ROOT / "pyproject.toml").read_text("utf-8"))
     version = pyproject["project"]["version"]
-    assert version == "2.0.0"
     assert qphase_sde.__version__ == version
     assert MANIFEST.package_version == version
     assert MANIFEST.compatibility.qphase_core == ">=2.0.0,<3.0"

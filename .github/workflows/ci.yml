@@ -21,6 +21,12 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
+      - name: Check lockfile is current
+        # Workspace member versions only exist in uv.lock, so a release commit
+        # that bumps a package without refreshing the lock fails here instead of
+        # shipping a stale lock.
+        run: uv lock --check
+
       - name: Install dependencies
         # Every CI job installs the CPU-only group: it carries the CLI, GUI,
         # resource packages, docs and test tools without the CUDA stack, so

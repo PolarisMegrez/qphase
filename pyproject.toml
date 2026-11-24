@@ -173,9 +173,14 @@ version_variables = [
     "packages/qphase_sde/qphase_sde/__init__.py:__version__",
     "packages/qphase_sde/qphase_sde/manifest.py:_PACKAGE_VERSION",
 ]
-# No build_command: semantic-release only commits the version, tags it and
-# creates the GitHub release. Building and uploading to PyPI is the job of
-# .github/workflows/pypi-manual.yml and of nothing else.
+# uv.lock records the version of every workspace member, so the release commit
+# has to carry the refreshed lock. semantic-release runs ``build_command`` after
+# writing the declarations and before staging/committing them, and it stages
+# every path in ``assets`` into that same commit.
+assets = ["uv.lock"]
+# Despite the name this builds no distribution and never contacts PyPI: it only
+# refreshes uv.lock so the committed lock matches the bumped versions.
+build_command = "python -m pip install uv && uv lock"
 
 [tool.semantic_release.branches.stable]
 match = "stable"
