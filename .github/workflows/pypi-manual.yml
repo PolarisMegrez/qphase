@@ -4,6 +4,13 @@ name: Publish to PyPI (manual)
 # stable branch (.github/workflows/release.yml) only writes versions, tags the
 # commit and creates the GitHub release; it never builds or uploads anything.
 #
+# Publish from an existing release tag, never from a moving branch.  The first
+# 2.0.0 release is bootstrapped by hand: the maintainer tags ``v2.0.0``, creates
+# the GitHub release and dispatches this workflow with ``v2.0.0``.  Later
+# releases get their tag from semantic-release and are published the same way.
+# The metadata check rejects any ref that does not carry exactly the
+# ``v<version>`` tag matching the versions declared in the checked out tree.
+#
 # Exactly three distributions are published here: qphase, qphase-sde and
 # qphase-viz.  qphase-cam is project-specific and is never published, and the
 # root qphase-workspace project is not a distribution at all, so both are
@@ -13,9 +20,8 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git ref to publish (tag or branch)"
+        description: "Release tag to publish, e.g. v2.0.0 (required, no default)"
         required: true
-        default: "stable"
 
 env:
   PUBLISH_PACKAGES: "qphase qphase_sde qphase_viz"
@@ -31,13 +37,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.ref }}
+          # Tags are needed to prove the checkout is the release tag.
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      # Fail before building anything if the release metadata has drifted.
+      # Fail before building anything if the release metadata has drifted or if
+      # the dispatched ref is not the release tag of the declared version.
       - name: Verify release metadata
         run: |
           python - <<'PY'
@@ -45,9 +55,19 @@ jobs:
           import os
           import pathlib
           import re
+          import subprocess
+          import sys
           import tomllib
 
-          publish = os.environ["PUBLISH_PACKAGES"].split()
+          PUBLISH = os.environ["PUBLISH_PACKAGES"].split()
+          STABLE_VERSION = re.compile(r"(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)")
+
+
+          def fail(message):
+              print(f"::error::{message}")
+              raise SystemExit(1)
+
+
           packages = pathlib.Path("packages")
 
           # The package tree holds the three release packages plus CAM, and
@@ -57,18 +77,45 @@ jobs:
               for path in packages.iterdir()
               if (path / "pyproject.toml").is_file()
           )
-          assert on_disk == sorted(publish + ["qphase_cam"]), on_disk
+          if on_disk != sorted(PUBLISH + ["qphase_cam"]):
+              fail(f"unexpected set of publishable packages: {on_disk}")
 
           versions = {}
-          for package in publish:
-              pyproject = packages / package / "pyproject.toml"
-              project = tomllib.loads(pyproject.read_text("utf-8"))["project"]
+          for package in PUBLISH:
+              project = tomllib.loads(
+                  (packages / package / "pyproject.toml").read_text("utf-8")
+              )["project"]
               versions[package] = project["version"]
-          assert len(set(versions.values())) == 1, versions
-          version = versions[publish[0]]
+          if len(set(versions.values())) != 1:
+              fail(f"release packages disagree on the version: {versions}")
+          version = versions[PUBLISH[0]]
           # Stable SemVer only: no prerelease, dev or local segment.
-          assert re.fullmatch(r"\d+\.\d+\.\d+", version), version
+          if not STABLE_VERSION.fullmatch(version):
+              fail(f"declared version {version!r} is not a stable SemVer release")
           print(f"release version: {version}")
+
+          # Publish only the tagged release commit, not the tip of a moving
+          # branch: HEAD must carry exactly v<version> and no other v* tag.
+          expected_tag = f"v{version}"
+          tags_at_head = subprocess.run(
+              ["git", "tag", "--points-at", "HEAD"],
+              check=True,
+              capture_output=True,
+              text=True,
+          ).stdout.split()
+          if expected_tag not in tags_at_head:
+              fail(
+                  f"HEAD is not tagged {expected_tag} (it carries {tags_at_head or 'no tags'}); "
+                  f"dispatch this workflow with the release tag {expected_tag}, "
+                  "not with a branch or another ref."
+              )
+          foreign = [tag for tag in tags_at_head if tag.startswith("v") and tag != expected_tag]
+          if foreign:
+              fail(
+                  f"HEAD also carries {foreign}; publish only the commit whose "
+                  f"single release tag is {expected_tag}"
+              )
+          print(f"checked out the release tag {expected_tag}")
 
           # Every hand-maintained version literal must match its pyproject.
           declarations = {
@@ -91,7 +138,8 @@ jobs:
                   for target in node.targets
                   if isinstance(target, ast.Name) and target.id == name
               ]
-              assert declared == [versions[package]], (path, name, declared)
+              if declared != [versions[package]]:
+                  fail(f"{path} declares {name}={declared}, expected {versions[package]}")
           print("declared versions agree with pyproject.toml")
           PY
 

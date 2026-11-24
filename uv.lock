@@ -1731,7 +1731,7 @@ provides-extras = ["numba", "cupy", "torch", "standard", "gui"]
 
 [[package]]
 name = "qphase-cam"
-version = "0.1.0"
+version = "2.0.0"
 source = { editable = "packages/qphase_cam" }
 dependencies = [
     { name = "numpy" },
