@@ -39,10 +39,33 @@ import numpy as np
 
 from qphase.backend.base import BackendBase as Backend
 from qphase.backend.base import BackendConfigBase
+from qphase.backend.rng_state import (
+    RngCapabilities,
+    RngRecoverability,
+    RngState,
+    RngStateUnavailableError,
+)
 
 __all__ = [
     "CuPyBackend",
 ]
+
+_CUPY_VERSION: str = (
+    getattr(cp, "__version__", "unknown") if _CUPY_AVAILABLE else "unavailable"
+)
+_CUPY_DEFAULT_BIT_GENERATOR: str = "xorwow"
+
+#: Evidence behind ``CuPyBackend.rng_capabilities().recoverability``; verified
+#: against the installed CuPy, never assumed.
+_CUPY_STATE_EVIDENCE = (
+    "cupy {version} cupy.random.Generator exposes no documented serializable "
+    "state: bit_generator.state is a method returning an opaque cuRAND handle "
+    "pointer, cupy.random.RandomState has no get_state(), and pickling a "
+    "Generator raises TypeError; only the private _state device buffer "
+    "round-trips, which is an undocumented blob and not a versioned state "
+    "contract. Recovery replays from the last committed batch boundary instead "
+    "of restoring an arbitrary time point."
+)
 
 
 class CuPyConfig(BackendConfigBase):
@@ -282,6 +305,48 @@ class CuPyBackend(Backend):
                 out.dtype, copy=False
             )
         return out
+
+    # -------------------------------------------------------------------------
+    # RNG state capability (replay only: cuRAND state is not exportable)
+    # -------------------------------------------------------------------------
+
+    def rng_capabilities(self) -> RngCapabilities:
+        """Report the replay-only RNG state recoverability of CuPy generators.
+
+        The device generator has no supported arbitrary-time-point state export,
+        so the backend never claims exact restoration; see
+        ``_CUPY_STATE_EVIDENCE`` for the verified facts.
+        """
+        return RngCapabilities(
+            backend="cupy",
+            algorithm=f"cupy.{_CUPY_DEFAULT_BIT_GENERATOR}",
+            recoverability=RngRecoverability.REPLAY_ONLY,
+            device=self.device(),
+            device_bound=True,
+            notes=_CUPY_STATE_EVIDENCE.format(version=_CUPY_VERSION),
+        )
+
+    def export_rng_state(self, rng: Any) -> RngState:
+        """Refuse: a CuPy generator has no supported exact state export."""
+        raise RngStateUnavailableError(
+            f"CuPy backend cannot export an exact RNG state "
+            f"({_CUPY_STATE_EVIDENCE.format(version=_CUPY_VERSION)})",
+            hint=(
+                "Recover by replaying the interrupted work unit from the last "
+                "committed batch boundary; do not reseed the stream."
+            ),
+        )
+
+    def restore_rng_state(self, rng: Any, state: RngState) -> Any:
+        """Refuse: a CuPy generator has no supported exact state restore."""
+        raise RngStateUnavailableError(
+            f"CuPy backend cannot restore an exact RNG state "
+            f"({_CUPY_STATE_EVIDENCE.format(version=_CUPY_VERSION)})",
+            hint=(
+                "Recover by replaying the interrupted work unit from the last "
+                "committed batch boundary; do not reseed the stream."
+            ),
+        )
 
     def real(self, x: Any) -> Any:
         return cp.real(x)

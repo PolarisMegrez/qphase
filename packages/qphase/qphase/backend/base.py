@@ -27,6 +27,7 @@ from pydantic import Field
 from qphase.core.errors import QPhaseRuntimeError
 from qphase.core.protocols import PluginBase, PluginConfigBase
 
+from .rng_state import RngCapabilities, RngState
 from .xputil import convert_to_numpy, get_xp
 
 __all__ = [
@@ -163,6 +164,13 @@ class BackendBase(PluginBase, Protocol):
         Standard normal sampling.
     spawn_rngs(master_seed, n) -> list[Any]
         Spawn independent RNG streams deterministically.
+    rng_capabilities() -> RngCapabilities
+        Declare the RNG algorithm and its state recoverability level.
+    export_rng_state(rng) -> RngState
+        Optional: export an exact state snapshot (only when recoverability is
+        'exact').
+    restore_rng_state(rng, state) -> Any
+        Optional: restore an exported state and return the RNG handle to use.
     fft(x, axis=-1, norm=None) -> Any
         Compute the 1D FFT along the specified axis.
     fftfreq(n, d=1.0) -> Any
@@ -222,6 +230,12 @@ class BackendBase(PluginBase, Protocol):
     def rng(self, seed: int | None) -> Any: ...
     def randn(self, rng: Any, shape: tuple[int, ...], dtype: Any) -> Any: ...
     def spawn_rngs(self, master_seed: int, n: int) -> list[Any]: ...
+
+    # RNG state (optional; callers must query rng_capabilities() first and go
+    # through qphase.backend.rng_state, which never guesses a capability)
+    def rng_capabilities(self) -> RngCapabilities: ...
+    def export_rng_state(self, rng: Any) -> RngState: ...
+    def restore_rng_state(self, rng: Any, state: RngState) -> Any: ...
 
     # Optional convenience (not required by core, but used opportunistically)
     # Implementers may raise AttributeError if not supported; callers must guard.

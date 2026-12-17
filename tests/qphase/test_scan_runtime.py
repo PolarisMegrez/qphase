@@ -171,20 +171,31 @@ def test_checkpoint_store_honors_interval_and_flushes_retained_tail(tmp_path: Pa
     config = type(
         "CheckpointConfig",
         (),
-        {"enabled": True, "interval_chunks": 2, "keep_on_success": True},
+        {
+            "enabled": True,
+            "interval_chunks": 2,
+            "keep_on_success": True,
+            "retain_generations": 2,
+        },
     )()
     store = CheckpointStore(tmp_path, config, {"config_sha256": "test"})
 
     store.save_chunk("chunk-0", {"value": 0})
-    assert not (store.root / "chunk-0.pkl").exists()
+    # Buffered until the interval elapses: nothing was committed yet, but the
+    # staged chunk is already readable.
+    assert store.latest_generation is None
+    assert store.load_chunk("chunk-0") == {"value": 0}
 
     store.save_chunk("chunk-1", {"value": 1})
-    assert (store.root / "chunk-0.pkl").exists()
-    assert (store.root / "chunk-1.pkl").exists()
+    committed = store.load_latest()
+    assert store.latest_generation == 1
+    assert committed.keys() == ("chunk-0", "chunk-1")
+    assert committed["chunk-0"] == {"value": 0}
+    assert committed["chunk-1"] == {"value": 1}
 
     store.save_chunk("chunk-2", {"value": 2})
     store.complete()
-    assert (store.root / "chunk-2.pkl").exists()
+    assert store.load_latest()["chunk-2"] == {"value": 2}
 
 
 def test_job_system_deep_merges_scan_runtime_overrides():

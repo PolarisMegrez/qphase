@@ -621,6 +621,11 @@ def _resolve_adapter(adapter_id: str) -> StorageAdapterProtocol:
         ) from None
 
 
+def storage_adapter(adapter_id: str) -> StorageAdapterProtocol:
+    """Return the storage adapter registered under one adapter id."""
+    return _resolve_adapter(adapter_id)
+
+
 def storage_adapter_available(adapter_id: str) -> bool:
     """Return whether a storage adapter id is registered in this process."""
     try:

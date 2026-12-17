@@ -5,9 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import importlib.metadata
-import json
 import os
-import pickle
 import sys
 import threading
 from collections.abc import Mapping
@@ -15,7 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .errors import ErrorCode, QPhaseConfigError, QPhaseRuntimeError
+from .checkpoint import CheckpointStore
+from .errors import ErrorCode, QPhaseRuntimeError
 from .progress import ProgressEvent, ProgressReporter
 from .scan import ParameterGrid
 from .utils import canonical_json
@@ -226,84 +225,6 @@ def _host_memory_bytes() -> tuple[int | None, int | None]:
         return total, available
     except (AttributeError, OSError, ValueError):
         return None, None
-
-
-class CheckpointStore:
-    """Chunk-level checkpoint storage scoped to one logical job."""
-
-    def __init__(self, root: Path, config: Any, fingerprint: dict[str, Any]) -> None:
-        self.root = root / ".checkpoints"
-        self.enabled = bool(config.enabled)
-        self.interval_chunks = int(config.interval_chunks)
-        self.keep_on_success = bool(config.keep_on_success)
-        self.fingerprint = fingerprint
-        self._pending: dict[str, Any] = {}
-        if self.enabled:
-            self._prepare()
-
-    def _prepare(self) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        manifest_path = self.root / "checkpoint_manifest.json"
-        if manifest_path.exists():
-            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if existing.get("fingerprint") != self.fingerprint:
-                raise QPhaseConfigError(
-                    "checkpoint is incompatible with the current config, plugins, "
-                    "backend, or dtype",
-                    code=ErrorCode.CHECKPOINT,
-                    hint="Delete the .checkpoints directory or restore the "
-                    "matching configuration before resuming.",
-                )
-            return
-        manifest_path.write_text(
-            json.dumps(
-                {"schema_version": "1.0", "fingerprint": self.fingerprint},
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-    def load_chunk(self, key: str) -> Any | None:
-        if not self.enabled:
-            return None
-        if key in self._pending:
-            return self._pending[key]
-        path = self.root / f"{key}.pkl"
-        if not path.exists():
-            return None
-        with path.open("rb") as handle:
-            return pickle.load(handle)
-
-    def save_chunk(self, key: str, payload: Any) -> None:
-        if not self.enabled:
-            return
-        self._pending[key] = payload
-        if len(self._pending) >= self.interval_chunks:
-            self.flush()
-
-    def flush(self) -> None:
-        """Atomically persist all completed chunks waiting for the next interval."""
-        for key, payload in self._pending.items():
-            path = self.root / f"{key}.pkl"
-            temporary = path.with_suffix(".tmp")
-            with temporary.open("wb") as handle:
-                pickle.dump(payload, handle, protocol=pickle.HIGHEST_PROTOCOL)
-            temporary.replace(path)
-        self._pending.clear()
-
-    def complete(self) -> None:
-        if not self.enabled:
-            return
-        if self.keep_on_success:
-            self.flush()
-            return
-        self._pending.clear()
-        if not self.root.exists():
-            return
-        for path in self.root.iterdir():
-            if path.is_file():
-                path.unlink()
-        self.root.rmdir()
 
 
 @dataclass

@@ -18,11 +18,29 @@ from pydantic import Field
 
 from qphase.backend.base import BackendBase as Backend
 from qphase.backend.base import BackendConfigBase
+from qphase.backend.rng_state import (
+    RNG_STATE_FORMAT,
+    RNG_STATE_VERSION,
+    RngCapabilities,
+    RngRecoverability,
+    RngState,
+    RngStateIncompatibleError,
+    decode_state_payload,
+    encode_state_payload,
+)
 from qphase.backend.xputil import convert_to_numpy
 
 __all__ = [
     "NumpyBackend",
 ]
+
+#: Bit generator behind ``np.random.default_rng(seed)``.
+_DEFAULT_BIT_GENERATOR: str = np.random.PCG64.__name__.lower()
+
+
+def _numpy_algorithm(rng: np.random.Generator) -> str:
+    """Return the stable algorithm id of one generator's bit generator."""
+    return f"numpy.{type(rng.bit_generator).__name__.lower()}"
 
 
 class NumpyConfig(BackendConfigBase):
@@ -101,6 +119,72 @@ class NumpyBackend(Backend):
         children = ss.spawn(n)
         # Create independent Generators from spawned SeedSequences
         return [np.random.default_rng(child) for child in children]
+
+    # -------------------------------------------------------------------------
+    # RNG state capability (exact round trip on NumPy Generators)
+    # -------------------------------------------------------------------------
+
+    def rng_capabilities(self) -> RngCapabilities:
+        """Report the exact RNG state capability of NumPy generators.
+
+        ``np.random.default_rng`` builds a ``numpy.random.Generator`` on PCG64;
+        its complete bit-generator state is a plain dictionary that NumPy both
+        exports and accepts back, so an exact arbitrary-time-point snapshot is
+        available. States carry no device restriction.
+        """
+        return RngCapabilities(
+            backend="numpy",
+            algorithm=f"numpy.{_DEFAULT_BIT_GENERATOR}",
+            recoverability=RngRecoverability.EXACT,
+            device=None,
+            device_bound=False,
+            notes=(
+                "Generator.bit_generator.state is a plain dictionary holding the "
+                "full bit-generator position, including the buffered 32-bit word"
+            ),
+        )
+
+    def export_rng_state(self, rng: Any) -> RngState:
+        """Export the exact state of a NumPy ``Generator`` at its current position."""
+        if not isinstance(rng, np.random.Generator):
+            raise RngStateIncompatibleError(
+                "NumpyBackend.export_rng_state() requires a numpy.random.Generator "
+                f"RNG handle, got {type(rng).__name__}"
+            )
+        return RngState(
+            format=RNG_STATE_FORMAT,
+            version=RNG_STATE_VERSION,
+            backend="numpy",
+            algorithm=_numpy_algorithm(rng),
+            recoverability=RngRecoverability.EXACT,
+            device=None,
+            payload=encode_state_payload(rng.bit_generator.state),
+        )
+
+    def restore_rng_state(self, rng: Any, state: RngState) -> Any:
+        """Restore an exported state onto a NumPy ``Generator`` in place."""
+        if not isinstance(rng, np.random.Generator):
+            raise RngStateIncompatibleError(
+                "NumpyBackend.restore_rng_state() requires a numpy.random.Generator "
+                f"RNG handle, got {type(rng).__name__}"
+            )
+        algorithm = _numpy_algorithm(rng)
+        if state.backend != "numpy" or state.algorithm != algorithm:
+            raise RngStateIncompatibleError(
+                f"RNG state {state.algorithm!r} of backend {state.backend!r} does not "
+                f"match the generator algorithm {algorithm!r}"
+            )
+        payload = decode_state_payload(state.payload)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("bit_generator") != rng.bit_generator.__class__.__name__
+        ):
+            raise RngStateIncompatibleError(
+                f"RNG state payload does not describe a "
+                f"{rng.bit_generator.__class__.__name__} bit generator"
+            )
+        rng.bit_generator.state = payload
+        return rng
 
     def normal(self, rng: Any, shape: tuple[int, ...], dtype: Any) -> Any:
         # rng is expected to be a numpy.random.Generator

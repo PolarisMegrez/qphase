@@ -28,6 +28,8 @@ store
     Artifact manifest v4 and the storage adapter contract.
 npz
     NPZ 3.x storage adapter with lazy sharded handles.
+incremental
+    Incremental write protocols, capabilities and the in-memory test double.
 graph
     Typed product dependency graphs.
 """
@@ -48,6 +50,10 @@ from .errors import (
     ArtifactError,
     ArtifactNotFoundError,
     ArtifactUnsupportedError,
+    IncrementalWriteBudgetError,
+    IncrementalWriteContractError,
+    IncrementalWriteError,
+    IncrementalWriteUnsupportedError,
 )
 from .graph import (
     ExternalInputBinding,
@@ -59,6 +65,24 @@ from .graph import (
     requirement_matches,
 )
 from .handles import CopyPolicy, DataHandleProtocol, DataLeaseProtocol, LeaseScope
+from .incremental import (
+    INCREMENTAL_PROTOCOL_VERSION,
+    AxisExtent,
+    IncrementalLayout,
+    IncrementalStorage,
+    IncrementalWriteCapabilities,
+    IncrementalWriter,
+    MemoryIncrementalStorage,
+    MemoryIncrementalWriter,
+    PendingIncrementalProduct,
+    WriteBudget,
+    WriteCompletion,
+    WriteSelection,
+    incremental_capabilities,
+    open_incremental_writer,
+    require_incremental_capability,
+    resolve_closed_schema,
+)
 from .kinds import DataKind, SpectralQuantity
 from .product import (
     DataBacking,
@@ -109,12 +133,14 @@ from .store import (
     register_adapter,
     register_bundle_adapter,
     save_products,
+    storage_adapter,
     storage_adapter_available,
     storage_referenced_files,
 )
 
 __all__ = [
     "ARTIFACT_SCHEMA_VERSION",
+    "INCREMENTAL_PROTOCOL_VERSION",
     "PRODUCT_SCHEMA_VERSION",
     "ArtifactAdapterError",
     "ArtifactAmbiguousError",
@@ -126,6 +152,7 @@ __all__ = [
     "ArtifactRef",
     "ArtifactResolverProtocol",
     "ArtifactUnsupportedError",
+    "AxisExtent",
     "AxisRole",
     "AxisSchema",
     "BackendArrayHandle",
@@ -147,7 +174,18 @@ __all__ = [
     "GenericDataBundle",
     "GraphEdge",
     "HostArrayHandle",
+    "IncrementalLayout",
+    "IncrementalStorage",
+    "IncrementalWriteBudgetError",
+    "IncrementalWriteCapabilities",
+    "IncrementalWriteContractError",
+    "IncrementalWriteError",
+    "IncrementalWriteUnsupportedError",
+    "IncrementalWriter",
     "LeaseScope",
+    "MemoryIncrementalStorage",
+    "MemoryIncrementalWriter",
+    "PendingIncrementalProduct",
     "ProductDeclaration",
     "ProductEntry",
     "ProductGraph",
@@ -169,7 +207,15 @@ __all__ = [
     "UncertaintySchema",
     "VariableConstraints",
     "VariableSchema",
+    "WriteBudget",
+    "WriteCompletion",
+    "WriteSelection",
     "default_artifact_resolver",
+    "incremental_capabilities",
+    "open_incremental_writer",
+    "require_incremental_capability",
+    "resolve_closed_schema",
+    "storage_adapter",
     "list_artifact_attachments",
     "load_bundle",
     "load_products",

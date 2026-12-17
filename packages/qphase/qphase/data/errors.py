@@ -19,6 +19,9 @@ ArtifactCorruptError
     Manifest/payload failed structural or cross-field validation.
 ArtifactAdapterError
     Storage adapter is unknown, duplicated or cannot materialize.
+IncrementalWriteError
+    Base class of incremental-write failures (protocol misuse, missing
+    capability, budget exhaustion).
 """
 
 from __future__ import annotations
@@ -32,6 +35,10 @@ __all__ = [
     "ArtifactError",
     "ArtifactNotFoundError",
     "ArtifactUnsupportedError",
+    "IncrementalWriteBudgetError",
+    "IncrementalWriteContractError",
+    "IncrementalWriteError",
+    "IncrementalWriteUnsupportedError",
 ]
 
 
@@ -66,3 +73,24 @@ class ArtifactCorruptError(ArtifactError):
 
 class ArtifactAdapterError(ArtifactError):
     """Storage adapter is unknown, duplicated or cannot materialize."""
+
+
+class IncrementalWriteError(QPhaseError):
+    """Base class of incremental-write failures."""
+
+
+class IncrementalWriteUnsupportedError(IncrementalWriteError):
+    """The provider queried does not offer incremental writing."""
+
+
+class IncrementalWriteContractError(IncrementalWriteError):
+    """A write violated the incremental-write contract.
+
+    Raised for out-of-extent selections, shape or dtype mismatches, overlapping
+    writes, missing coverage at ``finalize``, a schema that is not closed, or
+    use of a writer after it was finalized or aborted.
+    """
+
+
+class IncrementalWriteBudgetError(IncrementalWriteError):
+    """A write would exceed the declared writer byte budget."""

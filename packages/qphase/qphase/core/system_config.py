@@ -42,11 +42,18 @@ logger = get_logger()
 
 
 class CheckpointConfig(BaseModel):
-    """Chunk-level checkpoint behavior for logical scans."""
+    """Checkpoint behavior for logical jobs.
+
+    ``retain_generations`` bounds how many committed generations stay restorable
+    (default 2: the newest complete commit plus the previous one it can fall
+    back to); older generations and their unreferenced blobs are reclaimed on a
+    successful commit.
+    """
 
     enabled: bool = False
     interval_chunks: int = Field(default=1, ge=1)
     keep_on_success: bool = False
+    retain_generations: int = Field(default=2, ge=1)
 
     model_config = ConfigDict(extra="forbid")
 

@@ -51,6 +51,7 @@ from .errors import (
     ArtifactUnsupportedError,
 )
 from .handles import CopyPolicy
+from .incremental import IncrementalWriteCapabilities
 from .product import RuntimeProductBacking
 from .resolver import ArtifactResolverProtocol
 from .runtime import DictProductBacking, _ArrayHandleBase
@@ -413,6 +414,27 @@ class NpzStorageAdapter:
     def descriptor_schema(self) -> str:
         """Schema id of the NPZ storage descriptor."""
         return self.DESCRIPTOR_SCHEMA
+
+    def incremental_capabilities(self) -> IncrementalWriteCapabilities:
+        """Report honestly that NPZ 3.x cannot append while a job runs.
+
+        The adapter persists one finished product as chunk files plus a storage
+        descriptor; it has no writer that could accept samples at global
+        positions during execution. A product produced incrementally is
+        published once, after ``finalize``, through the ordinary save path.
+        """
+        return IncrementalWriteCapabilities(
+            provider_id=self.ADAPTER_ID,
+            incremental_write=False,
+            production_ready=False,
+            resume_positions=False,
+            max_open_writers=None,
+            max_pending_bytes=None,
+            reason=(
+                "NPZ 3.x writes one finished product as chunk files; it cannot "
+                "append samples while a job runs"
+            ),
+        )
 
     def write_product(
         self,

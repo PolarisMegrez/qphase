@@ -13,14 +13,43 @@ Public API
 ``NumbaBackend`` : JIT-accelerated CPU backend using Numba
 ``TorchBackend`` : PyTorch backend with CPU/CUDA support
 ``CuPyBackend`` : GPU-only backend using CuPy for CUDA acceleration
+``RngCapabilities``, ``RngRecoverability``, ``RngState``, ``rng_capabilities``,
+``export_rng_state``, ``restore_rng_state`` : backend-neutral RNG state contract
 """
 
 from .base import BackendBase
 from .numpy_backend import NumpyBackend
+from .rng_state import (
+    RNG_STATE_FORMAT,
+    RNG_STATE_VERSION,
+    RngCapabilities,
+    RngRecoverability,
+    RngState,
+    RngStateError,
+    RngStateIncompatibleError,
+    RngStateUnavailableError,
+    export_rng_state,
+    require_exact_rng_state,
+    restore_rng_state,
+    rng_capabilities,
+)
 
 __all__ = [
     # Base protocols
     "BackendBase",
+    # RNG state contract
+    "RNG_STATE_FORMAT",
+    "RNG_STATE_VERSION",
+    "RngCapabilities",
+    "RngRecoverability",
+    "RngState",
+    "RngStateError",
+    "RngStateIncompatibleError",
+    "RngStateUnavailableError",
+    "export_rng_state",
+    "require_exact_rng_state",
+    "restore_rng_state",
+    "rng_capabilities",
     # Implementations
     "NumpyBackend",
 ]
