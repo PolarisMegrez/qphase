@@ -1233,11 +1233,15 @@ def test_transformed_channels_are_billed_by_each_node_and_grow_with_the_scan():
         assert node.accumulated_bytes == scan * per_consumer_product
 
     # A tight budget separates the two chains: behind the three-channel
-    # passthrough the same scan fits 60 MiB in several tiles, while the
+    # passthrough the same scan fits 48 MiB in several tiles, while the
     # twelve-channel chain needs more than 60 MiB for a single point and is
-    # refused before anything is allocated or drawn.
-    narrow = _lag_transform_scan_plan(scan_size=scan, memory_mib=60, wide=False)
+    # refused before anything is allocated or drawn. The three-channel budget
+    # was 60 MiB before M4b billed every streaming consumer's chunk window by
+    # the delivery capacity (four samples here) instead of the planned record
+    # length: 1024 * 4 * 3 * 8 * 4 = 384 KiB instead of 1024 * 65 * 3 * 8 * 4 =
+    # 6.1 MiB per consumer, so the same scan now fits 60 MiB in one tile.
+    narrow = _lag_transform_scan_plan(scan_size=scan, memory_mib=48, wide=False)
     assert narrow.tile_count > 1
-    assert narrow.memory.estimated_host_peak_bytes <= 60 * MIB
+    assert narrow.memory.estimated_host_peak_bytes <= 48 * MIB
     with pytest.raises(SDEMemoryPlanningError, match="working-set budget"):
         _lag_transform_scan_plan(scan_size=scan, memory_mib=60)

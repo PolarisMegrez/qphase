@@ -729,16 +729,22 @@ def test_fifty_million_step_plan_only_smoke():
 
 
 def test_fifty_million_steps_without_time_capable_declarations_is_refused():
-    """``required`` with real (non-streaming) declarations fails at planning."""
-    from qphase_sde.analyser.coherence_matrix import CoherenceMatrixAnalyser
+    """``required`` with real (non-streaming) declarations fails at planning.
 
-    analyser = CoherenceMatrixAnalyser(modes=[0, 1, 2])
+    ``trajectory_diagnostics`` keeps the full-record analysis (it has no
+    bounded chunk state), so it stays the real analyser whose declaration
+    refuses a streamed plan; ``coherence_matrix`` — the stand-in of M3 — got
+    its own time consumer in M4b and streams a 50-million-step record instead.
+    """
+    from qphase_sde.analyser.trajectory_diagnostic import TrajectoryDiagnostics
+
+    analyser = TrajectoryDiagnostics(modes=[0, 1, 2])
     assert analyser.execution_capabilities().supports_time_streaming is False
     graph = ProductGraph(
         nodes=[
             ProductNode(
                 node_id="analyser.moments",
-                producer="analyser:coherence_matrix",
+                producer="analyser:trajectory_diagnostics",
                 requirements=list(analyser.input_requirements()),
                 outputs=list(analyser.output_specs(label="moments")),
             )

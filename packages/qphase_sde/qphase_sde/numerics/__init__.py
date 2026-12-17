@@ -10,6 +10,8 @@ estimates or arrays. Execution helpers live in ``qphase_sde.runtime``.
 
 Public API
 ----------
+compensation
+    Compensated (Neumaier) in-place accumulation shared by streaming consumers.
 coordinates
     Canonical phase-space real-coordinate conventions.
 multitime
@@ -36,6 +38,7 @@ from .short_delay import CoherenceCarrierEstimate, estimate_coherence_carrier
 __all__ = [
     "CoherenceCarrierEstimate",
     "band_limited",
+    "compensation",
     "coordinates",
     "estimate_band_limited_carrier",
     "estimate_coherence_carrier",

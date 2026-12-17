@@ -28,6 +28,7 @@ from ..contracts.analyser import (
     AnalyserExecutionCapabilities,
     AnalyserWorkspaceEstimate,
     AnalyserWorkspaceRequest,
+    TimeStreamingDeclaration,
 )
 from ..contracts.quantities import (
     DEFAULT_FREQUENCY_ORIENTATION,
@@ -368,6 +369,76 @@ def estimate_coherence_carrier(
     )
 
 
+def _time_streaming_declaration(
+    config: CoherenceCarrierConfig,
+    *,
+    resolved_channels: int | None = None,
+) -> TimeStreamingDeclaration:
+    """Bounded-state facts of the coherence-carrier time consumer.
+
+    The lag set ``0 .. maximum_lag_points`` and the readout set are fixed by
+    the configuration (``maximum_lag_points <= 256``), never by the record
+    length or by a trial run of the estimator, so the cross-chunk state is one
+    complex correlation sum and pair count per trajectory, readout and lag.
+    That is the state §7.1 asks for and its order does not depend on ``N``.
+
+    The pair counts are recorded as the pairs really arrive, so every lag is
+    normalized by its own ``S - lag`` average: the consumer needs no known final
+    length and accepts an early stop (a shortened record simply shortens every
+    average). The lag history is unbounded only in the sense that the runtime
+    keeps ``L + 1`` samples per trajectory, which ``max_lookahead_samples``
+    declares and the planner bills.
+
+    The number of recorded modes — which fixes the readout matrices and the
+    channels the consumer reads — is only known from the input schema, so the
+    configuration layer leaves ``real_channels`` unresolved and the final
+    declaration resolved against the schema supplies it.
+    """
+    lags = int(config.maximum_lag_points)
+    n_measurements = (
+        len(config.modes) + len(config.channels) + int(config.include_trace)
+    )
+    # Per trajectory: the complex correlation sums and their Neumaier
+    # compensation terms (complex128) of every readout and lag, plus the 64-bit
+    # sample count.
+    per_trajectory = 2 * n_measurements * (lags + 1) * 16 + 8
+    channels = 0 if resolved_channels is None else int(resolved_channels)
+    # Per point: the number of pairs every lag really received, plus the staged
+    # readout matrices and the host copy kept for the published provenance.
+    per_point = (lags + 1) * 8 + 2 * n_measurements * channels * channels * 16
+    return TimeStreamingDeclaration(
+        max_lookahead_samples=lags,
+        real_channels=channels,
+        statistical_blocks=1,
+        retains_covariance=False,
+        state_bytes_per_trajectory=per_trajectory,
+        state_bytes_per_point=per_point,
+        sampling_stride=None,
+        supports_early_termination=True,
+        requires_known_length=False,
+    )
+
+
+def _candidate_row(
+    candidates: list[_CandidateFit], width: int, name: str
+) -> list[float]:
+    """One readout's candidate column of the fixed-width candidate grid.
+
+    A readout whose estimate failed (zero intensity, a censored record) has no
+    candidates at all; its row of the ``(measurement, candidate)`` variables is
+    then all ``NaN`` so the published product keeps the declared shape and the
+    failure is read from the ``status``/``error`` leaves instead of from a
+    shape error.
+    """
+    row = [float(getattr(item, name)) for item in candidates]
+    if len(row) > width:
+        raise ValueError(
+            f"coherence_carrier produced {len(row)} candidates for {name} but "
+            f"the declared grid holds {width}"
+        )
+    return row + [math.nan] * (width - len(row))
+
+
 def _measurement_matrices_for_recorded(
     recorded: list[int],
     config: CoherenceCarrierConfig,
@@ -547,8 +618,40 @@ class CoherenceCarrierAnalyser(Analyser):
         return AnalyserExecutionCapabilities(
             preferred_location="backend",
             supports_trajectory_batching=True,
-            supports_time_streaming=False,
+            supports_time_streaming=True,
             supports_scan_tiling=True,
+            time_streaming=_time_streaming_declaration(
+                cast(CoherenceCarrierConfig, self.config)
+            ),
+        )
+
+    def time_consumer(self) -> Any:
+        """Return the time-chunk consumer that complements the declaration."""
+        from .coherence_carrier_stream import CoherenceCarrierTimeConsumer
+
+        return CoherenceCarrierTimeConsumer(self)
+
+    def time_streaming_modes(self) -> tuple[int, ...] | None:
+        """Incoming channels the streaming consumer reads: every one of them.
+
+        ``config.modes`` names the bare-mode *readouts* this analyser measures,
+        not a column selection of the record: the readout matrices contract the
+        full stored mode vector, so the time consumer needs every channel the
+        stream carries. Returning ``None`` tells the planner the node reads the
+        whole incoming channel set instead of ``config.modes``.
+        """
+        return None
+
+    def resolve_time_streaming(self, schema: Any) -> TimeStreamingDeclaration:
+        """Resolve the declaration against the actual input stream schema.
+
+        The lag set and the measurement count come from the configuration; the
+        recorded mode count — which fixes the readout matrices and the number
+        of channels the consumer reads — only comes from the input schema.
+        """
+        config = cast(CoherenceCarrierConfig, self.config)
+        return _time_streaming_declaration(
+            config, resolved_channels=len(schema.modes)
         )
 
     def workspace(self, request: AnalyserWorkspaceRequest) -> AnalyserWorkspaceEstimate:
@@ -556,7 +659,9 @@ class CoherenceCarrierAnalyser(Analyser):
         n_measurements = (
             len(config.modes) + len(config.channels) + int(config.include_trace)
         )
-        chunk = min(config.time_chunk_samples, request.saved_samples)
+        # One reduced window is bounded by the delivery capacity, never by the
+        # complete record length (task book §8.1/M4a).
+        chunk = min(config.time_chunk_samples, request.delivery_samples)
         complex_itemsize = 2 * request.real_itemsize
         chunk_bytes = (
             2 * request.n_traj * chunk * request.n_channels * complex_itemsize
@@ -624,6 +729,14 @@ class CoherenceCarrierAnalyser(Analyser):
         candidate_frequencies = []
         candidate_sems = []
         candidate_residuals = []
+        # The candidate grid is fixed by the configuration, so a readout whose
+        # estimate failed (a zero-intensity record, a censored one) still
+        # publishes one row of the declared width with NaN entries next to its
+        # status and error text — the product shape never depends on whether
+        # the fit succeeded.
+        n_candidates = int(config.maximum_lag_points) - int(
+            config.minimum_lag_points
+        ) + 1
         for index in range(len(names)):
             check_execution_cancelled(context)
             estimate, candidates = estimate_coherence_carrier(
@@ -638,9 +751,15 @@ class CoherenceCarrierAnalyser(Analyser):
                 confidence_level=config.confidence_level,
             )
             estimates.append(estimate)
-            candidate_frequencies.append([item.frequency for item in candidates])
-            candidate_sems.append([item.frequency_sem for item in candidates])
-            candidate_residuals.append([item.phase_fit_rms for item in candidates])
+            candidate_frequencies.append(
+                _candidate_row(candidates, n_candidates, "frequency")
+            )
+            candidate_sems.append(
+                _candidate_row(candidates, n_candidates, "frequency_sem")
+            )
+            candidate_residuals.append(
+                _candidate_row(candidates, n_candidates, "phase_fit_rms")
+            )
 
         correlation = np.mean(per_trajectory, axis=0)
         n_traj = int(per_trajectory.shape[0])

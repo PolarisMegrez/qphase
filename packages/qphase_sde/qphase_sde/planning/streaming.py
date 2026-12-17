@@ -239,8 +239,20 @@ class _StreamFact:
 def _select_modes(
     analyser: Any, incoming: tuple[int, ...]
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """Resolve the consumer's selected modes and their columns in the stream."""
-    configured = getattr(getattr(analyser, "config", None), "modes", None)
+    """Resolve the consumer's selected modes and their columns in the stream.
+
+    The configured ``modes`` are the analyser's channel selection. An analyser
+    whose *time consumer* reads a different selection states it through
+    ``time_streaming_modes()``: ``None`` there means "every incoming channel"
+    (a reduction whose readout matrices contract the whole recorded mode
+    vector), a sequence names the physical modes. Without the hook the
+    configured ``modes`` decide, which is the common case.
+    """
+    provider = getattr(analyser, "time_streaming_modes", None)
+    if callable(provider):
+        configured = provider()
+    else:
+        configured = getattr(getattr(analyser, "config", None), "modes", None)
     if configured is None:
         return incoming, tuple(range(len(incoming)))
     selected = tuple(int(mode) for mode in configured)

@@ -218,6 +218,10 @@ class MyAnalyser(Analyser):
 可选钩子：`resolve_time_streaming(schema)` 与消费者的 `resolve_capabilities(schema)`
 按真实输入流（通道数、dtype、样本数）解析**最终**声明，并在最终层再次互检。
 
+另一个可选钩子 `time_streaming_modes()` 声明时间消费者读取哪些**输入通道**：不实现时
+按 `config.modes` 选列；返回 `None` 表示读取全部输入通道（`coherence_carrier` 即如此：
+它的 `modes` 是「测量哪些裸模读出」，而读出矩阵需要完整的已记录模式向量）。
+
 **变换**（`kind="transform"`，输出 `TimeSeriesDataset`）从 `consume`/`finalize`
 返回 `TimeChunk` 视图，并声明其输出契约：`anchor_lag_samples`（因缺少未来样本而
 无法产生的尾部锚点数）、`output_modes`、`output_dtype`、`channel_names`、`units`。

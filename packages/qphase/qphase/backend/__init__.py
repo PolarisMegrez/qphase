@@ -15,7 +15,16 @@ Public API
 ``CuPyBackend`` : GPU-only backend using CuPy for CUDA acceleration
 ``RngCapabilities``, ``RngRecoverability``, ``RngState``, ``rng_capabilities``,
 ``export_rng_state``, ``restore_rng_state`` : backend-neutral RNG state contract
+
+Only ``BackendBase``, ``NumpyBackend`` and the RNG state contract are imported
+eagerly. The optional backends are resolved on first attribute access
+(module-level ``__getattr__``), so ``import qphase`` and ``import qphase.data``
+never load CuPy, Numba or PyTorch on a machine where they happen to be
+installed; the entry-point registry discovers them from the submodules
+regardless.
 """
+
+from typing import Any
 
 from .base import BackendBase
 from .numpy_backend import NumpyBackend
@@ -54,26 +63,40 @@ __all__ = [
     "NumpyBackend",
 ]
 
-# Optional backends are exposed lazily so that ``import qphase.backend`` works on
-# a minimal numpy + CLI install. The entry-point registry still discovers all
-# backends declared in pyproject.toml regardless of these imports.
-try:
-    from .numba_backend import NumbaBackend  # noqa: F401
-except ImportError:  # pragma: no cover - numba not installed
-    pass
-else:
-    __all__.append("NumbaBackend")
+#: Optional backends, resolved on first attribute access. Importing them here
+#: would load their third-party library (CuPy, Numba, PyTorch) — and, for CuPy,
+#: initialize CUDA — for every process that merely touches ``qphase.data``.
+_LAZY_BACKEND_EXPORTS = {
+    "CuPyBackend": ".cupy_backend",
+    "NumbaBackend": ".numba_backend",
+    "TorchBackend": ".torch_backend",
+}
 
-try:
-    from .torch_backend import TorchBackend  # noqa: F401
-except ImportError:  # pragma: no cover - torch not installed
-    pass
-else:
-    __all__.append("TorchBackend")
 
-try:
-    from .cupy_backend import CuPyBackend  # noqa: F401
-except ImportError:  # pragma: no cover - cupy not installed
-    pass
-else:
-    __all__.append("CuPyBackend")
+def __getattr__(name: str) -> Any:
+    """Resolve one optional backend class on first access.
+
+    An unavailable optional dependency raises :class:`AttributeError` (chained
+    to the import error), so ``hasattr`` keeps reporting the class as absent and
+    ``from qphase.backend import CuPyBackend`` still fails with ``ImportError``
+    when the library is missing.
+    """
+    module_name = _LAZY_BACKEND_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    try:
+        module = importlib.import_module(module_name, __name__)
+    except ImportError as error:  # pragma: no cover - optional dep absent
+        raise AttributeError(
+            f"qphase.backend.{name} is unavailable: {error}"
+        ) from error
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    """List the public names, including the lazily resolved backends."""
+    return sorted({*globals(), *_LAZY_BACKEND_EXPORTS})

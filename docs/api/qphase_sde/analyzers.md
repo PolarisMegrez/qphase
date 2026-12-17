@@ -234,6 +234,22 @@ the saved sample spacing should be reduced. The result is an operational
 finite-bandwidth first-order-coherence carrier; it is not guaranteed to equal
 the center of every peak when several spectral components coexist.
 
+**Time streaming.** The reduction keeps, per trajectory and readout, the complex
+correlation sum of every lag `0 .. maximum_lag_points` with its Neumaier
+compensation term and the number of pairs each lag really received; the
+trailing selection, phase fit, validity check and jackknife run once on the
+complete ensemble. The lag set and the history depth are configuration
+constants (`maximum_lag_points <= 256`), never the record length or a trial run
+of the estimator, so the state is bounded by the readouts and the lags. Each
+lag is normalized by **its own** valid pair count `S - lag` — the shared anchor
+grid of the delayed-product observables is deliberately not imposed on the
+correlation function — and the left sample is the conjugated one, so the phase
+of `C_W` grows by `+omega` per lag. Because the pair counts are real, an early
+stop only shortens every average and is accepted. A readout whose estimate
+fails (zero intensity, a censored record) publishes a full-width row of `NaN`
+candidates next to its `status` and `error` text instead of changing the
+product shape.
+
 ## `band_limited_carrier`
 
 Estimates the carrier of an experimentally filtered, long-time first-order
@@ -454,6 +470,18 @@ an explicit model-aware analysis, not by silently subtracting `1/2` here.
 All modes needed in `R` must be present in `engine.sde.record_modes`. Omit
 `modes` to analyze every recorded mode.
 
+**Time streaming.** The reduction keeps, per trajectory, the complex amplitude
+sum and the complex matrix sum `alpha_i conj(alpha_j)` (each with a Neumaier
+compensation term) plus the same matrix sum per statistical segment, and runs
+Hermitian projection, normalization, spectrum and the purity jackknife once on
+the complete ensemble. The state grows with the selected modes and the
+segments, never with the record length; the block temporaries are bounded by
+`time_chunk_samples` and the delivery capacity. The elements are `alpha_i
+conj(alpha_j)` — the second factor is conjugated, so the off-diagonal phase is
+`phi_i - phi_j`. Segmentation needs the final record length, so `time_blocks`
+combined with a possibly early stop is a planning blocker and a truncated
+stream is refused.
+
 ## `moment_statistics`
 
 Computes c-number occupation moments from recorded complex amplitudes:
@@ -529,6 +557,65 @@ all batches have been merged. Its backend workspace is bounded by
 materializing a quadratic-observable time series. Time blocks diagnose drift
 and are not treated as independent samples. No phase-space ordering correction
 is applied.
+
+**Time streaming.** The reduction stages the compiled matrices and centers once
+per point on the backend the samples live on, maps every chunk through the same
+quadratic form `Re(alpha^dagger Q alpha) - center` the `observable_transform`
+uses (one shared numerics layer) and folds the raw moment sums of order
+`1 .. max_order` per trajectory and per statistical segment. The centered form
+removes a large direct current before the powers are accumulated, and the
+accumulators are `float64` with Neumaier compensation whatever precision the
+record carries. The state grows with the observables, the order and the
+segments, never with the record length. Segmentation needs the final record
+length, so an early stop is refused.
+
+## `observable_transform`
+
+Maps complex field trajectories to real sampled-observable time series
+
+```text
+y_o(t) = Re(alpha^dagger Q_o alpha) - center_o
+```
+
+through the same Hermitian quadratic mathematics `quadratic_moments` uses
+(`qphase_sde.numerics.observable`); there is one evaluator, not two.
+
+```yaml
+analyser:
+  observable_transform:
+    units: "1"
+    modes: [0, 1]
+    observables:
+      energy:
+        matrix: [["1+0j", "0+0j"], ["0+0j", "1+0j"]]
+      cross:
+        matrix: [["0+0j", "0.5j"], ["-0.5j", "0+0j"]]
+        center: 0.25
+input_bindings:
+  observable_transform:
+    signal: input.trajectories
+```
+
+The output closes the `sampled_observable` template: the source scan /
+trajectory / time axes and `valid_length` are mirrored, the channel axis indexes
+the configured observables, and `channel_names`, `channel_units`,
+`matrices_requested`, `matrices_used`, `centers`, `reference_matrices` and the
+Hermitian residuals travel with the product. The transform declares no reducer,
+so its output is legal batch-locally (consumed inside the same trajectory
+batch) or when its consumers stay in the same batch; publishing it needs an
+incremental writer.
+
+**Time streaming.** The transform is block-local: `consume` maps one chunk to
+one view for its successors, keeps no sample of the record and reports
+`anchor_lag_samples = 0`, so every delivered sample produces its own observable
+sample and a successor's anchor grid is numbered by physical sample index. Its
+cross-chunk state is two counters and the staged observable definition; the
+chunk temporaries are billed by the delivery capacity. The output dtype is the
+real projection of the input stream dtype (`complex64 -> float32`,
+`complex128 -> float64`) and a real input stream is refused by the declaration.
+Publishing the intermediate series would need an incremental writer which V1
+does not have, so the planner blocks it (`required` fails, `auto` falls back to
+the materialized reference path).
 
 ## `multitime_observable`
 

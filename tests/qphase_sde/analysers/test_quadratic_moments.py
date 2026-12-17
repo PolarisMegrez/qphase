@@ -261,8 +261,17 @@ def test_quadratic_moments_retained_workspace_covers_ensemble_and_batches():
 
 def test_quadratic_moments_advertise_trajectory_batching():
     capabilities = _analyzer(
-        observables={"occupation": {"matrix": [[1.0]]}}
+        observables={"occupation": {"matrix": [[1.0]]}}, time_blocks=4
     ).execution_capabilities()
     assert capabilities.preferred_location == "backend"
     assert capabilities.supports_trajectory_batching is True
-    assert capabilities.supports_time_streaming is False
+    assert capabilities.supports_time_streaming is True
+    declaration = capabilities.time_streaming
+    assert declaration is not None
+    assert declaration.max_lookahead_samples == 0
+    assert declaration.statistical_blocks == 4
+    assert declaration.requires_known_length is True
+    assert declaration.supports_early_termination is False
+    # The declaration is only half of the contract: the consumer exists too.
+    assert _analyzer(observables={"occupation": {"matrix": [[1.0]]}}).time_consumer()
+

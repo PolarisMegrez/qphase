@@ -35,6 +35,7 @@ from ..contracts.streaming import (
     TimeConsumerContext,
     TimeConsumerSchema,
 )
+from ..numerics.compensation import neumaier_add
 
 __all__ = ["MomentStatisticsTimeConsumer", "MomentStatisticsTimeState"]
 
@@ -123,16 +124,6 @@ def _host_backend() -> Any:
         return np.zeros(shape, dtype)
 
     return SimpleNamespace(zeros=zeros)
-
-
-def _neumaier(xp: Any, total: Any, error: Any, addition: Any) -> None:
-    """Add ``addition`` to ``total`` with Neumaier compensation, in place."""
-    updated = total + addition
-    bigger = xp.abs(total) >= xp.abs(addition)
-    error += xp.where(
-        bigger, (total - updated) + addition, (addition - updated) + total
-    )
-    total[...] = updated
 
 
 class MomentStatisticsTimeConsumer:
@@ -393,8 +384,8 @@ class MomentStatisticsTimeConsumer:
         rows = xp.sum(intensity, axis=1)
         pairs = xp.einsum("rti,rtj->rij", intensity, intensity)
         count = int(stop - start)
-        _neumaier(xp, state.sums, state.sums_error, rows)
-        _neumaier(xp, state.products, state.products_error, pairs)
+        neumaier_add(state.sums, state.sums_error, rows, xp=xp)
+        neumaier_add(state.products, state.products_error, pairs, xp=xp)
         state.counts += count
         boundaries = state.boundaries
         for block in range(state.n_blocks):
@@ -412,17 +403,17 @@ class MomentStatisticsTimeConsumer:
                 window = intensity[:, first:last, :]
                 block_rows = xp.sum(window, axis=1)
                 block_pairs = xp.einsum("rti,rtj->rij", window, window)
-            _neumaier(
-                xp,
+            neumaier_add(
                 state.block_sums[block],
                 state.block_sums_error[block],
                 block_rows,
+                xp=xp,
             )
-            _neumaier(
-                xp,
+            neumaier_add(
                 state.block_products[block],
                 state.block_products_error[block],
                 block_pairs,
+                xp=xp,
             )
             state.block_counts[block] += int(overlap)
 

@@ -14,6 +14,7 @@ Public API
 ``compile_quadratic_observables`` : Validate specs and compile them for
     backend evaluation.
 ``stage_quadratic_observables`` : Stage used matrices/centers on a backend.
+``stage_quadratic_observables_for_dtype`` : Stage them for a known sample dtype.
 ``evaluate_quadratic_observables`` : Backend einsum evaluator.
 ``complex_matrix_json`` : Strict-JSON complex matrix representation.
 """
@@ -34,6 +35,7 @@ __all__ = [
     "complex_matrix_json",
     "evaluate_quadratic_observables",
     "stage_quadratic_observables",
+    "stage_quadratic_observables_for_dtype",
 ]
 
 
@@ -173,6 +175,29 @@ def stage_quadratic_observables(
     """Stage used matrices and centers on ``backend`` matching ``values``."""
     matrices = backend.asarray(compiled.matrices_used, dtype=values.dtype)
     centers = backend.asarray(compiled.centers, dtype=values.real.dtype)
+    return matrices, centers
+
+
+def stage_quadratic_observables_for_dtype(
+    compiled: CompiledQuadraticObservables, dtype: Any, backend: BackendBase
+) -> tuple[Any, Any]:
+    """Stage used matrices and centers on ``backend`` for one sample dtype.
+
+    The time-streaming consumers know the sample dtype of their stream from the
+    input schema before any sample arrives, so they stage the very same arrays
+    :func:`stage_quadratic_observables` would build from a sample array. A
+    non-complex sample dtype is refused: a Hermitian quadratic form needs the
+    complex field amplitudes.
+    """
+    resolved = np.dtype(dtype)
+    if resolved.kind != "c":
+        raise TypeError(
+            "Hermitian quadratic observables need complex field samples, got "
+            f"dtype {resolved.name}"
+        )
+    real_dtype = np.zeros(0, dtype=resolved).real.dtype
+    matrices = backend.asarray(compiled.matrices_used, dtype=resolved)
+    centers = backend.asarray(compiled.centers, dtype=real_dtype)
     return matrices, centers
 
 

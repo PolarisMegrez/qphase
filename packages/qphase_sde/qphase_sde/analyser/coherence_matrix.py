@@ -27,6 +27,7 @@ from ..contracts.analyser import (
     AnalyserExecutionCapabilities,
     AnalyserWorkspaceEstimate,
     AnalyserWorkspaceRequest,
+    TimeStreamingDeclaration,
 )
 from ..products import TypedAxisSpec, assemble_typed_product, stack_payload_leaves
 from .base import (
@@ -194,16 +195,43 @@ class CoherenceMatrixAnalyser(Analyser):
         return AnalyserExecutionCapabilities(
             preferred_location="backend",
             supports_trajectory_batching=True,
-            supports_time_streaming=False,
+            supports_time_streaming=True,
             supports_scan_tiling=True,
+            time_streaming=_time_streaming_declaration(
+                cast(CoherenceMatrixConfig, self.config)
+            ),
         )
+
+    def time_consumer(self) -> Any:
+        """Return the time-chunk consumer that complements the declaration."""
+        from .coherence_matrix_stream import CoherenceMatrixTimeConsumer
+
+        return CoherenceMatrixTimeConsumer(self)
+
+    def resolve_time_streaming(self, schema: Any) -> TimeStreamingDeclaration:
+        """Resolve the declaration against the actual input stream schema.
+
+        ``modes=None`` selects every recorded mode, so only the input schema
+        fixes the channel count, the ``n_modes x n_modes`` complex matrix
+        accumulator and its bounded state size. An explicit mode list is mapped
+        onto the incoming stream's channel labels.
+        """
+        config = cast(CoherenceMatrixConfig, self.config)
+        if config.modes is None:
+            channels = len(schema.modes)
+        else:
+            incoming = {int(mode) for mode in schema.modes}
+            channels = sum(1 for mode in config.modes if int(mode) in incoming)
+        return _time_streaming_declaration(config, resolved_channels=channels)
 
     def workspace(self, request: AnalyserWorkspaceRequest) -> AnalyserWorkspaceEstimate:
         config = cast(CoherenceMatrixConfig, self.config)
         n_modes = (
             len(config.modes) if config.modes is not None else request.n_channels
         )
-        chunk = min(config.time_chunk_samples, request.saved_samples)
+        # One reduced window is bounded by the delivery capacity, never by the
+        # complete record length (task book §8.1/M4a).
+        chunk = min(config.time_chunk_samples, request.delivery_samples)
         chunk_bytes = request.n_traj * chunk * n_modes * 4 * request.real_itemsize
         matrix_bytes = request.n_traj * n_modes * n_modes * 2 * request.real_itemsize
         amplitude_bytes = request.n_traj * n_modes * 2 * request.real_itemsize
@@ -612,6 +640,69 @@ def _block_boundaries(n_samples: int, requested: int, minimum: int) -> np.ndarra
     maximum = max(1, n_samples // minimum)
     count = min(requested, maximum)
     return np.linspace(0, n_samples, count + 1, dtype=int)
+
+
+def _resolved_channel_count(config: CoherenceMatrixConfig) -> int | None:
+    """Channel count of the configured selection, or None when unresolved."""
+    if config.modes is None:
+        return None
+    return len(config.modes)
+
+
+def _time_streaming_declaration(
+    config: CoherenceMatrixConfig,
+    *,
+    resolved_channels: int | None = None,
+) -> TimeStreamingDeclaration:
+    """Bounded-state facts of the coherence-matrix time consumer.
+
+    The state is one complex amplitude sum and one complex
+    ``n_modes x n_modes`` matrix sum per trajectory, each with its Neumaier
+    compensation term and each repeated for the statistical segments of
+    ``time_blocks`` (§7.1). The segmentation divides the *valid* record into
+    ``floor(k * S / K)`` samples through the existing block boundaries, so it
+    needs the final length: a possible early stop is not compatible with it and
+    the declaration says so instead of segmenting a truncated record.
+
+    ``modes=None`` has no configuration channel count; the *final* declaration
+    resolved against the input schema supplies ``resolved_channels`` (every
+    incoming channel) and sizes the ``O(A^2)`` matrix accumulators from it.
+    Without a schema the declaration stays unresolved (zero channels), so the
+    planner refuses to guess a one-channel state.
+    """
+    blocks = int(config.time_blocks)
+    n_modes = _resolved_channel_count(config)
+    if n_modes is None:
+        n_modes = None if resolved_channels is None else int(resolved_channels)
+        if not n_modes:
+            return TimeStreamingDeclaration(
+                max_lookahead_samples=0,
+                real_channels=0,
+                statistical_blocks=blocks,
+                retains_covariance=True,
+                state_bytes_per_trajectory=0,
+                state_bytes_per_point=0,
+                sampling_stride=None,
+                supports_early_termination=False,
+                requires_known_length=True,
+            )
+    # Per trajectory: the amplitude sum and the matrix sum with their Neumaier
+    # compensation terms (complex128), the per-segment matrix sums and the
+    # 64-bit sample count.
+    per_trajectory = 2 * 16 * (n_modes + (1 + blocks) * n_modes * n_modes) + 8
+    # Per point: the per-segment sample counts and the segment boundaries.
+    per_point = blocks * 8 + (blocks + 1) * 8
+    return TimeStreamingDeclaration(
+        max_lookahead_samples=0,
+        real_channels=n_modes,
+        statistical_blocks=blocks,
+        retains_covariance=True,
+        state_bytes_per_trajectory=per_trajectory,
+        state_bytes_per_point=per_point,
+        sampling_stride=None,
+        supports_early_termination=False,
+        requires_known_length=True,
+    )
 
 
 def _hermitian(matrix: np.ndarray) -> np.ndarray:

@@ -204,6 +204,16 @@ Re Tr[W H(R) R] / Tr[W R].
 首延迟相干度很低时，应减小保存采样间隔。输出是有限探测带宽下可操作的一阶相干载频；
 多个谱分量共存时，它不保证等于每个谱峰的中心。
 
+**时间流式。** 归约按轨迹、读出与延迟 `0 .. maximum_lag_points` 保存复相关和
+（带 Neumaier 补偿项），并记录每个延迟实际收到的对数；选择、相位拟合、有效性判定
+与 jackknife 只在完整系综上做一次。延迟集合与历史深度是配置常数
+（`maximum_lag_points <= 256`），不随记录长度、也不随试算结果变化，因此状态规模
+只由读出数与延迟数决定。每个延迟用**各自**有效对数 `S - lag` 归一化——不把延迟
+乘积可观测量的「统一锚点」网格强加给相关函数；左端样本取共轭，所以 `C_W` 的相位
+每延迟增长 `+omega`。由于对数如实记录，提前结束只会缩短各延迟的平均，因而被接受。
+估计失败的读出（强度为零、记录被 NaN 删除）发布整宽度的 `NaN` 候选行并附上
+`status` 与 `error` 文本，产品形状不随成败变化。
+
 ## `band_limited_carrier`
 
 该插件从已有 PSD dataset 估计经过实验带宽筛选后的长时一阶相干载频。它作为
@@ -387,6 +397,14 @@ model-aware 的分析实现，而不是在通用插件中静默减去 `1/2`。
 `R` 所需的全部模式必须包含在 `engine.sde.record_modes` 中。省略 `modes`
 表示分析所有已记录模式。
 
+**时间流式。** 归约按轨迹保存复振幅和与复矩阵和 `alpha_i conj(alpha_j)`（各带
+Neumaier 补偿项），并按统计段保留同样的矩阵和；Hermitian 化、归一化、谱与纯度
+jackknife 只在完整系综上做一次。状态随所选模式数与段数增长，不随记录长度增长；
+块内临时区受 `time_chunk_samples` 与交付容量限制。矩阵元定义为 `alpha_i
+conj(alpha_j)`——第二个因子取共轭，因此非对角元相位是 `phi_i - phi_j`；交换共轭
+会转置矩阵并反转相位。分段依赖最终记录长度，所以 `time_blocks` 与「可能提前
+结束」的 observer 组合会被规划期阻断，截断的流也会被拒绝而不是按错段发布。
+
 ## `moment_statistics`
 
 该 analyser 从记录的复振幅计算通用的 c-number 占据数矩：
@@ -454,6 +472,51 @@ analyser:
 后端工作区受 `time_chunk_samples` 限制，因此可与 `trajectory_output: null` 配合，
 不会物化完整二次型时序。时间块只用于平稳性诊断，不视为独立样本；插件也不
 自动进行相空间排序修正。
+
+**时间流式。** 归约在每个扫描点把编译好的矩阵与中心值一次性 stage 到样本所在的
+后端，把每个块映射成与 `observable_transform` 相同的二次型
+`Re(alpha^dagger Q alpha) - center`（同一数值层），再按轨迹与统计段累计
+`1 .. max_order` 阶原点矩。中心化形式在累计幂之前就去掉了大直流分量，累加器
+按 float64 加 Neumaier 补偿（无论记录精度）。状态随可观测量数、阶数与段数增长，
+不随记录长度增长。分段依赖最终记录长度，因此拒绝提前结束的流。
+
+## `observable_transform`
+
+把复振幅轨迹映射为实采样可观测量时序
+
+```text
+y_o(t) = Re(alpha^dagger Q_o alpha) - center_o
+```
+
+所用数学与 `quadratic_moments` 完全相同（`qphase_sde.numerics.observable`），
+只有一套求值实现。
+
+```yaml
+analyser:
+  observable_transform:
+    units: "1"
+    modes: [0, 1]
+    observables:
+      energy:
+        matrix: [["1+0j", "0+0j"], ["0+0j", "1+0j"]]
+input_bindings:
+  observable_transform:
+    signal: input.trajectories
+```
+
+输出闭合 `sampled_observable` 模板：镜像源 scan / trajectory / time 轴与
+`valid_length`，通道轴为配置的可观测量，并携带 `channel_names`、
+`channel_units`、`matrices_requested`、`matrices_used`、`centers`、
+`reference_matrices` 与 Hermitian 残差。该变换不声明 reducer，其输出只能批次
+内使用或在不分批时执行；发布它需要增量写能力。
+
+**时间流式。** 该变换是块内变换：`consume` 把一个块映射成一个视图交给后继，
+不保存任何记录样本，声明 `anchor_lag_samples = 0`，因此每个交付样本都产出
+自己的可观测量样本，后继的锚点网格按物理样本编号。跨块状态只有两个计数器与
+已 stage 的二次型定义；块内临时区按交付容量计费。输出 dtype 随输入 dtype 的实
+投影（`complex64 -> float32`、`complex128 -> float64`），实数输入流会被声明拒绝。
+发布中间时序需要 V1 尚无的增量 writer，因此规划期阻断（`required` 失败，`auto`
+回退到物化参照路径）。
 
 ## `multitime_observable`
 

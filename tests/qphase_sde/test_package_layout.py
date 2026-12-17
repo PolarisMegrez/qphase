@@ -40,6 +40,7 @@ REMOVED_PACKAGES = ("math",)
 RUNTIME_MODULES = ("buffers", "scan")
 NUMERICS_MODULES = (
     "band_limited",
+    "compensation",
     "coordinates",
     "finite_delay",
     "multitime",

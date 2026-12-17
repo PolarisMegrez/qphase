@@ -180,7 +180,9 @@ class MomentStatisticsAnalyser(Analyser):
         )
         blocks = int(config.time_blocks)
         product_itemsize = 8
-        chunk = min(config.time_chunk_samples, request.saved_samples)
+        # One folded window is bounded by the delivery capacity, never by the
+        # complete record length (task book §8.1/M4a).
+        chunk = min(config.time_chunk_samples, request.delivery_samples)
         # Selected complex values, real intensities, and conservative contraction
         # workspace. These arrays are bounded by time_chunk_samples.
         backend_workspace = request.n_traj * chunk * n_modes * request.real_itemsize * 4

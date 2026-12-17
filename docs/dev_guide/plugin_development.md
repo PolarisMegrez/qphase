@@ -224,6 +224,12 @@ Optional hooks: `resolve_time_streaming(schema)` and the consumer's
 actual input stream (channel count, dtype, sample count) and are checked again
 against each other.
 
+A second optional hook, `time_streaming_modes()`, states which **incoming
+channels** the time consumer reads: without it the planner selects columns by
+`config.modes`; returning `None` means "every incoming channel"
+(`coherence_carrier` needs that: its `modes` name the bare-mode readouts it
+measures, while its readout matrices index the whole recorded mode vector).
+
 A **transform** (``kind="transform"``, output a `TimeSeriesDataset`) returns
 `TimeChunk` views from `consume`/`finalize` and declares its output contract:
 `anchor_lag_samples` (trailing anchors that lack future samples),

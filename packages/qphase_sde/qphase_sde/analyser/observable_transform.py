@@ -43,6 +43,7 @@ from ..contracts.analyser import (
     AnalyserExecutionCapabilities,
     AnalyserWorkspaceEstimate,
     AnalyserWorkspaceRequest,
+    TimeStreamingDeclaration,
 )
 from ..contracts.quantities import SAMPLED_OBSERVABLE_PRODUCT, SDEQuantity
 from ..numerics.observable import (
@@ -106,6 +107,42 @@ class ObservableTransformConfig(PluginConfigBase):
         return self
 
 
+def _time_streaming_declaration(
+    config: ObservableTransformConfig,
+    *,
+    input_dtype: str | None = None,
+) -> TimeStreamingDeclaration:
+    """Time-streaming declaration of one instance against an input dtype.
+
+    The transform emits one real channel per configured observable and drops
+    no anchor: every delivered sample produces its own observable sample
+    (``anchor_lag_samples=0``), so a successor's anchor grid is the delivered
+    sample grid. The state is two counters and the staged observable matrices,
+    none of which grows with the record; the output dtype is the real
+    projection of the input stream dtype and is only known once the stream is
+    (``input_dtype=None`` leaves it unresolved).
+    """
+    from ..numerics.multitime import real_dtype_of
+
+    names = tuple(config.observables)
+    dtype = None if input_dtype is None else str(real_dtype_of(input_dtype))
+    return TimeStreamingDeclaration(
+        max_lookahead_samples=0,
+        real_channels=len(names),
+        statistical_blocks=1,
+        state_bytes_per_trajectory=0,
+        state_bytes_per_point=64,
+        sampling_stride=None,
+        supports_early_termination=True,
+        requires_known_length=False,
+        anchor_lag_samples=0,
+        output_dtype=dtype,
+        output_modes=tuple(range(len(names))),
+        channel_names=names,
+        units=tuple(config.units for _ in names),
+    )
+
+
 def validate_mode_indices(raw_modes: Any, n_channel: int) -> tuple[int, ...]:
     """Validate the ``mode_indices`` product attribute against the channel axis.
 
@@ -148,9 +185,40 @@ class ObservableTransformAnalyser(Analyser):
         return AnalyserExecutionCapabilities(
             preferred_location="backend",
             supports_trajectory_batching=True,
-            supports_time_streaming=False,
+            supports_time_streaming=True,
             supports_scan_tiling=True,
+            time_streaming=_time_streaming_declaration(
+                cast(ObservableTransformConfig, self.config)
+            ),
         )
+
+    def time_consumer(self) -> Any:
+        """Return the block-local transform consumer of the declaration."""
+        from .observable_transform_stream import ObservableTransformTimeConsumer
+
+        return ObservableTransformTimeConsumer(self)
+
+    def resolve_time_streaming(self, schema: Any) -> TimeStreamingDeclaration:
+        """Resolve the declaration against the actual input stream schema.
+
+        The observable channels, their labels and their units come from the
+        configuration; only the output dtype follows the stream's sample
+        precision, so the final declaration is resolved once the input dtype is
+        known. A non-complex input stream is refused: the quadratic form needs
+        complex field amplitudes.
+        """
+        from ..contracts.streaming import TimeConsumerContractError
+        from ..numerics.multitime import real_dtype_of
+
+        config = cast(ObservableTransformConfig, self.config)
+        try:
+            real_dtype_of(schema.dtype)
+        except TypeError as error:
+            raise TimeConsumerContractError(
+                "observable_transform needs complex field amplitudes but the "
+                f"input stream carries {schema.dtype}: {error}"
+            ) from error
+        return _time_streaming_declaration(config, input_dtype=schema.dtype)
 
     def workspace(self, request: AnalyserWorkspaceRequest) -> AnalyserWorkspaceEstimate:
         """Estimate per-invocation workspace; the transform retains nothing.
@@ -160,7 +228,11 @@ class ObservableTransformAnalyser(Analyser):
         current physical batch (``request.n_traj``) counts. The invocation
         peak covers the selected complex view, the staged matrices and
         centers, the complex contraction ``z = alpha^dagger Q alpha`` and the
-        final real output.
+        final real output, and it is bounded by the samples of *one delivery*
+        (``request.delivery_samples``) — the materialized reference path hands
+        over the whole record in one call, a time-streamed plan hands over one
+        chunk at a time, so no record-sized array is billed for a streamed
+        transform (task book §8.1/M4a).
         """
         config = cast(ObservableTransformConfig, self.config)
         n_observables = len(config.observables)
@@ -168,7 +240,7 @@ class ObservableTransformAnalyser(Analyser):
             len(config.modes) if config.modes is not None else request.n_channels
         )
         complex_itemsize = 2 * request.real_itemsize
-        batch_samples = request.n_traj * request.saved_samples
+        batch_samples = request.n_traj * request.delivery_samples
         invocation = (
             batch_samples * n_modes * complex_itemsize
             + n_observables * (n_modes * n_modes + 1) * complex_itemsize
