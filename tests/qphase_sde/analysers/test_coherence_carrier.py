@@ -169,7 +169,7 @@ def test_coherence_carrier_invocation_workspace_tracks_physical_batch():
     common = dict(
         trajectory_bytes=1,
         saved_samples=512,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
         total_n_traj=128,
@@ -199,7 +199,7 @@ def test_coherence_carrier_retained_workspace_covers_ensemble_and_batches():
             n_traj=32,
             total_n_traj=100,
             saved_samples=512,
-            n_record_modes=3,
+            n_channels=3,
             real_itemsize=8,
             backend_name="numpy",
         )

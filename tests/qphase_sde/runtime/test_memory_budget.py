@@ -937,13 +937,22 @@ def _moment_stream_budget_plan(*, scan_size, memory_mib):
 def test_cross_tile_products_enter_the_planning_decision():
     """B4: persistent tile products grow with the scan and can force refusal.
 
-    Three modes, 1024 trajectories per point, two per-trajectory products at
-    eight bytes: 1024 * (3 + 3^2) * 8 = 96 KiB of product per scan point. A
-    fixed batch and fixed chunk geometry do not make that go away: every point
-    of the scan keeps its finalized product until the final merge, so the
-    retained amount scales with scan_size and a tight budget refuses the job.
+    Three modes, 1024 trajectories per point, float64 products: the persistent
+    product of one point is the per-trajectory moments of the whole ensemble
+    ``1024 * (3 + 3^2) * 8 = 96 KiB`` plus the statistical segments of
+    ``time_blocks=2`` and the point summary arrays, so the product that grows
+    with the scan is larger than the two per-trajectory arrays alone. A fixed
+    batch and fixed chunk geometry do not make that go away: every point of the
+    scan keeps its finalized product until the final merge, so the retained
+    amount scales with scan_size and a tight budget refuses the job.
     """
-    per_point = 1024 * (3 + 3 * 3) * 8
+    n_modes = 3
+    blocks = 2
+    per_point = (
+        1024 * (n_modes + n_modes * n_modes) * 8  # per-trajectory moments
+        + blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8  # segments
+        + (4 * n_modes + 5 * n_modes * n_modes) * 8  # point summary arrays
+    )
     small = _moment_stream_budget_plan(scan_size=8, memory_mib=8)
     larger = _moment_stream_budget_plan(scan_size=16, memory_mib=8)
     assert small.budget is not None and larger.budget is not None
@@ -970,15 +979,16 @@ def test_cross_tile_products_enter_the_planning_decision():
     assert scan_small["products.tile_retained"].host_bytes == 8 * per_point
     assert scan_small["products.merge_output"].host_bytes == 8 * per_point
     # The jackknife/finalize workspace of the current point is not multiplied
-    # by the scan size.
-    for plan in (small, larger):
+    # by the scan size: the same point-level workspace serves 8 and 16 points.
+    finalize = {}
+    for scan_size, plan in ((8, small), (16, larger)):
         assert plan.budget is not None
-        finalize = {
+        finalize[scan_size] = {
             entry.item: entry
             for entry in plan.budget.stage("batch_finalize").entries
         }["products.finalize_workspace"]
-        assert finalize.host_bytes > 0
-        assert finalize.host_bytes < per_point * 8
+        assert finalize[scan_size].host_bytes > 0
+    assert finalize[8].host_bytes == finalize[16].host_bytes
     assert (
         larger.budget.host_peak_bytes > small.budget.host_peak_bytes
     )
@@ -1068,3 +1078,166 @@ def test_parallel_wildcard_instances_are_billed_by_resolved_state():
     # The resolved channel count also feeds the shared statistics accumulators.
     assert two["statistics.per_trajectory_state"].host_bytes == batch * 3 * 3 * 8
     assert two["statistics.covariance"].host_bytes == batch * 3 * 3 * 8
+
+
+def _lag_transform_scan_plan(
+    *, scan_size, memory_mib, n_traj=1024, time_blocks=8, wide=True
+):
+    """Plan one 3-mode -> transform -> 2 wildcard moments scan.
+
+    Three complex modes are recorded; the lag-1 transform emits twelve real
+    channels with one anchor fewer than its input; two ``moment_statistics``
+    instances with ``modes=None`` consume the transformed stream, so their
+    channel count is only fixed by the resolved phase of each node. With
+    ``wide=False`` the transform is a three-channel passthrough, which isolates
+    the channel count as the only difference between the two plans.
+    """
+    from qphase.core.registry import discovery, registry
+
+    from .test_time_streaming import (
+        _DelayTransform,
+        _RealChannelsLagTransform,
+        _transform_graph,
+    )
+
+    discovery.discover_plugins()
+    graph = _transform_graph(downstream=("low", "high"))
+
+    def wildcard():
+        # No ``modes`` key: every channel of the transformed stream is read.
+        return registry.create_plugin_instance(
+            "analyser",
+            {
+                "name": "moment_statistics",
+                "time_blocks": int(time_blocks),
+                "min_block_samples": 2,
+            },
+        )
+
+    analysers = {
+        "filter": (
+            _RealChannelsLagTransform(channels_in=3)
+            if wide
+            else _DelayTransform(delay=0, channels=3)
+        ),
+        "low": wildcard(),
+        "high": wildcard(),
+    }
+    grid = SimpleNamespace(
+        size=int(scan_size),
+        shape=(int(scan_size),),
+        axes={},
+        combine="cartesian",
+    )
+    return build_execution_plan(
+        config=EngineConfig(
+            t0=0.0,
+            t1=0.64,
+            dt=0.01,
+            n_traj=int(n_traj),
+            seed=3,
+            rng_group_size=64,
+            analysis_stride=1,
+            time_streaming="required",
+            trajectory_batching="off",
+            trajectory_output=None,
+        ),
+        grid=grid,
+        model=_Model(),
+        backend=NumpyBackend(),
+        integrator=SimpleNamespace(config=SimpleNamespace(chunk_steps=4)),
+        analysers=analysers,
+        resources=SimpleNamespace(memory_limit_mib=memory_mib),
+        product_graph=graph,
+        job="lag-transform-wildcards",
+    )
+
+
+def test_transformed_channels_are_billed_by_each_node_and_grow_with_the_scan():
+    """M3d: a downstream wildcard consumer is billed for the transformed stream.
+
+    Three complex modes become twelve real channels through a lag-1 transform,
+    and two ``modes=None`` consumers read that stream. The transformed count
+    decides the persistent product, the accumulator state, the final merge and
+    the tile decision: 1024 trajectories of twelve channels are billed
+    ``1024 * (12 + 12^2) * 8 = 1.2188 MiB`` of per-trajectory product per point
+    per consumer, thirteen times the ``1024 * (3 + 3^2) * 8 = 96 KiB`` the
+    pre-transform record would have suggested.
+    """
+    scan = 8
+    plan = _lag_transform_scan_plan(scan_size=scan, memory_mib=150)
+    assert plan.budget is not None
+    assert plan.time_streaming_resolved == "time_streamed"
+    # The per-point working set of the twelve-channel consumers is larger than
+    # one tile of the scan, so the scan is tiled past one point per tile.
+    assert plan.scan_tile_size == 1
+    assert plan.tile_count == scan
+
+    n_traj = 1024
+    n_modes = 12
+    blocks = 8
+    per_consumer_product = (
+        n_traj * (n_modes + n_modes * n_modes) * 8  # per-trajectory moments
+        + blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8  # segments
+        + (4 * n_modes + 5 * n_modes * n_modes) * 8  # point summary arrays
+    )
+    per_point_product = 2 * per_consumer_product
+    record_product = n_traj * (3 + 3 * 3) * 8
+    assert n_traj * (n_modes + n_modes * n_modes) * 8 == 13 * record_product
+    # 96 KiB per point x 1000 points against 1.2188 MiB x 1000 points.
+    assert record_product * 1000 == int(93.75 * MIB)
+    assert n_traj * (n_modes + n_modes * n_modes) * 8 * 1000 == int(1218.75 * MIB)
+
+    entries = {
+        entry.item: entry
+        for stage in plan.budget.stages
+        for entry in stage.entries
+    }
+    retained = entries["products.tile_retained"]
+    assert retained.host_bytes == scan * per_point_product
+    # The final merge holds the tile inputs next to the concatenated product.
+    assert entries["products.merge_output"].host_bytes == scan * per_point_product
+    scan_stage = {
+        entry.item: entry for entry in plan.budget.stage("scan_finalize").entries
+    }
+    assert scan_stage["products.tile_retained"].host_bytes == scan * per_point_product
+    assert scan_stage["products.merge_output"].host_bytes == scan * per_point_product
+    # Both copies of the scan's product at the final merge, in bytes.
+    assert 2 * scan * per_point_product == 41_740_288
+
+    # Every consumer's accumulator state carries the twelve-channel, per-segment
+    # compensator pair the declaration fixes.
+    per_trajectory_state = 2 * (1 + blocks) * (n_modes + n_modes * n_modes) * 8
+    assert (
+        entries["statistics.declared_trajectory_state"].host_bytes
+        == n_traj * 2 * per_trajectory_state
+    )
+    assert (
+        entries["statistics.declared_point_state"].host_bytes
+        == 2 * (blocks * 8 + (blocks + 1) * 8)
+    )
+
+    # The node plans report the same numbers the decision used, and they name
+    # the stream the consumers really read.
+    nodes = {node.analyser: node for node in plan.node_plans}
+    assert nodes["filter"].output_channels == 12
+    assert nodes["filter"].input_channels == 3
+    assert nodes["filter"].output_samples == 64
+    for label in ("low", "high"):
+        node = nodes[label]
+        assert node.input_channels == 12
+        assert node.real_channels == 12
+        assert node.input_dtype == "float64"
+        assert node.planned_samples == 64
+        assert node.final_product_bytes == per_consumer_product
+        assert node.accumulated_bytes == scan * per_consumer_product
+
+    # A tight budget separates the two chains: behind the three-channel
+    # passthrough the same scan fits 60 MiB in several tiles, while the
+    # twelve-channel chain needs more than 60 MiB for a single point and is
+    # refused before anything is allocated or drawn.
+    narrow = _lag_transform_scan_plan(scan_size=scan, memory_mib=60, wide=False)
+    assert narrow.tile_count > 1
+    assert narrow.memory.estimated_host_peak_bytes <= 60 * MIB
+    with pytest.raises(SDEMemoryPlanningError, match="working-set budget"):
+        _lag_transform_scan_plan(scan_size=scan, memory_mib=60)

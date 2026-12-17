@@ -30,13 +30,19 @@ from qphase_sde.contracts.analyser import (
     AnalyserWorkspaceEstimate,
     TimeStreamingDeclaration,
 )
-from qphase_sde.contracts.streaming import TimeChunk, owned_copy
+from qphase_sde.contracts.streaming import (
+    TimeChunk,
+    TimeChunkEnd,
+    TimeConsumerCapabilities,
+    owned_copy,
+)
 from qphase_sde.engine import Engine, EngineConfig
 from qphase_sde.graph import compile_product_graph
 from qphase_sde.integrator.euler_maruyama import EulerMaruyama
 from qphase_sde.observer import FirstPassageObserver
 from qphase_sde.planning import (
     SDEMemoryPlanningError,
+    StreamedPlanUnavailableError,
     build_execution_plan,
 )
 from qphase_sde.runtime.simulation_loop import TrajectoryDivergenceError
@@ -2189,7 +2195,7 @@ def test_a_retaining_consumer_receives_bounded_owned_history():
     delivered = np.zeros((transform.calls[0][5].shape[0], 0, 2), dtype=complex)
     capacity = history_len + 1
     seen_lengths: list[int] = []
-    for start, stop, h_start, h_stop, h_values, current in transform.calls:
+    for start, _stop, h_start, h_stop, h_values, current in transform.calls:
         if delivered.shape[1] == 0:
             assert h_values is None
         else:
@@ -2421,6 +2427,15 @@ def test_a_transform_may_change_channels_dtype_and_effective_samples():
         assert node["real_channels"] == 12
         assert node["planned_samples"] == 40
         assert node["input_dtype"] == "float64"
+        # The per-point product the plan reports for this consumer is billed at
+        # the twelve transformed channels it reads, not at the three recorded
+        # modes behind the transform.
+        n_traj, n_modes, blocks = 2, 12, 2
+        assert node["final_product_bytes"] == (
+            n_traj * (n_modes + n_modes * n_modes) * 8
+            + blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8
+            + (4 * n_modes + 5 * n_modes * n_modes) * 8
+        )
 
     # One shared transform call per delivered chunk, not one per successor.
     delivered_chunks = int(plan["time_plan"]["time_chunk_count"]) + 1
@@ -2446,8 +2461,15 @@ def test_a_transform_may_change_channels_dtype_and_effective_samples():
         },
         graph=_moment_graph_two(
             {
-                "low": {"plugin": "moment_statistics", "config": {"modes": [0, 1, 2], "time_blocks": 2, "min_block_samples": 2}},
-                "high": {"plugin": "moment_statistics", "config": {"modes": [0, 1, 2], "time_blocks": 2, "min_block_samples": 2}},
+                label: {
+                    "plugin": "moment_statistics",
+                    "config": {
+                        "modes": [0, 1, 2],
+                        "time_blocks": 2,
+                        "min_block_samples": 2,
+                    },
+                }
+                for label in ("low", "high")
             }
         ),
         model=_three_mode_growth_model(),
@@ -2498,3 +2520,242 @@ def test_streamed_initial_state_is_selected_by_physical_mode():
     samples = np.arange(steps + 1) * dt
     expected = float(np.mean((5.0 + samples) ** 2))
     np.testing.assert_allclose(occupation[0], expected, rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# M3d: the runtime sees the planned sample spacing and owns sample integrity
+# ---------------------------------------------------------------------------
+
+
+class _SchemaRecorder(_DelayTransform):
+    """A transform that records every input schema it is resolved against."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.resolutions = []
+        self.prepared = []
+
+    def resolve_time_streaming(self, schema):
+        self.resolutions.append(schema)
+        return self.execution_capabilities().time_streaming
+
+    def prepare(self, schema, plan, backend):
+        self.prepared.append(schema)
+        return super().prepare(schema, plan, backend)
+
+
+def test_the_runtime_resolves_consumers_against_the_planned_sample_dt():
+    """M3d: planning and execution hand a consumer the same sample spacing.
+
+    ``TimeStreamingInputSchema.dt`` was a placeholder zero at run time while
+    the planner resolved it with the real analysis spacing. A declaration that
+    reads the time axis — physical time, frequency or an integration limit —
+    has to see one input description in both phases.
+    """
+    dt = 0.01
+    stride = 2
+    sample_dt = dt * stride
+    discovery.discover_plugins()
+    graph = _transform_graph(downstream=("moments",))
+    transform = _SchemaRecorder(delay=0, channels=2)
+    bundle = _run(
+        streaming="required",
+        analysers={
+            "filter": transform,
+            "moments": _moment_analyser(modes=[0], time_blocks=2),
+        },
+        graph=graph,
+        integrator=_CountingEuler(chunk_steps=7),
+        analysis_stride=stride,
+        t1=0.4,
+        dt=dt,
+        n_traj=2,
+        ic=[[1.0 + 0.0j, 0.0 + 0.0j]],
+    )
+    assert (
+        bundle.metadata["execution_plan"]["time_streaming_resolved"]
+        == "time_streamed"
+    )
+    assert bundle.metadata["sample_dt"] == sample_dt
+    # The planner resolved the declaration node by node and the runtime
+    # resolved it again when it compiled the consumer: every resolution carries
+    # the real spacing, none carries the old zero placeholder.
+    assert len(transform.resolutions) >= 2
+    assert {float(item.dt) for item in transform.resolutions} == {sample_dt}
+    # The state of every point is prepared against the same spacing.
+    assert transform.prepared
+    assert {float(item.dt) for item in transform.prepared} == {sample_dt}
+
+
+class _ChunkRecorder:
+    """A time consumer that trusts what the scheduler hands it.
+
+    It keeps no length check of its own on purpose: the tests below prove the
+    *scheduler* catches a gap, a repeat and a truncated record, not a consumer
+    that happens to validate its own input.
+    """
+
+    def __init__(self, declaration, *, kind="time_reduction"):
+        self.declaration = declaration
+        self.kind = kind
+
+    def execution_capabilities(self):
+        return AnalyserExecutionCapabilities(
+            supports_time_streaming=True, time_streaming=self.declaration
+        )
+
+    def time_consumer(self):
+        return self
+
+    def capabilities(self):
+        return TimeConsumerCapabilities(
+            kind=self.kind,
+            bounded_state=True,
+            supports_early_termination=self.declaration.supports_early_termination,
+        )
+
+    def prepare(self, schema, plan, backend):
+        del plan, backend
+        return SimpleNamespace(
+            ranges=[], dt=float(schema.dt), modes=tuple(schema.modes)
+        )
+
+    def consume(self, chunk, state, context):
+        del context
+        state.ranges.append((int(chunk.sample_start), int(chunk.sample_stop)))
+
+    def finalize(self, state, end):
+        del end
+        return {"chunks": tuple(state.ranges)}
+
+    def checkpoint(self, state):  # pragma: no cover - not exercised here
+        return {}
+
+    def restore(self, snapshot, plan, backend):  # pragma: no cover
+        return None
+
+
+def _recorded_schedule(*, planned_samples, supports_early_termination=False):
+    from qphase_sde.runtime.streaming import (
+        CompiledTimeConsumer,
+        TimeConsumerSchedule,
+    )
+
+    declaration = TimeStreamingDeclaration(
+        real_channels=2,
+        supports_early_termination=supports_early_termination,
+    )
+    consumer = _ChunkRecorder(declaration)
+    compiled = CompiledTimeConsumer(
+        node_id="analyser.recorder",
+        label="recorder",
+        output_name="recorder",
+        consumer=consumer,
+        declaration=declaration,
+        capabilities=consumer.capabilities(),
+        columns=(0, 1),
+        modes=(0, 1),
+        recorded_channels=2,
+        input_modes=(0, 1),
+        input_dtype="complex128",
+        planned_samples=int(planned_samples),
+        input_samples=int(planned_samples),
+    )
+    schedule = TimeConsumerSchedule(
+        (compiled,),
+        plan=None,
+        backend=NumpyBackend(),
+        point_indices=(0, 1),
+        n_traj_per_point=2,
+        dt=0.02,
+        t0=0.0,
+        planned_samples=int(planned_samples),
+        dtype="complex128",
+    )
+    return schedule, consumer, compiled
+
+
+def _delivered_chunk(start, stop, *, point=0):
+    return TimeChunk(
+        samples=np.zeros((2, int(stop) - int(start), 2), dtype=complex),
+        modes=(0, 1),
+        sample_start=int(start),
+        sample_stop=int(stop),
+        t0=int(start) * 0.02,
+        dt=0.02,
+        valid_length=int(stop) - int(start),
+        end=TimeChunkEnd(final=False, valid_samples=int(stop)),
+        sequence=0,
+        point_index=int(point),
+        trajectory_start=0,
+        step_range=(0, int(stop)),
+    )
+
+
+def _stream_end(valid_samples, *, stopped_early=False):
+    return TimeChunkEnd(
+        final=True,
+        stopped_early=bool(stopped_early),
+        steps_completed=int(valid_samples),
+        total_steps=4,
+        valid_samples=int(valid_samples),
+    )
+
+
+def test_the_scheduler_refuses_a_missing_middle_chunk():
+    """M3d: a gap in one node's stream is caught where it happens."""
+    schedule, _, _ = _recorded_schedule(planned_samples=4)
+    schedule.consume(_delivered_chunk(0, 2))
+    with pytest.raises(
+        StreamedPlanUnavailableError, match="misses samples"
+    ) as error:
+        schedule.consume(_delivered_chunk(3, 4))
+    message = str(error.value)
+    assert "'recorder'" in message and "scan point 0" in message
+    assert "sample 2" in message and "[3, 4)" in message
+
+
+def test_the_scheduler_refuses_a_repeated_chunk():
+    """M3d: re-delivering a range would double-count that block."""
+    schedule, _, _ = _recorded_schedule(planned_samples=4)
+    schedule.consume(_delivered_chunk(0, 2))
+    with pytest.raises(
+        StreamedPlanUnavailableError, match="re-delivers samples already delivered"
+    ) as error:
+        schedule.consume(_delivered_chunk(0, 2))
+    assert "'recorder'" in str(error.value) and "scan point 0" in str(error.value)
+
+
+def test_the_scheduler_refuses_a_normal_end_that_stops_one_anchor_short():
+    """M3d: a normal end must deliver every sample the plan propagates."""
+    schedule, _, _ = _recorded_schedule(planned_samples=4)
+    schedule.consume(_delivered_chunk(0, 3))
+    with pytest.raises(StreamedPlanUnavailableError, match="ended normally") as error:
+        schedule.finalize(_stream_end(3))
+    message = str(error.value)
+    assert "'recorder'" in message and "scan point 0" in message
+    assert "received 3 of the 4 samples" in message
+
+
+def test_the_scheduler_tracks_every_point_of_a_contiguous_stream():
+    """M3d: two points of one tile are tracked independently."""
+    schedule, _, _ = _recorded_schedule(planned_samples=4)
+    schedule.consume(_delivered_chunk(0, 2, point=0))
+    schedule.consume(_delivered_chunk(0, 2, point=1))
+    schedule.consume(_delivered_chunk(2, 4, point=0))
+    schedule.consume(_delivered_chunk(2, 4, point=1))
+    products = schedule.finalize(_stream_end(4))
+    assert len(products["recorder"]) == 2
+    for point in products["recorder"]:
+        assert point["chunks"] == ((0, 2), (2, 4))
+
+
+def test_the_scheduler_accepts_an_early_stop_as_a_real_prefix():
+    """M3d: an early stop is a shorter prefix, not a broken stream."""
+    schedule, _, _ = _recorded_schedule(
+        planned_samples=4, supports_early_termination=True
+    )
+    schedule.consume(_delivered_chunk(0, 2))
+    products = schedule.finalize(_stream_end(2, stopped_early=True))
+    assert products["recorder"][0]["chunks"] == ((0, 2),)
+

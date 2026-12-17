@@ -14,6 +14,15 @@ from .plans import _AnalyserWorkspace
 _MIB = 1024**2
 _DEFAULT_DEVICE_FRACTION = 0.75
 _MAX_RESERVE_BYTES = 256 * _MIB
+#: Real itemsize of the sample dtypes the planner can propagate along edges.
+_DTYPE_REAL_ITEMSIZE = {
+    "float16": 2,
+    "complex32": 2,
+    "float32": 4,
+    "complex64": 4,
+    "float64": 8,
+    "complex128": 8,
+}
 
 
 def _validate_analyser_sampling(config: Any, analysers: dict[str, Any]) -> None:
@@ -135,6 +144,55 @@ def _backend_name(backend: Any) -> str:
     except Exception:
         return type(backend).__name__.lower()
 
+def _stream_real_itemsize(dtype: str | None, fallback: int) -> int:
+    """Real itemsize of a sample dtype name, or the job's own precision."""
+    return _DTYPE_REAL_ITEMSIZE.get(str(dtype or "").lower(), int(fallback))
+
+
+def _node_workspace_request(
+    *,
+    trajectory_bytes: int,
+    n_traj: int,
+    total_n_traj: int,
+    saved_samples: int,
+    n_channels: int,
+    real_itemsize: int,
+    backend_name: str,
+    phase: Any | None,
+):
+    """Build the workspace request of one analyser node.
+
+    ``phase`` is the node's own resolved :class:`~.streaming.NodePhase`: its
+    incoming channel count, sample precision and effective sample count
+    describe the stream the node really consumes, which is what an estimator
+    that sizes itself from its input (``modes=None``) must be billed for. The
+    job-level record facts are the fallback for a job whose graph was not
+    resolved into phases. One request serves both the budget decision and the
+    reported ``NodeExecutionPlan``, so a node cannot be sized from one stream
+    and reported against another.
+    """
+    from qphase_sde.contracts.analyser import AnalyserWorkspaceRequest
+
+    channels = int(n_channels)
+    samples = int(saved_samples)
+    itemsize = int(real_itemsize)
+    if phase is not None:
+        if phase.input_modes:
+            channels = len(phase.input_modes)
+        if int(phase.planned_samples) > 0:
+            samples = int(phase.planned_samples)
+        itemsize = _stream_real_itemsize(phase.input_dtype, itemsize)
+    return AnalyserWorkspaceRequest(
+        trajectory_bytes=int(trajectory_bytes),
+        n_traj=int(n_traj),
+        saved_samples=samples,
+        n_channels=channels,
+        real_itemsize=itemsize,
+        backend_name=backend_name,
+        total_n_traj=int(total_n_traj),
+    )
+
+
 def _analyzer_workspace_bytes(
     trajectory_per_point: int,
     analysers: dict[str, Any],
@@ -142,29 +200,23 @@ def _analyzer_workspace_bytes(
     n_traj: int,
     total_n_traj: int,
     saved_samples: int,
-    n_record_modes: int,
+    n_channels: int,
     real_itemsize: int,
     backend_name: str,
+    phases: dict[str, Any] | None = None,
 ) -> _AnalyserWorkspace:
     """Estimate per-point analyser memory by location and lifetime.
+
+    Every node is estimated against its own resolved input stream
+    (:func:`_node_workspace_request`), never against the pre-transform record
+    facts: a consumer of a transformed stream is billed for the channels,
+    precision and sample count it really reads.
 
     New analysers provide their own estimator. A capability-based fallback is
     retained for lightweight test doubles, but retained reducer state must be
     declared explicitly.
     """
-    from qphase_sde.contracts.analyser import (
-        AnalyserWorkspaceRequest,
-    )
-
-    request = AnalyserWorkspaceRequest(
-        trajectory_bytes=trajectory_per_point,
-        n_traj=n_traj,
-        saved_samples=saved_samples,
-        n_record_modes=n_record_modes,
-        real_itemsize=real_itemsize,
-        backend_name=backend_name,
-        total_n_traj=total_n_traj,
-    )
+    resolved = phases or {}
     device_total = 0
     host_total = 0
     retained_device_total = 0
@@ -174,6 +226,16 @@ def _analyzer_workspace_bytes(
     finalize_device_total = 0
     finalize_host_total = 0
     for name, analyser in analysers.items():
+        request = _node_workspace_request(
+            trajectory_bytes=trajectory_per_point,
+            n_traj=n_traj,
+            total_n_traj=total_n_traj,
+            saved_samples=saved_samples,
+            n_channels=n_channels,
+            real_itemsize=real_itemsize,
+            backend_name=backend_name,
+            phase=resolved.get(name),
+        )
         workspace = _single_analyser_workspace(
             name,
             analyser,
@@ -278,21 +340,26 @@ def analyser_workspace(
     n_traj: int,
     total_n_traj: int,
     saved_samples: int,
-    n_record_modes: int,
+    n_channels: int,
     real_itemsize: int,
     backend_name: str,
+    phase: Any | None = None,
 ) -> _AnalyserWorkspace:
-    """Estimate one analyser's per-point workspace for a plan report."""
-    from qphase_sde.contracts.analyser import AnalyserWorkspaceRequest
+    """Estimate one analyser's per-point workspace for a plan report.
 
-    request = AnalyserWorkspaceRequest(
+    The request is the same :func:`_node_workspace_request` the budget decision
+    uses for this node, so the reported ``NodeExecutionPlan`` and the tile
+    decision are two views of one resolved stream.
+    """
+    request = _node_workspace_request(
         trajectory_bytes=trajectory_bytes,
         n_traj=n_traj,
+        total_n_traj=total_n_traj,
         saved_samples=saved_samples,
-        n_record_modes=n_record_modes,
+        n_channels=n_channels,
         real_itemsize=real_itemsize,
         backend_name=backend_name,
-        total_n_traj=total_n_traj,
+        phase=phase,
     )
     return _single_analyser_workspace(
         name,

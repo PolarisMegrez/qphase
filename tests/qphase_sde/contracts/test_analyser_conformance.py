@@ -56,7 +56,7 @@ def _request() -> AnalyserWorkspaceRequest:
         trajectory_bytes=2 * 128 * 16,
         n_traj=2,
         saved_samples=128,
-        n_record_modes=1,
+        n_channels=1,
         real_itemsize=8,
         backend_name="numpy",
     )
@@ -123,7 +123,7 @@ def test_all_production_reducers_declare_retained_workspace():
         n_traj=2,
         total_n_traj=8,
         saved_samples=128,
-        n_record_modes=1,
+        n_channels=1,
         real_itemsize=8,
         backend_name="numpy",
     )

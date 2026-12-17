@@ -291,6 +291,15 @@ def build_execution_plan(
         job=job,
     )
     streamed = time_plan.streaming
+    # Every analyser node is sized from its own resolved input stream: the
+    # channel count, sample precision and effective sample count the phase
+    # carries are what the node really consumes. The budget decision and the
+    # reported node plans read this one mapping.
+    node_phases: dict[str, NodePhase] = (
+        {phase.analyser: phase for phase in scope.phases}
+        if scope is not None
+        else {}
+    )
     # The per-trajectory record buffer holds one chunk when the run is
     # time-streamed and the whole record on the materialized reference path.
     record_samples = time_plan.record_samples
@@ -499,9 +508,10 @@ def build_execution_plan(
             n_traj=batch_size,
             total_n_traj=n_traj,
             saved_samples=record_samples,
-            n_record_modes=n_record_modes,
+            n_channels=n_record_modes,
             real_itemsize=real_itemsize,
             backend_name=backend_name,
+            phases=node_phases,
         )
         workspace_cache[batch_size] = estimate
         return estimate
@@ -877,9 +887,10 @@ def build_execution_plan(
                 n_traj=n_traj,
                 total_n_traj=n_traj,
                 saved_samples=record_samples,
-                n_record_modes=n_record_modes,
+                n_channels=n_record_modes,
                 real_itemsize=real_itemsize,
                 backend_name=backend_name,
+                phases=node_phases,
             )
             deferred_device_bytes = final_workspace.device_bytes
             deferred_host_bytes = merged_bytes + final_workspace.host_bytes
@@ -973,7 +984,7 @@ def build_execution_plan(
         trajectory_batch=trajectory_batch,
         n_traj=n_traj,
         record_samples=record_samples,
-        n_record_modes=n_record_modes,
+        n_channels=n_record_modes,
         real_itemsize=real_itemsize,
         backend_name=backend_name,
         scan_size=scan_size,
@@ -1034,7 +1045,7 @@ def _node_plans(
     trajectory_batch: int,
     n_traj: int,
     record_samples: int,
-    n_record_modes: int,
+    n_channels: int,
     real_itemsize: int,
     backend_name: str,
     scan_size: int,
@@ -1082,9 +1093,10 @@ def _node_plans(
                 n_traj=trajectory_batch,
                 total_n_traj=n_traj,
                 saved_samples=record_samples,
-                n_record_modes=n_record_modes,
+                n_channels=n_channels,
                 real_itemsize=real_itemsize,
                 backend_name=backend_name,
+                phase=phases.get(node_id),
             )
             if analyser is not None
             else _AnalyserWorkspace()

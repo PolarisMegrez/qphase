@@ -201,7 +201,7 @@ class CoherenceMatrixAnalyser(Analyser):
     def workspace(self, request: AnalyserWorkspaceRequest) -> AnalyserWorkspaceEstimate:
         config = cast(CoherenceMatrixConfig, self.config)
         n_modes = (
-            len(config.modes) if config.modes is not None else request.n_record_modes
+            len(config.modes) if config.modes is not None else request.n_channels
         )
         chunk = min(config.time_chunk_samples, request.saved_samples)
         chunk_bytes = request.n_traj * chunk * n_modes * 4 * request.real_itemsize

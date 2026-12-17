@@ -219,7 +219,7 @@ def test_allan_workspace_is_host_resident_for_numpy_backend():
         trajectory_bytes=trajectory_bytes,
         n_traj=60,
         saved_samples=1_000_001,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="numpy",
         total_n_traj=120,
@@ -249,7 +249,7 @@ def test_allan_workspace_is_trajectory_chunked_on_device(
         trajectory_bytes=60 * 1_000_001 * 3 * 16,
         n_traj=60,
         saved_samples=1_000_001,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=real_itemsize,
         backend_name="cupy",
     )

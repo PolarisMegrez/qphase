@@ -113,6 +113,29 @@ class CompiledTimeConsumer:
         return self.capabilities.kind == "transform"
 
 
+def _node_sample_dt(
+    phase: NodePhase, label: str, sample_dt: float | None
+) -> float:
+    """Sample spacing one node's declaration is resolved against.
+
+    The plan resolves every node against the spacing of the analysis grid. The
+    runtime must hand the declaration the same interval, so a schema-dependent
+    declaration (physical time, frequency or integration limits) sees one input
+    description in planning and in execution instead of a placeholder.
+    """
+    planned = None if phase.sample_dt is None else float(phase.sample_dt)
+    runtime = None if sample_dt is None else float(sample_dt)
+    if planned is not None and runtime is not None and planned != runtime:
+        raise StreamedPlanUnavailableError(
+            f"time-phase node {label!r} was planned against sample dt={planned:g} "
+            f"but the runtime resolves it against dt={runtime:g}; the plan and "
+            "the executed sampling grid must agree"
+        )
+    if planned is not None:
+        return planned
+    return 0.0 if runtime is None else runtime
+
+
 def compile_time_consumers(
     graph: Any,
     analysers: Mapping[str, Any],
@@ -124,6 +147,7 @@ def compile_time_consumers(
     n_traj: int = 1,
     sample_t0: float = 0.0,
     planned_samples: int | None = None,
+    sample_dt: float | None = None,
 ) -> tuple[CompiledTimeConsumer, ...]:
     """Compile every time-phase node of a frozen graph into a consumer.
 
@@ -133,9 +157,13 @@ def compile_time_consumers(
     contract error the planner reports.
 
     The planner-resolved phase facts (selected modes, dtype, planned samples,
-    history capacity, output channel contract) are the single source of truth:
-    the runtime resolves the final declaration against exactly the same input
-    schema the planner used and refuses a snapshot that disagrees.
+    history capacity, output channel contract, sample spacing) are the single
+    source of truth: the runtime resolves the final declaration against exactly
+    the same input schema the planner used and refuses a snapshot that
+    disagrees. ``sample_dt`` is the physical spacing of the analysis grid; when
+    the scope already resolved one, the two must agree and the resolved value
+    is used, so a declaration that reads the time axis sees one interval in
+    planning and in execution.
 
     The returned tuple is in topological order and carries the edges between
     the time-phase nodes, which is what turns a ``chunk -> chunk -> time
@@ -148,6 +176,7 @@ def compile_time_consumers(
             graph,
             dict(analysers),
             analysis_stride=analysis_stride,
+            sample_dt=sample_dt,
             record_modes=recorded,
             record_dtype=record_dtype,
             n_traj=n_traj,
@@ -172,7 +201,7 @@ def compile_time_consumers(
             channels=len(phase.input_modes),
             dtype=phase.input_dtype or record_dtype,
             n_traj=int(n_traj),
-            dt=0.0,
+            dt=_node_sample_dt(phase, label, sample_dt),
             t0=float(sample_t0),
             planned_samples=int(phase.planned_samples),
             record_modes=recorded,
@@ -469,6 +498,11 @@ class TimeConsumerSchedule:
         self._column_cache: dict[tuple[tuple[int, ...], tuple[int, ...]], Any] = {}
         self._history: dict[tuple[str, int], _HistoryBuffer] = {}
         self._delivered_stop: dict[tuple[str, int], int] = {}
+        #: Next sample index every node of every point expects to receive. It
+        #: starts at 0 and advances to the delivered stop, so a gap, a repeat
+        #: or an out-of-order chunk is caught at the boundary where it happens
+        #: instead of inside a consumer that happens to check its own length.
+        self._next_sample: dict[tuple[str, int], int] = {}
         for compiled in self.consumers:
             for point in self.point_indices:
                 node_dtype = compiled.input_dtype or dtype
@@ -596,8 +630,9 @@ class TimeConsumerSchedule:
         )
         context = self._context(compiled, point)
         context.raise_if_cancelled()
-        self._delivered_stop[key] = int(chunk.sample_stop)
+        self._check_next_sample(compiled, point, chunk)
         result = compiled.consumer.consume(view, state, context)
+        self._delivered_stop[key] = int(chunk.sample_stop)
         if history_buffer is not None and int(chunk.sample_stop) > int(
             chunk.sample_start
         ):
@@ -639,6 +674,76 @@ class TimeConsumerSchedule:
             ) from error
         self._column_cache[key] = columns
         return columns
+
+    def _check_next_sample(
+        self, compiled: CompiledTimeConsumer, point: int, chunk: TimeChunk
+    ) -> None:
+        """Verify one chunk continues this node's stream without a gap.
+
+        Every node of every point consumes a contiguous prefix of its own
+        stream: a chunk that starts after the expected index lost samples on
+        the way and a chunk that starts before it re-delivers samples that were
+        already counted. Both are refused here — the scheduler owns the stream,
+        so a consumer with an internal length check is not relied on.
+        """
+        start = int(chunk.sample_start)
+        stop = int(chunk.sample_stop)
+        if stop <= start:
+            return
+        key = (compiled.node_id, point)
+        expected = self._next_sample.get(key, 0)
+        if start == expected:
+            self._next_sample[key] = stop
+            return
+        kind = "re-delivers samples already delivered" if start < expected else (
+            "misses samples"
+        )
+        raise StreamedPlanUnavailableError(
+            f"the stream of analyser {compiled.label!r} at scan point {point} "
+            f"{kind}: the next chunk had to start at sample {expected} but "
+            f"chunk {int(chunk.sequence)} carries the range [{start}, {stop}). "
+            "Every sample of a node's stream is delivered exactly once, in "
+            "order, so a gap or a repeat cannot silently shift a reduction."
+        )
+
+    def _check_stream_complete(
+        self, compiled: CompiledTimeConsumer, point: int, end: TimeChunkEnd
+    ) -> None:
+        """Verify a node received exactly the samples its stream carried.
+
+        The per-chunk check already proved every delivered range continues the
+        previous one, so comparing the delivered length with the real stream
+        length proves every sample arrived once. A normal end must reach both
+        the length the stream really produced and the length the plan
+        propagates; an early stop (or a stream of unknown length) only requires
+        the delivered samples to be a prefix of the real ones.
+        """
+        delivered = int(self._delivered_stop.get((compiled.node_id, point), 0))
+        planned = int(compiled.input_samples)
+        if compiled.predecessor is None:
+            expected = int(end.valid_samples)
+        else:
+            # A transform emits its own stream length; the plan propagates it
+            # as the node's input sample count (a trailing anchor lag included).
+            expected = planned if planned > 0 else delivered
+        if end.stopped_early:
+            if delivered <= expected:
+                return
+            raise StreamedPlanUnavailableError(
+                f"analyser {compiled.label!r} at scan point {point} received "
+                f"{delivered} samples but the stopped stream produced only "
+                f"{expected}; the delivered range is not a prefix of the record"
+            )
+        if delivered == expected and (planned <= 0 or delivered == planned):
+            return
+        raise StreamedPlanUnavailableError(
+            f"the stream of analyser {compiled.label!r} at scan point {point} "
+            f"ended normally after {int(end.valid_samples)} valid samples at "
+            f"integration step {int(end.steps_completed)}, but the node "
+            f"received {delivered} of the {planned or expected} samples the "
+            "plan propagates. Every sample of the record must be delivered "
+            "exactly once."
+        )
 
     def _end_for(
         self, compiled: CompiledTimeConsumer, point: int, end: TimeChunkEnd
@@ -690,14 +795,7 @@ class TimeConsumerSchedule:
                     continue
                 state = self._states[(compiled.node_id, point)]
                 node_end = self._end_for(compiled, point, end)
-                if compiled.input_samples > 0 and int(node_end.valid_samples) > int(
-                    compiled.input_samples
-                ):
-                    raise StreamedPlanUnavailableError(
-                        f"analyser {compiled.label!r} delivered "
-                        f"{node_end.valid_samples} valid samples but the plan "
-                        f"propagated {compiled.input_samples}"
-                    )
+                self._check_stream_complete(compiled, point, end)
                 emitted = compiled.consumer.finalize(state, node_end)
                 if not isinstance(emitted, Mapping):
                     raise TypeError(
@@ -720,6 +818,7 @@ class TimeConsumerSchedule:
             return
         remaining.discard(compiled.node_id)
         state = self._states[(compiled.node_id, point)]
+        self._check_stream_complete(compiled, point, end)
         tail = compiled.consumer.finalize(
             state, self._end_for(compiled, point, end)
         )
@@ -1118,6 +1217,7 @@ def run_streamed_job(
             n_traj=point_n_traj,
             sample_t0=float(config.t0),
             planned_samples=planned_samples,
+            sample_dt=sample_dt,
         )
         _require_streamable_runtime(plan, compiled, time_scope)
 

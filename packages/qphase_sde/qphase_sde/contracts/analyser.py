@@ -207,12 +207,24 @@ class AnalyserExecutionCapabilities:
 
 @dataclass(frozen=True)
 class AnalyserWorkspaceRequest:
-    """Shape and dtype facts supplied to analyser workspace estimators."""
+    """Shape and dtype facts supplied to analyser workspace estimators.
+
+    The facts describe the stream the node *really consumes*, resolved by the
+    planner before any budget decision: ``n_channels`` is that stream's channel
+    count (the record's column count for a node reading the record, the
+    propagated channel count of a transformed stream otherwise),
+    ``real_itemsize`` its real sample precision and ``saved_samples`` its
+    effective sample count. They come from the same resolved
+    :class:`~qphase_sde.planning.NodePhase` the execution plan reports, so an
+    estimator that sizes itself from the stream (``modes=None``) can no longer
+    be billed for the pre-transform record while the run consumes the
+    transformed one.
+    """
 
     trajectory_bytes: int
     n_traj: int
     saved_samples: int
-    n_record_modes: int
+    n_channels: int
     real_itemsize: int
     backend_name: str
     total_n_traj: int | None = None

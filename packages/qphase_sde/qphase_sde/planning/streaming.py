@@ -116,6 +116,7 @@ class NodePhase:
     retains_history: bool = False
     max_history_samples: int = 0
     history_samples: int = 0
+    sample_dt: float | None = None
 
     @property
     def label(self) -> str:
@@ -157,6 +158,7 @@ class NodePhase:
             "retains_history": self.retains_history,
             "max_history_samples": self.max_history_samples,
             "history_samples": self.history_samples,
+            "sample_dt": self.sample_dt,
         }
 
 
@@ -605,6 +607,7 @@ def typed_time_scope(
                 else int(support.capabilities.max_history_samples)
             ),
             history_samples=history_capacity,
+            sample_dt=None if sample_dt is None else float(sample_dt),
         )
 
         if statistics_deps and any(

@@ -132,7 +132,7 @@ class TrajectoryDiagnostics(Analyser):
         materialization = (
             request.trajectory_bytes if request.backend_name == "cupy" else 0
         )
-        coordinate_bytes = request.trajectory_bytes * request.n_record_modes // 2
+        coordinate_bytes = request.trajectory_bytes * request.n_channels // 2
         scratch = request.trajectory_bytes
         return AnalyserWorkspaceEstimate(
             host_bytes=materialization + coordinate_bytes + scratch

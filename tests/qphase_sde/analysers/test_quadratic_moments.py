@@ -165,7 +165,7 @@ def test_quadratic_moments_workspace_is_bounded_by_time_chunk():
         trajectory_bytes=1,
         n_traj=64,
         saved_samples=100_000,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
     )
@@ -173,7 +173,7 @@ def test_quadratic_moments_workspace_is_bounded_by_time_chunk():
         trajectory_bytes=1,
         n_traj=64,
         saved_samples=1_500_001,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
     )
@@ -197,7 +197,7 @@ def test_quadratic_moments_invocation_workspace_tracks_physical_batch():
     common = dict(
         trajectory_bytes=1,
         saved_samples=512,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
         total_n_traj=128,
@@ -229,7 +229,7 @@ def test_quadratic_moments_retained_workspace_covers_ensemble_and_batches():
             n_traj=32,
             total_n_traj=100,
             saved_samples=512,
-            n_record_modes=3,
+            n_channels=3,
             real_itemsize=8,
             backend_name="numpy",
         )

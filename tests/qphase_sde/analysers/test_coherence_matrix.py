@@ -121,7 +121,7 @@ def test_coherence_matrix_workspace_is_bounded_by_time_chunk():
         trajectory_bytes=1,
         n_traj=60,
         saved_samples=100_000,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
     )
@@ -129,7 +129,7 @@ def test_coherence_matrix_workspace_is_bounded_by_time_chunk():
         trajectory_bytes=1,
         n_traj=60,
         saved_samples=1_000_001,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
     )
@@ -146,7 +146,7 @@ def test_coherence_matrix_invocation_workspace_tracks_physical_batch():
     common = dict(
         trajectory_bytes=1,
         saved_samples=512,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
         total_n_traj=128,
@@ -167,7 +167,7 @@ def test_coherence_matrix_retained_workspace_covers_ensemble_and_batches():
             n_traj=32,
             total_n_traj=100,
             saved_samples=512,
-            n_record_modes=3,
+            n_channels=3,
             real_itemsize=8,
             backend_name="numpy",
         )

@@ -165,7 +165,7 @@ class ObservableTransformAnalyser(Analyser):
         config = cast(ObservableTransformConfig, self.config)
         n_observables = len(config.observables)
         n_modes = (
-            len(config.modes) if config.modes is not None else request.n_record_modes
+            len(config.modes) if config.modes is not None else request.n_channels
         )
         complex_itemsize = 2 * request.real_itemsize
         batch_samples = request.n_traj * request.saved_samples

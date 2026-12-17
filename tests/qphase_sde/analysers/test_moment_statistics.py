@@ -136,7 +136,7 @@ def test_moment_statistics_workspace_is_bounded_by_time_chunk():
         trajectory_bytes=1,
         n_traj=60,
         saved_samples=100_000,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
     )
@@ -144,7 +144,7 @@ def test_moment_statistics_workspace_is_bounded_by_time_chunk():
         trajectory_bytes=1,
         n_traj=60,
         saved_samples=1_000_001,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
     )
@@ -161,7 +161,7 @@ def test_moment_statistics_invocation_workspace_tracks_physical_batch():
     common = dict(
         trajectory_bytes=1,
         saved_samples=512,
-        n_record_modes=3,
+        n_channels=3,
         real_itemsize=8,
         backend_name="cupy",
         total_n_traj=128,
@@ -175,28 +175,100 @@ def test_moment_statistics_invocation_workspace_tracks_physical_batch():
 
 
 def test_moment_statistics_retained_workspace_covers_ensemble_and_batches():
-    analyzer = _analyzer(modes=[0, 1, 2], time_blocks=5)
+    """The persistent product is the trajectory moments *and* the segments.
+
+    The per-segment arrays of ``time_blocks`` and the point summary arrays are
+    retained in the final product of every scan point, so they belong to the
+    persistent product; the concatenation, the jackknife and the per-batch
+    fragments of the accumulator are the finalize region of one point.
+    """
+    n_modes = 3
+    blocks = 5
+    analyzer = _analyzer(modes=[0, 1, 2], time_blocks=blocks)
     estimate = analyzer.workspace(
         AnalyserWorkspaceRequest(
             trajectory_bytes=1,
             n_traj=32,
             total_n_traj=100,
             saved_samples=512,
-            n_record_modes=3,
+            n_channels=n_modes,
             real_itemsize=8,
             backend_name="numpy",
         )
     )
-    occupation_payload = 100 * 3 * 8
-    product_payload = 100 * 3 * 3 * 8
-    payload_and_concatenate = 2 * (occupation_payload + product_payload)
+    occupation_payload = 100 * n_modes * 8
+    product_payload = 100 * n_modes * n_modes * 8
+    trajectory_payload = occupation_payload + product_payload
+    block_payload = blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8
+    summary_payload = (4 * n_modes + 5 * n_modes * n_modes) * 8
+    payload_and_concatenate = 2 * trajectory_payload
     jackknife_workspace = occupation_payload + 5 * product_payload
-    fixed_payload = 5 * (3 + 3 * 3) * 8 + 2 * 5 * 8 + 3 * 8
+    batch_fragments = 4 * (block_payload + summary_payload)
 
+    assert estimate.product_host_bytes == (
+        trajectory_payload + block_payload + summary_payload
+    )
+    assert estimate.finalize_host_bytes == (
+        payload_and_concatenate + jackknife_workspace + batch_fragments
+    )
     assert estimate.retained_host_bytes == (
-        payload_and_concatenate + jackknife_workspace + 4 * fixed_payload
+        estimate.product_host_bytes + estimate.finalize_host_bytes
     )
     assert estimate.retained_device_bytes == 0
+    # Segments of a large time_blocks table are billed as persistent product,
+    # not as a fixed per-batch cost: 256 segments of three modes dominate the
+    # point's persistent product.
+    dense = _analyzer(modes=[0, 1, 2], time_blocks=256, min_block_samples=2)
+    small = dense.workspace(
+        AnalyserWorkspaceRequest(
+            trajectory_bytes=1,
+            n_traj=16,
+            total_n_traj=16,
+            saved_samples=8192,
+            n_channels=n_modes,
+            real_itemsize=8,
+            backend_name="numpy",
+        )
+    )
+    segment_bytes = 256 * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8
+    assert small.product_host_bytes == (
+        16 * (n_modes + n_modes * n_modes) * 8
+        + segment_bytes
+        + (4 * n_modes + 5 * n_modes * n_modes) * 8
+    )
+
+
+def test_moment_statistics_products_are_billed_at_float64_regardless_of_backend():
+    """A float32 integration backend does not shrink the published arrays."""
+    analyzer = _analyzer(modes=[0, 1, 2], time_blocks=4, time_chunk_samples=256)
+    common = dict(
+        trajectory_bytes=1,
+        n_traj=16,
+        total_n_traj=16,
+        saved_samples=2048,
+        n_channels=3,
+        backend_name="numpy",
+    )
+    single = analyzer.workspace(
+        AnalyserWorkspaceRequest(real_itemsize=4, **common)
+    )
+    double = analyzer.workspace(
+        AnalyserWorkspaceRequest(real_itemsize=8, **common)
+    )
+    # The chunk workspace follows the sample precision of the record...
+    assert single.host_bytes < double.host_bytes
+    # ...but the persistent product and the finalize region do not: the
+    # streaming accumulator is float64 by contract and so is the published
+    # product, so a float32 record is billed exactly like a float64 one.
+    assert single.product_host_bytes == double.product_host_bytes
+    assert single.finalize_host_bytes == double.finalize_host_bytes
+    assert single.retained_host_bytes == double.retained_host_bytes
+    n_modes = 3
+    assert single.product_host_bytes == (
+        16 * (n_modes + n_modes * n_modes) * 8
+        + 4 * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8
+        + (4 * n_modes + 5 * n_modes * n_modes) * 8
+    )
 
 
 def test_moment_statistics_advertises_trajectory_batching():

@@ -155,7 +155,7 @@ class QuadraticMomentAnalyser(Analyser):
         config = cast(QuadraticMomentConfig, self.config)
         n_observables = len(config.observables)
         n_modes = (
-            len(config.modes) if config.modes is not None else request.n_record_modes
+            len(config.modes) if config.modes is not None else request.n_channels
         )
         chunk = min(config.time_chunk_samples, request.saved_samples)
         chunk_values = (

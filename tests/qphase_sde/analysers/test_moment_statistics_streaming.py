@@ -607,3 +607,36 @@ def test_truncated_stream_refuses_length_dependent_segmentation():
     consumer.consume(chunk, state, TimeConsumerContext(NumpyBackend(), "m"))
     with pytest.raises(RuntimeError, match="final record length"):
         consumer.finalize(state, TimeChunkEnd(final=True, valid_samples=5))
+
+
+def test_a_float32_record_still_publishes_float64_products():
+    """M3d: the streaming accumulator and its product are float64 by contract.
+
+    A precision-limited integrator (``complex64`` records) does not shrink the
+    published arrays: the state accumulates float64 and every emitted array is
+    float64, which is also what the plan bills the product at.
+    """
+    rng = np.random.default_rng(4242)
+    data = (
+        rng.normal(size=(3, 12, 2)) + 1j * rng.normal(size=(3, 12, 2))
+    ).astype(np.complex64)
+    analyser = MomentStatisticsAnalyser(
+        MomentStatisticsConfig(time_blocks=3, min_block_samples=2)
+    )
+    payload, state = _stream(analyser, data, chunking=_chunks(12, [5]))
+    assert state.sums.dtype == np.float64
+    assert state.products.dtype == np.float64
+    assert state.block_sums.dtype == np.float64
+    assert state.block_products.dtype == np.float64
+    for name in (
+        "occupation",
+        "occupation_product",
+        "g2",
+        "g2_sem",
+        "per_trajectory_occupation",
+        "per_trajectory_occupation_product",
+    ):
+        assert payload[name].dtype == np.float64, name
+    blocks = payload["time_blocks"]
+    for name in ("occupation", "occupation_product", "fourth_moment", "g2"):
+        assert blocks[name].dtype == np.float64, name

@@ -156,46 +156,81 @@ class MomentStatisticsAnalyser(Analyser):
         return _time_streaming_declaration(config, resolved_channels=channels)
 
     def workspace(self, request: AnalyserWorkspaceRequest) -> AnalyserWorkspaceEstimate:
+        """Estimate chunk workspace, persistent product and finalize region.
+
+        ``n_modes`` is the channel count of the stream this node really
+        consumes (``request.n_channels`` when ``modes`` is unset), so a
+        consumer of a transformed stream is sized by the channels it reads and
+        not by the record behind the transform.
+
+        The persistent product of one parameter point is what survives until
+        the scan merge and therefore grows with the number of scan points: the
+        per-trajectory moments of every trajectory, the per-segment arrays of
+        ``time_blocks`` and the point's summary arrays. The concatenation and
+        jackknife temporaries, and the per-batch fragments an accumulator holds
+        until its point finalizes, are the finalize region of one point and are
+        never multiplied by the scan size. Everything numeric here is a float64
+        product — the streaming accumulator is float64 by contract — so the
+        estimate is billed at float64 whatever precision the integrator runs
+        in; a float32 backend does not shrink the published arrays.
+        """
         config = cast(MomentStatisticsConfig, self.config)
         n_modes = (
-            len(config.modes) if config.modes is not None else request.n_record_modes
+            len(config.modes) if config.modes is not None else request.n_channels
         )
+        blocks = int(config.time_blocks)
+        product_itemsize = 8
         chunk = min(config.time_chunk_samples, request.saved_samples)
         # Selected complex values, real intensities, and conservative contraction
         # workspace. These arrays are bounded by time_chunk_samples.
         backend_workspace = request.n_traj * chunk * n_modes * request.real_itemsize * 4
+        # The compensated per-trajectory accumulators are float64: a value and
+        # its Neumaier error term per occupation and per occupation product.
         summaries = (
-            request.n_traj * (n_modes + n_modes * n_modes) * request.real_itemsize * 2
-        )
-        block_payload = (
-            config.time_blocks * (n_modes + n_modes * n_modes) * request.real_itemsize
+            request.n_traj * (n_modes + n_modes * n_modes) * product_itemsize * 2
         )
         total_n_traj = request.total_n_traj or request.n_traj
         batch_count = math.ceil(total_n_traj / request.n_traj)
-        occupation_payload = total_n_traj * n_modes * request.real_itemsize
-        product_payload = total_n_traj * n_modes * n_modes * request.real_itemsize
+
+        # -- the persistent product of one parameter point --------------------
+        occupation_payload = total_n_traj * n_modes * product_itemsize
+        product_payload = total_n_traj * n_modes * n_modes * product_itemsize
         trajectory_payload = occupation_payload + product_payload
-        fixed_payload = block_payload + 2 * config.time_blocks * 8 + n_modes * 8
-        # Finalize holds the batch payloads and concatenated arrays together.
-        # The g2 jackknife then adds leave-one-out occupation/product arrays,
-        # product-shaped values, and conservative finite/arithmetic temporaries.
+        # Every segment keeps its occupation, fourth moment, occupation product
+        # and g2, plus its start/stop index, start/stop time and its relative
+        # occupation distance to the ensemble mean.
+        block_payload = (
+            blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * product_itemsize
+        )
+        # Point summary arrays: occupation and fourth moment with their sems,
+        # occupation product, its sem and covariance, g2 and its jackknife sem.
+        summary_payload = (4 * n_modes + 5 * n_modes * n_modes) * product_itemsize
+        product_host_bytes = trajectory_payload + block_payload + summary_payload
+
+        # -- the finalize region of one point ---------------------------------
+        # The accumulator holds one payload per trajectory batch, so every
+        # batch's segments and summaries are alive next to the concatenated
+        # per-trajectory moments. The g2 jackknife then adds leave-one-out
+        # occupation/product arrays, product-shaped values and conservative
+        # finite/arithmetic temporaries.
         payload_and_concatenate = 2 * trajectory_payload
         jackknife_workspace = occupation_payload + 5 * product_payload
-        retained_host_bytes = (
-            payload_and_concatenate + jackknife_workspace + batch_count * fixed_payload
+        batch_fragments = batch_count * (block_payload + summary_payload)
+        finalize_host_bytes = (
+            payload_and_concatenate + jackknife_workspace + batch_fragments
         )
-        finalize_host_bytes = retained_host_bytes - trajectory_payload
+        retained_host_bytes = product_host_bytes + finalize_host_bytes
         if request.backend_name == "cupy":
             return AnalyserWorkspaceEstimate(
                 device_bytes=backend_workspace + summaries,
                 retained_host_bytes=retained_host_bytes,
-                product_host_bytes=trajectory_payload,
+                product_host_bytes=product_host_bytes,
                 finalize_host_bytes=finalize_host_bytes,
             )
         return AnalyserWorkspaceEstimate(
             host_bytes=backend_workspace + summaries,
             retained_host_bytes=retained_host_bytes,
-            product_host_bytes=trajectory_payload,
+            product_host_bytes=product_host_bytes,
             finalize_host_bytes=finalize_host_bytes,
         )
 
@@ -257,7 +292,13 @@ class MomentStatisticsAnalyser(Analyser):
         if n_traj < 1 or n_samples < 1:
             raise ValueError("moment_statistics requires non-empty trajectories")
         n_modes = len(modes)
-        real_dtype = values.real.dtype
+        # The reduction accumulates in float64 whatever precision the record
+        # carries: §7.3 of the task book fixes float64 for these sums, the
+        # streaming consumer accumulates in float64, and both paths must
+        # publish the same product. The per-chunk products stay in the sample
+        # precision and only the running sums widen, so a float32 record does
+        # not pay for a float64 chunk workspace.
+        real_dtype = np.float64
         trajectory_sum = backend.zeros((n_traj, n_modes), dtype=real_dtype)
         trajectory_product_sum = backend.zeros(
             (n_traj, n_modes, n_modes), dtype=real_dtype

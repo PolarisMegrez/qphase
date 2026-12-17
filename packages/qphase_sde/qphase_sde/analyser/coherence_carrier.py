@@ -559,7 +559,7 @@ class CoherenceCarrierAnalyser(Analyser):
         chunk = min(config.time_chunk_samples, request.saved_samples)
         complex_itemsize = 2 * request.real_itemsize
         chunk_bytes = (
-            2 * request.n_traj * chunk * request.n_record_modes * complex_itemsize
+            2 * request.n_traj * chunk * request.n_channels * complex_itemsize
         )
         batch_correlations = (
             request.n_traj
@@ -577,13 +577,13 @@ class CoherenceCarrierAnalyser(Analyser):
         )
         measurement_matrices = (
             n_measurements
-            * request.n_record_modes
-            * request.n_record_modes
+            * request.n_channels
+            * request.n_channels
             * complex_itemsize
         )
         fixed_payload = (
             measurement_matrices
-            + request.n_record_modes * 8
+            + request.n_channels * 8
             + n_measurements * 128
         )
         retained_host_bytes = 2 * trajectory_payload + batch_count * fixed_payload

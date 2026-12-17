@@ -459,7 +459,7 @@ def test_production_reducer_retained_host_state_limits_scan_tile(name):
             n_traj=64,
             total_n_traj=n_traj,
             saved_samples=11,
-            n_record_modes=FakeModel.n_modes,
+            n_channels=FakeModel.n_modes,
             real_itemsize=8,
             backend_name="cupy",
         )
@@ -525,7 +525,7 @@ def test_finalize_peak_has_exact_single_tile_host_budget_boundary(name):
             n_traj=batch_size,
             total_n_traj=n_traj,
             saved_samples=11,
-            n_record_modes=FakeModel.n_modes,
+            n_channels=FakeModel.n_modes,
             real_itemsize=8,
             backend_name="cupy",
         )
@@ -628,7 +628,7 @@ def test_single_batch_plan_counts_production_retained_memory(name):
             n_traj=n_traj,
             total_n_traj=n_traj,
             saved_samples=plan.saved_samples,
-            n_record_modes=FakeModel.n_modes,
+            n_channels=FakeModel.n_modes,
             real_itemsize=8,
             backend_name="cupy",
         )
@@ -825,7 +825,7 @@ def test_planner_batches_trajectories_when_one_point_exceeds_host_budget():
         workspace=lambda request: AnalyserWorkspaceEstimate(
             retained_host_bytes=(
                 request.saved_samples
-                * request.n_record_modes
+                * request.n_channels
                 * request.real_itemsize
                 * 5
             )
@@ -1196,7 +1196,7 @@ class _FakeIncrementalAnalyser:
         return AnalyserWorkspaceEstimate(
             retained_host_bytes=(
                 request.saved_samples
-                * request.n_record_modes
+                * request.n_channels
                 * request.real_itemsize
                 * 5
             )

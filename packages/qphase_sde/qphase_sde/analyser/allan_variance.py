@@ -524,7 +524,7 @@ class AllanVarianceAnalyser(Analyser):
                 retained_host_bytes=retained_host_bytes,
                 product_host_bytes=retained_host_bytes,
             )
-        mode_bytes = request.trajectory_bytes // max(request.n_record_modes, 1)
+        mode_bytes = request.trajectory_bytes // max(request.n_channels, 1)
         if request.backend_name == "cupy":
             chunk_rows = min(config.device_chunk_trajectories, request.n_traj)
             # The phase, second differences and cumsum output are float64 even

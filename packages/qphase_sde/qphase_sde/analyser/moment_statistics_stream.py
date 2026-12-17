@@ -265,12 +265,19 @@ class MomentStatisticsTimeConsumer:
         analyser = self.analyser
         modes = list(state.modes)
         # One host transfer per accumulator: the compensated totals are the only
-        # data that leaves the backend, and they leave once, here.
+        # data that leaves the backend, and they leave once, here. Every array
+        # handed to the summary is float64: the streaming reduction accumulates
+        # in float64 (§7.3) and publishes float64, whatever precision the
+        # record carries, so the plan bills the product as float64 as well.
         trajectory_sums = self._total(state.sums, state.sums_error)
         trajectory_products = self._total(state.products, state.products_error)
         payload = analyser._summarize(
-            per_trajectory=trajectory_sums / float(n_samples),
-            per_trajectory_product=trajectory_products / float(n_samples),
+            per_trajectory=np.asarray(
+                trajectory_sums / float(n_samples), dtype=np.float64
+            ),
+            per_trajectory_product=np.asarray(
+                trajectory_products / float(n_samples), dtype=np.float64
+            ),
             block_occupation=self._block_mean(
                 self._total(state.block_sums, state.block_sums_error),
                 state.block_counts,
@@ -430,5 +437,8 @@ class MomentStatisticsTimeConsumer:
         means = []
         for block, total in enumerate(totals):
             count = int(counts[block])
-            means.append(np.asarray(np.mean(total, axis=0)) / float(max(count, 1)))
-        return np.asarray(means)
+            means.append(
+                np.asarray(np.mean(total, axis=0), dtype=np.float64)
+                / float(max(count, 1))
+            )
+        return np.asarray(means, dtype=np.float64)

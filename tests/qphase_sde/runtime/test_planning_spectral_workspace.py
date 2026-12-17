@@ -55,7 +55,7 @@ def _request(
         n_traj=n_traj,
         total_n_traj=total_n_traj,
         saved_samples=saved_samples,
-        n_record_modes=n_modes,
+        n_channels=n_modes,
         real_itemsize=itemsize,
         backend_name=backend,
     )
