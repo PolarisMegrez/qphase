@@ -13,6 +13,8 @@ from .budget import MemoryBudget, MemoryEntry, MemoryStage
 from .builder import build_execution_plan, typed_batch_scope, typed_scan_scope
 from .plans import (
     PLANNER_VERSION,
+    CheckpointPlan,
+    CheckpointRequest,
     NodeExecutionPlan,
     SDEExecutionPlan,
     SDEMemoryEstimate,
@@ -33,6 +35,7 @@ from .streaming import (
     TRAJECTORY_REDUCTION,
     NodePhase,
     TimeScope,
+    resolve_checkpoint_plan,
     resolve_time_plan,
     typed_time_scope,
 )
@@ -49,6 +52,8 @@ from .time_grid import (
 __all__ = [
     "CHUNK",
     "ChunkSampling",
+    "CheckpointPlan",
+    "CheckpointRequest",
     "PLANNER_VERSION",
     "SCAN_FINALIZE",
     "TIME_PHASES",
@@ -76,6 +81,7 @@ __all__ = [
     "recorded_modes",
     "requested_modes",
     "require_derivable_output_grid",
+    "resolve_checkpoint_plan",
     "resolve_time_grid",
     "resolve_time_plan",
     "schedule_chunks",

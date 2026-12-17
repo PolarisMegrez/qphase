@@ -26,6 +26,7 @@ SDE 引擎（`qphase_sde.engine.Engine`）负责协调积分循环、数据存�
 | `trajectory_output` | `{stride: int, modes: list[int]} \| None` | 发布的轨迹产品；`null` 表示不输出轨迹。 |
 | `time_streaming` | `"off" \| "auto" \| "required"` | 时间流式策略；YAML 中必须加引号。 |
 | `record_modes` | `list[int] \| None` | 要记录的物理模式；`None` 表示全部模式。 |
+| `checkpoint` | `{level: "off" \| "batch" \| "time", time_interval_steps: int \| None}` | 恢复等级与时间快照间隔（单位为积分步）；见下文「检查点与恢复」。 |
 
 `keep_traj` 与 `save_stride` 已移除：schema 会拒绝它们并给出新写法。轨迹输出是否
 存在及其间隔只由 `trajectory_output` 决定。
@@ -114,6 +115,44 @@ PyYAML 会把裸写的 `off` 解析为布尔 `False`，因此枚举会拒绝布�
 以定位明确的错误拒绝，而不是回退到物化路径：需要在推进过程中**发布**的产品（轨迹
 记录，或块内变换的输出）需要增量 writer，而没有后继读取的块内变换会被静默丢弃。
 物化参照路径永远不会被拒绝。
+
+## 检查点与恢复
+
+`engine.sde.checkpoint` 只说明这个作业**要求**什么恢复等级；是否真的写检查点、
+保留多少代、成功后是否清理，仍由共用的 `system.scan_runtime.checkpoint` 决定
+（`enabled`、`keep_on_success`、`retain_generations`、`interval_chunks`）。请求了
+非 `off` 的等级而共用服务未启用时，规划期直接拒绝，不会静默地整段重算。
+
+| 等级 | 提交点 | 说明 |
+| :-- | :-- | :-- |
+| `off` | 无 | 不写检查点；失败后从头重算。 |
+| `batch` | 完成一个轨迹批次的扫描片、并已并入归约器之后 | 工作单元由 SDE 定义。失败后从该批次边界**重放**同一段随机流，因此不需要导出 RNG 状态；这是长任务在无法导出 GPU RNG 时的默认恢复方式。 |
+| `time` | 同一批内的安全积分边界，且所有消费者已处理完该边界 | 另含物理步、状态、全部 RNG 状态、observer 状态、两套采样游标、每个节点每个扫描点的消费者状态与其有界历史。能力门：后端必须能导出精确 RNG 状态（NumPy），每个时间相位消费者必须声明 `supports_restore`，每个 observer 必须声明 `exact_state`。CuPy 报告 `replay_only`，显式请求 `time` 时在规划期被拒绝并说明只能批次重放。 |
+
+`time_interval_steps` 以**积分步**为单位（不是进度刷新间隔）。计划里的
+`checkpoint_plan` 列出向上对齐的安全边界 `snapshot_boundaries` 和重启后最多需要
+重做的步数 `max_redo_steps`；observer 检查与范数守卫只会把块变短，因此快照只会
+提前、不会越过声明的界。
+
+一份快照包含：协议与算法版本、规范化科学配置与其指纹、图/插件/模型内核指纹
+（含插件源文件 SHA-256，未提交的项目插件不只记 git 版本号）、dtype、时间网格、
+RNG 算法与逻辑分组、后端限制、执行布局（tile/batch/chunk 几何）、已完成区间与
+下一工作单元、已完成扫描片的 compact products 引用（同一存储里的内容寻址键，
+加载时校验存在性、数组形状与区间不重叠）、未完成扫描片的轨迹归约器状态。恢复时
+重建导出索引、临时缓冲与编译对象，不持久化设备指针、闭包或 stream；区间重叠、
+数量不符、标签或形状不一致、科学配置或执行布局改变都会被拒绝（V1 保守拒绝改变
+tile/batch/chunk 几何的恢复）。允许改变的只有不进入科学指纹的设置：`system.reporting`、
+`system.logging`、`system.scan_runtime.checkpoint`、存储布局设置以及 `save`/`tags` 之类的装饰性字段。
+
+```yaml
+engine:
+  sde:
+    time_streaming: required
+    trajectory_output: null
+    checkpoint:
+      level: time
+      time_interval_steps: 500
+```
 
 ## `mode: analyze`
 

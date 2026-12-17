@@ -53,7 +53,13 @@ from qphase_sde.contracts.streaming import (
 )
 
 from .memory import _analyzer_capabilities
-from .plans import SDEMemoryPlanningError, TimeBlocker, TimePlan
+from .plans import (
+    CheckpointPlan,
+    CheckpointRequest,
+    SDEMemoryPlanningError,
+    TimeBlocker,
+    TimePlan,
+)
 from .time_grid import SamplingSchedule, schedule_chunks
 
 __all__ = [
@@ -64,6 +70,7 @@ __all__ = [
     "TRAJECTORY_REDUCTION",
     "NodePhase",
     "TimeScope",
+    "resolve_checkpoint_plan",
     "resolve_time_plan",
     "typed_time_scope",
 ]
@@ -117,6 +124,10 @@ class NodePhase:
     max_history_samples: int = 0
     history_samples: int = 0
     sample_dt: float | None = None
+    #: Whether the consumer declares an exact, portable snapshot of its
+    #: cross-chunk state (``TimeConsumerCapabilities.supports_restore``). A
+    #: time-level resume needs it on every time-phase node of the job.
+    supports_restore: bool = False
 
     @property
     def label(self) -> str:
@@ -159,6 +170,7 @@ class NodePhase:
             "max_history_samples": self.max_history_samples,
             "history_samples": self.history_samples,
             "sample_dt": self.sample_dt,
+            "supports_restore": self.supports_restore,
         }
 
 
@@ -417,9 +429,7 @@ def typed_time_scope(
 
         if chunk_deps:
             producer_id = sorted(chunk_deps)[0]
-            incoming = streams.get(
-                producer_id, _StreamFact((), record_dtype, planned)
-            )
+            incoming = streams.get(producer_id, _StreamFact((), record_dtype, planned))
         else:
             incoming = _StreamFact(record, record_dtype, planned)
         schema = TimeStreamingInputSchema(
@@ -446,9 +456,7 @@ def typed_time_scope(
         contract_error: str | None = None
         if analyser is not None and capabilities is not None:
             try:
-                support = time_consumer_support(
-                    analyser, label=label, schema=schema
-                )
+                support = time_consumer_support(analyser, label=label, schema=schema)
             except TimeConsumerContractError as error:
                 contract_error = str(error)
         streamable = support is not None
@@ -476,9 +484,11 @@ def typed_time_scope(
                         "materialized reference path"
                     ),
                 )
-                selected_modes = tuple(int(m) for m in getattr(
-                    getattr(analyser, "config", None), "modes", ()
-                ) or ())
+                selected_modes = tuple(
+                    int(m)
+                    for m in getattr(getattr(analyser, "config", None), "modes", ())
+                    or ()
+                )
         del selected_columns
 
         output_modes: tuple[int, ...] = ()
@@ -529,9 +539,7 @@ def typed_time_scope(
                         node=node,
                         products=tuple(o.name for o in node.outputs),
                         missing="declared_product_contract",
-                        required=(
-                            f"anchor_lag_samples < {incoming.planned_samples}"
-                        ),
+                        required=(f"anchor_lag_samples < {incoming.planned_samples}"),
                         available=f"anchor_lag_samples={anchor_lag}",
                         remedy="reduce the anchor lag or lengthen the record",
                     )
@@ -614,12 +622,13 @@ def typed_time_scope(
             units=output_units,
             retains_history=retains_history,
             max_history_samples=(
-                0
-                if support is None
-                else int(support.capabilities.max_history_samples)
+                0 if support is None else int(support.capabilities.max_history_samples)
             ),
             history_samples=history_capacity,
             sample_dt=None if sample_dt is None else float(sample_dt),
+            supports_restore=bool(
+                support is not None and support.capabilities.supports_restore
+            ),
         )
 
         if statistics_deps and any(
@@ -1309,3 +1318,214 @@ def _contract_mismatch(declared: Any, requirement: Any) -> tuple[str, str] | Non
             f"requires field(s) {missing_fields} that the producer does not declare",
         )
     return None
+
+
+def resolve_checkpoint_plan(
+    *,
+    request: CheckpointRequest,
+    time_plan: TimePlan,
+    chunk_steps: int,
+    total_steps: int,
+    rng_capabilities: Any,
+    scope: TimeScope | None = None,
+    observer_declarations: tuple[tuple[str, ObserverStreamingDeclaration], ...] = (),
+    job: str | None = None,
+) -> CheckpointPlan:
+    """Resolve the resume policy of one job into a :class:`CheckpointPlan`.
+
+    The level is a request, never a preference: an explicit ``batch`` or
+    ``time`` request that the system configuration, the backend or a plugin
+    cannot honour raises :class:`~.plans.SDEMemoryPlanningError` with the
+    located reason and the batch-replay alternative, before anything is
+    allocated. There is no silent downgrade to a level the runtime does not
+    implement.
+
+    The capability gate of the ``time`` level is §10 of the task book: an exact
+    RNG snapshot on the backend, every time-phase consumer declaring an exact
+    portable state snapshot, and every observer able to export its own state.
+    A backend whose RNG state cannot be exported (CuPy, ``replay_only``) can
+    only resume at the batch level, where the stream of the interrupted work
+    unit is replayed from the committed batch boundary.
+    """
+    level = str(request.level)
+    resolved_job = job if job is not None else request.job
+    recoverability = getattr(rng_capabilities, "recoverability", "unsupported")
+    recoverability = str(getattr(recoverability, "value", recoverability))
+    algorithm = str(getattr(rng_capabilities, "algorithm", "unknown"))
+    phases = () if scope is None else scope.phases
+    restorable = tuple(sorted(p.label for p in phases if p.supports_restore))
+    not_restorable = tuple(
+        sorted(
+            phase.label
+            for phase in phases
+            if phase.phase in {CHUNK, TIME_REDUCTION} and not phase.supports_restore
+        )
+    )
+    observer_exact = all(
+        bool(getattr(declaration, "exact_state", False))
+        for _, declaration in observer_declarations
+    )
+    store_enabled = request.store_enabled is True
+    if level == "off":
+        return CheckpointPlan(
+            level="off",
+            requested=level,
+            work_unit="none",
+            time_interval_steps=None,
+            chunk_steps=max(1, int(chunk_steps)),
+            snapshot_boundaries=(),
+            max_redo_steps=0,
+            rng_recoverability=recoverability,
+            rng_algorithm=algorithm,
+            restorable_nodes=restorable,
+            observer_exact_state=observer_exact,
+            store_enabled=store_enabled,
+        )
+    prefix = f"job {resolved_job!r}: " if resolved_job else ""
+    if not store_enabled:
+        raise SDEMemoryPlanningError(
+            f"{prefix}engine.sde.checkpoint.level={level!r} requests job "
+            "checkpointing, but the shared checkpoint service is disabled "
+            "(system.scan_runtime.checkpoint.enabled is false), so no "
+            "generation would be committed and a restart would silently redo "
+            "the whole job. Set system.scan_runtime.checkpoint.enabled: true "
+            "(its retention policy, interval_chunks and keep_on_success stay "
+            "the shared settings), or set engine.sde.checkpoint.level: 'off'."
+        )
+    if not time_plan.streaming:
+        raise SDEMemoryPlanningError(
+            f"{prefix}engine.sde.checkpoint.level={level!r} is only wired for "
+            "the time-streamed driver, whose work unit is one trajectory batch "
+            "of one scan tile with a per-chunk time boundary; this job resolved "
+            f"to the {time_plan.strategy!r} strategy. Request "
+            "time_streaming: required with a streamable analyser set, or set "
+            "engine.sde.checkpoint.level: 'off'."
+        )
+    boundaries: tuple[int, ...] = ()
+    # A batch commit happens when a whole trajectory batch of one scan tile is
+    # integrated and merged, so a restart redoes that batch: every step of it.
+    max_redo = int(total_steps)
+    if level == "time":
+        if recoverability != "exact":
+            raise SDEMemoryPlanningError(
+                f"{prefix}engine.sde.checkpoint.level='time' needs an exact "
+                "arbitrary-time-point RNG state snapshot, but backend RNG "
+                f"algorithm {algorithm!r} reports recoverability "
+                f"{recoverability!r}: it exposes no stable serializable state, "
+                "so a mid-batch resume could only replay. Use checkpoint.level: "
+                "'batch' (the long-job recovery this backend supports: the "
+                "interrupted trajectory batch is replayed from its committed "
+                "boundary with the same stream), or select a backend whose RNG "
+                "state recoverability is 'exact'."
+            )
+        if not_restorable:
+            raise SDEMemoryPlanningError(
+                f"{prefix}engine.sde.checkpoint.level='time' needs every "
+                "time-phase consumer to declare an exact portable state "
+                f"snapshot, but analyser(s) {sorted(not_restorable)!r} report "
+                "capabilities().supports_restore=False. Use checkpoint.level: "
+                "'batch', or implement checkpoint/restore (portable host "
+                "arrays, complete cross-chunk state) and declare "
+                "supports_restore=True."
+            )
+        if not observer_exact:
+            refusing = sorted(
+                name
+                for name, declaration in observer_declarations
+                if not bool(getattr(declaration, "exact_state", False))
+            )
+            raise SDEMemoryPlanningError(
+                f"{prefix}engine.sde.checkpoint.level='time' needs every "
+                "observer to export its run state, but observer(s) "
+                f"{refusing!r} do not declare "
+                "ObserverStreamingDeclaration.exact_state=True. Use "
+                "checkpoint.level: 'batch', or export the observer state."
+            )
+        boundaries = _snapshot_boundaries(
+            total_steps=int(total_steps),
+            chunk_steps=max(1, int(chunk_steps)),
+            interval=request.time_interval_steps,
+        )
+        max_redo = _max_redo_steps(
+            total_steps=int(total_steps),
+            chunk_steps=max(1, int(chunk_steps)),
+            interval=request.time_interval_steps,
+            boundaries=boundaries,
+        )
+    return CheckpointPlan(
+        level=level,
+        requested=level,
+        work_unit="trajectory_batch" if level == "batch" else "integration_boundary",
+        time_interval_steps=request.time_interval_steps,
+        chunk_steps=max(1, int(chunk_steps)),
+        snapshot_boundaries=boundaries,
+        max_redo_steps=max_redo,
+        rng_recoverability=recoverability,
+        rng_algorithm=algorithm,
+        restorable_nodes=restorable,
+        observer_exact_state=observer_exact,
+        store_enabled=store_enabled,
+    )
+
+
+def _nominal_chunk_ends(total_steps: int, chunk_steps: int) -> list[int]:
+    """Chunk end steps of an observer-free run of uniform fixed-size chunks."""
+    total = max(0, int(total_steps))
+    step = max(1, int(chunk_steps))
+    return list(range(min(step, total), total + 1, step))
+
+
+def _snapshot_boundaries(
+    *, total_steps: int, chunk_steps: int, interval: int | None
+) -> tuple[int, ...]:
+    """Safe integration-step boundaries the runtime may snapshot at.
+
+    A safe boundary is the end of an integration chunk: every consumer has
+    processed the chunk, every transform has delivered its views and the next
+    chunk has not started. The nominal boundaries are aligned *upward* to
+    ``interval`` integration steps (the first chunk end at or after the
+    previous snapshot plus the interval), which is what bounds the redo work.
+    The final chunk end is not a snapshot point: the trajectory batch is
+    complete there and commits at the batch level instead.
+    """
+    ends = _nominal_chunk_ends(total_steps, chunk_steps)
+    if not ends:
+        return ()
+    stream = ends[:-1] if ends[-1] >= int(total_steps) else ends
+    if interval is None:
+        return tuple(stream)
+    chosen: list[int] = []
+    last = 0
+    for end in stream:
+        if end - last >= int(interval):
+            chosen.append(end)
+            last = end
+    return tuple(chosen)
+
+
+def _max_redo_steps(
+    *,
+    total_steps: int,
+    chunk_steps: int,
+    interval: int | None,
+    boundaries: tuple[int, ...],
+) -> int:
+    """Largest number of integration steps a restart may have to redo.
+
+    Observer checks and the state-norm guard only *shorten* a chunk, so the
+    executed chunk ends are never further apart than ``chunk_steps``. The
+    nominal gaps of the planned boundaries are the bound for the planned grid
+    and are reported here; the requested interval plus one chunk bounds any
+    executed grid the plan admits.
+    """
+    del chunk_steps
+    total = max(0, int(total_steps))
+    if total == 0:
+        return 0
+    nominal = 0
+    previous = 0
+    for boundary in (*boundaries, total):
+        nominal = max(nominal, int(boundary) - previous)
+        previous = int(boundary)
+    spacing = 0 if interval is None else int(interval)
+    return min(total, max(nominal, spacing, 1))

@@ -30,10 +30,21 @@ __all__ = [
     "Observer",
     "ObserverContext",
     "ObserverDecision",
+    "ObserverStateUnavailableError",
     "ObserverStreamingDeclaration",
     "ObserverTriggeredError",
     "SDEObserverProtocol",
 ]
+
+
+class ObserverStateUnavailableError(RuntimeError):
+    """Raised when an observer cannot export or import its run state.
+
+    A time-level resume needs the observer's live state as portable values. An
+    observer that keeps device handles, closures or per-check event lists
+    cannot hand one over, and the runtime refuses the snapshot instead of
+    restoring an observer that would silently re-derive a different history.
+    """
 
 
 class ObserverTriggeredError(RuntimeError):
@@ -195,6 +206,28 @@ class Observer(PluginBase, ABC):
     @abstractmethod
     def finalize(self) -> dict[str, Any]:
         """Return the result payload for the current run."""
+
+    def export_state(self) -> dict[str, Any] | None:
+        """Return a portable snapshot of the live run state, or ``None``.
+
+        A time-level resume restores an observer in the middle of a run, so the
+        observer must hand over everything its ``observe``/``finalize`` path
+        reads: the debounce counters, the already-confirmed hits and their
+        timestamps. ``None`` is the conservative default — the observer cannot
+        export an exact state, and the planner refuses a time-level resume for
+        a job that configures it. Values must be plain Python/NumPy data; an
+        observer that declares ``exact_state=True`` in
+        :meth:`streaming_declaration` must implement both this method and
+        :meth:`import_state`.
+        """
+        return None
+
+    def import_state(self, payload: Any) -> None:
+        """Restore the state previously returned by :meth:`export_state`."""
+        raise ObserverStateUnavailableError(
+            f"observer {type(self).__name__!r} does not import a run state; it "
+            "cannot take part in a time-level resume"
+        )
 
     def streaming_declaration(self) -> ObserverStreamingDeclaration:
         """Return the boundedness facts of this observer instance.

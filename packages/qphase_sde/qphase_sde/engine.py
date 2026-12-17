@@ -27,6 +27,7 @@ from qphase_sde.contracts.bundle import SDEProvenance
 from qphase_sde.integrator.base import Integrator
 from qphase_sde.model import model_params
 from qphase_sde.planning import (
+    CheckpointRequest,
     SDEExecutionPlan,
     SDEMemoryPlanningError,
     build_execution_plan,
@@ -139,6 +140,60 @@ class TrajectoryOutputConfig(BaseModel):
                 f"trajectory_output.modes must not contain duplicates: {modes}"
             )
         return modes
+
+
+class CheckpointPolicyConfig(BaseModel):
+    """Resume granularity of one SDE job (§10).
+
+    ``level`` names what the runtime commits:
+
+    ``off``
+        no job checkpoint is written; a failure redoes the whole job,
+    ``batch``
+        one work unit — a complete trajectory batch of one scan tile, already
+        folded into its reducers — is committed after it finishes,
+    ``time``
+        additionally a snapshot is taken inside a batch at a safe integration
+        boundary, with every consumer, the integration state, the RNG and the
+        observers included. That level needs an exact RNG state export and
+        plugins that declare an exact state snapshot, so the planner refuses it
+        for backends that can only replay (CuPy).
+
+    ``time_interval_steps`` is the requested spacing of those safe boundaries,
+    counted in *integration steps* (``None``: every safe chunk boundary). It is
+    a work-unit setting of the SDE runtime, never the progress-report interval.
+    Whether a checkpoint is written and how many generations are retained is the
+    shared ``system.scan_runtime.checkpoint`` policy; this block only states
+    what the SDE job requires of the resume machinery.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    level: Literal["off", "batch", "time"] = Field(
+        "off",
+        description=(
+            "Resume level: 'off' writes no checkpoint, 'batch' commits every "
+            "completed trajectory batch, 'time' also snapshots at safe "
+            "integration boundaries inside a batch"
+        ),
+    )
+    time_interval_steps: int | None = Field(
+        None,
+        ge=1,
+        description=(
+            "Requested spacing of time-level snapshots in integration steps; "
+            "None snapshots at every safe chunk boundary"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_interval_level(self) -> "CheckpointPolicyConfig":
+        if self.time_interval_steps is not None and self.level != "time":
+            raise ValueError(
+                "engine.sde.checkpoint.time_interval_steps only applies to "
+                f"checkpoint.level='time', not {self.level!r}"
+            )
+        return self
 
 
 class EngineConfig(BaseModel):
@@ -299,6 +354,17 @@ class EngineConfig(BaseModel):
             "path; 'required' only accepts a time-bounded streaming plan; "
             "'auto' prefers streaming and may fall back within budget. Quote "
             "the value in YAML: a bare off is parsed as boolean False."
+        ),
+        json_schema_extra={"scanable": False},
+    )
+
+    # --- Resume ---
+    checkpoint: CheckpointPolicyConfig = Field(
+        default_factory=CheckpointPolicyConfig,
+        description=(
+            "Resume level and time-snapshot interval of this job; the shared "
+            "system.scan_runtime.checkpoint policy decides whether a "
+            "checkpoint is written and how long generations are retained"
         ),
         json_schema_extra={"scanable": False},
     )
@@ -520,6 +586,14 @@ class Engine(EngineBase):
                     "'auto') for analyze jobs; the input product's own dt is "
                     "used as-is and no sample is resampled."
                 )
+            if self.config.checkpoint.level != "off":
+                raise SDEMemoryPlanningError(
+                    "engine.sde.checkpoint.level="
+                    f"{self.config.checkpoint.level!r} cannot be honoured by an "
+                    "analyze job: it consumes a record that already exists and "
+                    "integrates no work unit to resume. Set checkpoint.level: "
+                    "'off' (or drop the checkpoint block) for analyze jobs."
+                )
             if not isinstance(data, DatasetResultProtocol):
                 raise TypeError(
                     "analyze mode requires a typed DatasetResultProtocol input"
@@ -546,6 +620,7 @@ class Engine(EngineBase):
                 if context is None
                 else getattr(context, "metadata", {}).get("job_name")
             ),
+            checkpoint=self._checkpoint_request(context),
         )
         plan_payload = plan.to_dict()
         log.info("SDE execution plan: %s", plan_payload)
@@ -716,6 +791,30 @@ class Engine(EngineBase):
         )
         typed = _run_typed_analyze(self, source, context=context, graph=graph)
         return _merge_simulation_trajectory(source, typed, published)
+
+    def _checkpoint_request(self, context: Any | None) -> CheckpointRequest:
+        """Resolve the resume request of this job from config and services.
+
+        The SDE block states the level the job requires; the shared
+        ``system.scan_runtime.checkpoint`` service decides whether anything is
+        written at all. Both facts reach the planner, which refuses a level the
+        service would silently drop.
+        """
+        assert self.config is not None
+        policy = self.config.checkpoint
+        store = getattr(context, "checkpoints", None)
+        enabled = None if store is None else bool(getattr(store, "enabled", False))
+        job = (
+            None
+            if context is None
+            else getattr(context, "metadata", {}).get("job_name")
+        )
+        return CheckpointRequest(
+            level=policy.level,
+            time_interval_steps=policy.time_interval_steps,
+            store_enabled=enabled,
+            job=None if job is None else str(job),
+        )
 
     def _trajectory_output_product(
         self,

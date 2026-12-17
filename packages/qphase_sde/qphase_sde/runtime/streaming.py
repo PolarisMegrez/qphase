@@ -13,28 +13,41 @@ would have been materialized. Instead of the record, each integration call hands
 its samples to the compiled consumers, whose finalized products feed the
 existing trajectory reducers.
 
+The driver is also the checkpoint driver of §10 (see :mod:`qphase_sde.runtime.
+resume`): its work unit is one trajectory batch of one scan tile, and with
+``checkpoint.level: time`` it additionally snapshots at the safe integration
+boundaries the plan lists. The committed state lives in the job's
+:class:`~qphase.core.checkpoint.CheckpointStore`; a restarted job reads the
+newest complete generation before it integrates anything.
+
 Public API
 ----------
 CompiledTimeConsumer
     One time-phase node compiled to a consumer with its column mapping.
 TimeConsumerSchedule
-    The per-point consumer states of one tile/batch and their lifecycle.
+    The per-point consumer states of one tile/batch and their lifecycle,
+    including their checkpoint/restore round trip.
 compile_time_consumers
     Compile every time-phase node of a frozen graph.
 run_streamed_job
-    Run a resolved time-streamed plan end to end and assemble its bundle.
+    Run a resolved time-streamed plan end to end, resuming from a committed
+    generation when there is one, and assemble its bundle.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
+from qphase.backend.xputil import convert_to_numpy
 from qphase.data import concat_datasets, stack_datasets
 
 from qphase_sde.contracts.analyser import TimeStreamingDeclaration
+from qphase_sde.contracts.snapshot import portable_snapshot_payload
 from qphase_sde.contracts.streaming import (
     ChunkHistory,
     TimeChunk,
@@ -58,6 +71,24 @@ from qphase_sde.planning import (
 from qphase_sde.planning.streaming import CHUNK, TIME_REDUCTION, typed_time_scope
 from qphase_sde.result import SDEDataBundle
 from qphase_sde.runtime.graph_surgery import _post_batch_graph
+from qphase_sde.runtime.resume import (
+    KEY_CURSOR,
+    KEY_META,
+    KEY_REDUCERS,
+    KEY_TILES,
+    KEY_TIME,
+    SDE_SNAPSHOT_PROTOCOL,
+    TILE_KEY_PREFIX,
+    SdeCheckpointCorruptError,
+    SdeCheckpointError,
+    SdeCheckpointIncompatibleError,
+    build_snapshot_meta,
+    decode_product,
+    encode_product,
+    staged_tile_ref,
+    verify_snapshot_meta,
+    verify_staged_refs,
+)
 from qphase_sde.runtime.rng import _rng_group_seed
 from qphase_sde.runtime.simulation_loop import run_sde_streamed
 
@@ -113,9 +144,7 @@ class CompiledTimeConsumer:
         return self.capabilities.kind == "transform"
 
 
-def _node_sample_dt(
-    phase: NodePhase, label: str, sample_dt: float | None
-) -> float:
+def _node_sample_dt(phase: NodePhase, label: str, sample_dt: float | None) -> float:
     """Sample spacing one node's declaration is resolved against.
 
     The plan resolves every node against the spacing of the analysis grid. The
@@ -236,14 +265,14 @@ def compile_time_consumers(
                 f"sized {phase.real_channels}; the plan and the implementation "
                 "must agree on the channel contract"
             )
-        modes = tuple(phase.selected_modes) if phase.selected_modes else tuple(
-            phase.input_modes
+        modes = (
+            tuple(phase.selected_modes)
+            if phase.selected_modes
+            else tuple(phase.input_modes)
         )
         incoming = tuple(phase.input_modes)
         if incoming:
-            columns = tuple(
-                int(column) for column in mode_columns(incoming, modes)
-            )
+            columns = tuple(int(column) for column in mode_columns(incoming, modes))
         else:
             columns = tuple(range(len(modes)))
         names = tuple(phase.input_channel_names)
@@ -442,6 +471,54 @@ class _HistoryBuffer:
         self.start = int(sample_start) - old_keep
         self.stop = int(sample_stop)
         self.t0 = float(t0) - old_keep * float(dt)
+
+    def checkpoint(self) -> dict[str, Any] | None:
+        """Serialize the bounded window to host values, or ``None`` if empty.
+
+        A consumer that declared history retention needs the window to continue
+        a stream that was interrupted mid-batch: the first samples after the
+        restore pair with samples of this window.
+        """
+        if self.storage is None or self.count <= 0:
+            return None
+        samples = np.array(
+            convert_to_numpy(self.storage[:, : self.count, :]), copy=True
+        )
+        return {
+            "modes": list(self.modes),
+            "capacity": int(self.capacity),
+            "samples": samples,
+            "count": int(self.count),
+            "start": int(self.start),
+            "stop": int(self.stop),
+            "t0": float(self.t0),
+            "dt": float(self.dt),
+        }
+
+    def restore(self, payload: Mapping[str, Any] | None) -> None:
+        """Rebuild the window from a :meth:`checkpoint` payload."""
+        if payload is None:
+            self.storage = None
+            self.count = 0
+            return
+        samples = np.asarray(payload["samples"])
+        self.modes = tuple(int(mode) for mode in payload["modes"])
+        self.capacity = max(1, int(payload["capacity"]))
+        self.dt = float(payload["dt"])
+        expected = (self.n_traj, int(samples.shape[1]), len(self.modes))
+        if tuple(samples.shape) != expected:
+            raise StreamedPlanUnavailableError(
+                f"the restored history window holds {tuple(samples.shape)} but "
+                f"the restored consumer declared {expected}"
+            )
+        self.storage = self.backend.empty(
+            (self.n_traj, self.capacity, len(self.modes)), dtype=samples.dtype
+        )
+        self.storage[:, : int(samples.shape[1]), :] = samples
+        self.count = int(payload["count"])
+        self.start = int(payload["start"])
+        self.stop = int(payload["stop"])
+        self.t0 = float(payload["t0"])
 
 
 def _history_channels_for_modes(modes: tuple[int, ...]) -> int:
@@ -695,8 +772,10 @@ class TimeConsumerSchedule:
         if start == expected:
             self._next_sample[key] = stop
             return
-        kind = "re-delivers samples already delivered" if start < expected else (
-            "misses samples"
+        kind = (
+            "re-delivers samples already delivered"
+            if start < expected
+            else ("misses samples")
         )
         raise StreamedPlanUnavailableError(
             f"the stream of analyser {compiled.label!r} at scan point {point} "
@@ -840,9 +919,7 @@ class TimeConsumerSchedule:
         remaining.discard(compiled.node_id)
         state = self._states[(compiled.node_id, point)]
         self._check_stream_complete(compiled, point, end)
-        tail = compiled.consumer.finalize(
-            state, self._end_for(compiled, point, end)
-        )
+        tail = compiled.consumer.finalize(state, self._end_for(compiled, point, end))
         for view in _validate_views(compiled, tail, "finalize"):
             normalized = _normalize_transform_view(compiled, view)
             for successor in self._successors(compiled):
@@ -857,6 +934,128 @@ class TimeConsumerSchedule:
                 if state is not None and callable(closer):
                     closer(state)
         self._history.clear()
+
+    # -- resume -------------------------------------------------------------
+
+    def checkpoint_states(self) -> dict[str, Any]:
+        """Serialize every consumer state of this tile/batch with its cursors.
+
+        One portable payload per (node, point): the consumer's own
+        ``checkpoint`` of its cross-chunk state, the next sample index every
+        node of every point expects (so a resumed stream is refused if it
+        re-delivers or skips a sample) and the bounded history window a
+        retaining consumer declared.
+
+        Only consumers that declare ``supports_restore`` are serialized; the
+        planner refuses a time-level resume for a job with any other consumer,
+        so a payload is never written that the same build could not restore.
+        """
+        nodes: list[dict[str, Any]] = []
+        for compiled in self.consumers:
+            if not compiled.capabilities.supports_restore:
+                raise StreamedPlanUnavailableError(
+                    f"time consumer of analyser {compiled.label!r} does not "
+                    "declare an exact state snapshot "
+                    "(capabilities().supports_restore=False), so a mid-batch "
+                    "checkpoint cannot be written for it. Use checkpoint.level: "
+                    "'batch'."
+                )
+            points: dict[str, Any] = {}
+            for point in self.point_indices:
+                key = (compiled.node_id, point)
+                history = self._history.get(key)
+                points[str(point)] = {
+                    "state": compiled.consumer.checkpoint(self._states[key]),
+                    "next_sample": int(self._next_sample.get(key, 0)),
+                    "delivered_stop": int(self._delivered_stop.get(key, 0)),
+                    "history": None if history is None else history.checkpoint(),
+                }
+            nodes.append(
+                {
+                    "node_id": compiled.node_id,
+                    "label": compiled.label,
+                    "points": points,
+                }
+            )
+        return {
+            "nodes": nodes,
+            "point_indices": [int(point) for point in self.point_indices],
+            "n_traj_per_point": int(self.n_traj_per_point),
+            "planned_samples": int(self.planned_samples),
+            "dt": float(self.dt),
+            "t0": float(self.t0),
+        }
+
+    def restore_states(self, payload: Mapping[str, Any]) -> None:
+        """Rebuild every consumer state of this tile/batch from a snapshot.
+
+        The states are restored into the schedule freshly prepared for this
+        tile/batch, so a payload from another point set, another batch size or
+        another node set is refused instead of being folded into the wrong
+        stream.
+        """
+        if not isinstance(payload, Mapping):
+            raise StreamedPlanUnavailableError(
+                "the time snapshot carries no consumer states"
+            )
+        points = [int(point) for point in payload.get("point_indices", ())]
+        if points != list(self.point_indices):
+            raise StreamedPlanUnavailableError(
+                f"the time snapshot was taken on scan point(s) {points} but this "
+                f"tile/batch covers {list(self.point_indices)}"
+            )
+        if int(payload.get("n_traj_per_point", -1)) != self.n_traj_per_point:
+            raise StreamedPlanUnavailableError(
+                "the time snapshot holds "
+                f"{payload.get('n_traj_per_point')} trajectories per point but "
+                f"this batch advances {self.n_traj_per_point}"
+            )
+        if int(payload.get("planned_samples", -1)) != self.planned_samples or (
+            float(payload.get("dt", 0.0)) != self.dt
+        ):
+            raise StreamedPlanUnavailableError(
+                "the time snapshot was taken on a different sampling grid "
+                f"(samples {payload.get('planned_samples')}, dt "
+                f"{payload.get('dt')}) than this run "
+                f"({self.planned_samples}, {self.dt})"
+            )
+        by_id = {item.node_id: item for item in self.consumers}
+        saved_nodes = payload.get("nodes")
+        if not isinstance(saved_nodes, list):
+            raise StreamedPlanUnavailableError(
+                "the time snapshot carries no node states"
+            )
+        saved = {str(node["node_id"]): node for node in saved_nodes}
+        if set(saved) != set(by_id):
+            raise StreamedPlanUnavailableError(
+                f"the time snapshot holds state for node(s) {sorted(saved)} but "
+                f"this job runs {sorted(by_id)}"
+            )
+        for node_id, node in saved.items():
+            compiled = by_id[node_id]
+            if not compiled.capabilities.supports_restore:
+                raise StreamedPlanUnavailableError(
+                    f"time consumer of analyser {compiled.label!r} cannot "
+                    "restore a mid-batch snapshot "
+                    "(capabilities().supports_restore=False)"
+                )
+            node_points = node["points"]
+            for point in self.point_indices:
+                entry = node_points.get(str(point))
+                if entry is None:
+                    raise StreamedPlanUnavailableError(
+                        f"the time snapshot of node {node_id!r} holds no state "
+                        f"for scan point {point}"
+                    )
+                key = (node_id, point)
+                self._states[key] = compiled.consumer.restore(
+                    entry["state"], self.plan, self.backend
+                )
+                self._next_sample[key] = int(entry["next_sample"])
+                self._delivered_stop[key] = int(entry["delivered_stop"])
+                history = self._history.get(key)
+                if history is not None:
+                    history.restore(entry.get("history"))
 
 
 class _PointReducers:
@@ -941,6 +1140,64 @@ class _PointReducers:
             finalized.update(reducer.finalize(self.states[point_offset][name]))
         return finalized
 
+    def checkpoint(self) -> dict[str, Any]:
+        """Serialize the tile's trajectory reducer state, one point at a time.
+
+        This is the ``未完成 tile`` reducer state of §10: the batches already
+        merged into this tile stay merged after a restart, so no batch is
+        folded in twice and none is lost.
+        """
+        return {
+            "labels": sorted(self.reducers),
+            "point_count": int(self.point_count),
+            "points": [
+                {
+                    "states": {
+                        name: portable_snapshot_payload(
+                            self.reducers[name].checkpoint(self.states[index][name])
+                        )
+                        for name in sorted(self.reducers)
+                    },
+                    "passthrough": {
+                        str(product): encode_product(dataset)
+                        for product, dataset in sorted(self.passthrough[index].items())
+                    },
+                }
+                for index in range(self.point_count)
+            ],
+        }
+
+    def restore(self, payload: Mapping[str, Any]) -> None:
+        """Rebuild the tile's reducer state from a :meth:`checkpoint` payload."""
+        if not isinstance(payload, Mapping):
+            raise StreamedPlanUnavailableError(
+                "the snapshot carries no trajectory reducer state"
+            )
+        if int(payload.get("point_count", -1)) != self.point_count:
+            raise StreamedPlanUnavailableError(
+                f"the snapshot holds reducer state for "
+                f"{payload.get('point_count')} point(s) but this tile covers "
+                f"{self.point_count}"
+            )
+        if sorted(payload.get("labels", ())) != sorted(self.reducers):
+            raise StreamedPlanUnavailableError(
+                "the snapshot holds reducer state for "
+                f"{sorted(payload.get('labels', ()))} but this job reduces "
+                f"{sorted(self.reducers)}"
+            )
+        points = payload.get("points")
+        if not isinstance(points, list) or len(points) != self.point_count:
+            raise StreamedPlanUnavailableError(
+                "the snapshot holds no per-point reducer state"
+            )
+        for index, saved in enumerate(points):
+            for name, reducer in self.reducers.items():
+                self.states[index][name] = reducer.restore(saved["states"][name])
+            self.passthrough[index] = {
+                str(product): decode_product(encoded)
+                for product, encoded in saved.get("passthrough", {}).items()
+            }
+
 
 def _retains_samples(compiled: CompiledTimeConsumer) -> bool:
     """Whether the plan gave this consumer a bounded history window."""
@@ -977,9 +1234,7 @@ def _validate_views(
     return views
 
 
-def _as_view(
-    compiled: CompiledTimeConsumer, item: Any, stage: str
-) -> TimeChunk:
+def _as_view(compiled: CompiledTimeConsumer, item: Any, stage: str) -> TimeChunk:
     if not isinstance(item, TimeChunk):
         raise StreamedPlanUnavailableError(
             f"time transform {compiled.label!r} returned a "
@@ -1015,9 +1270,9 @@ def _validate_transform_view(
                 f"time transform {compiled.label!r} returned dtype {dtype} from "
                 f"{stage}() but its declaration fixes {compiled.output_dtype}"
             )
-    if compiled.output_channel_names and tuple(
-        view.channel_names
-    ) != tuple(compiled.output_channel_names):
+    if compiled.output_channel_names and tuple(view.channel_names) != tuple(
+        compiled.output_channel_names
+    ):
         raise StreamedPlanUnavailableError(
             f"time transform {compiled.label!r} returned channel names "
             f"{list(view.channel_names)} from {stage}() but the plan propagated "
@@ -1034,9 +1289,7 @@ def _validate_transform_view(
             f"time transform {compiled.label!r} returned a negative sample "
             f"start {view.sample_start} from {stage}()"
         )
-    if compiled.output_samples and int(view.sample_stop) > int(
-        compiled.output_samples
-    ):
+    if compiled.output_samples and int(view.sample_stop) > int(compiled.output_samples):
         raise StreamedPlanUnavailableError(
             f"time transform {compiled.label!r} emitted samples up to "
             f"{view.sample_stop} from {stage}() but the plan propagated only "
@@ -1150,6 +1403,262 @@ def _sample_dtype(backend: Any) -> str:
     return "complex64" if float_dtype == "float32" else "complex128"
 
 
+def _graph_digest(graph: Any) -> str:
+    """Return a content digest of the compiler-frozen product graph.
+
+    The graph decides which consumer sees which stream, so its identity is part
+    of the snapshot fingerprint. The digest covers the full frozen structure
+    (nodes, their declaration schemas, the edges and the external bindings), not
+    only the names a summary would list.
+    """
+    if graph is None:
+        return ""
+    payload = graph.model_dump(mode="json")
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+@dataclass
+class _SdeResume:
+    """A committed generation parsed into what the driver resumes from.
+
+    ``level`` is the level the generation was written at, which may be higher
+    than the level of this run: a ``time`` generation still carries a complete
+    batch cursor, so a run that only asks for ``batch`` replay restarts the
+    interrupted unit from its committed batch boundary instead of restoring an
+    integration state it did not ask for (§10, CuPy recovery).
+    """
+
+    generation: int
+    fallback_from: int | None
+    level: str
+    cursor: Mapping[str, Any]
+    reducers: Mapping[str, Any] | None
+    time_payload: Mapping[str, Any] | None
+    snapshot: Any
+    staged_refs: tuple[Mapping[str, Any], ...]
+
+    @property
+    def completed_tiles(self) -> int:
+        """Number of scan tiles whose products are staged and verified."""
+        return int(self.cursor["completed"]["tiles"])
+
+    @property
+    def next_tile_index(self) -> int | None:
+        """Index of the tile holding the next work unit, or ``None`` when done."""
+        unit = self.cursor.get("next_unit")
+        return None if unit is None else int(unit["tile_index"])
+
+    @property
+    def next_batch_index(self) -> int:
+        """Batch index of the next work unit inside its tile."""
+        unit = self.cursor.get("next_unit")
+        return 0 if unit is None else int(unit["batch_index"])
+
+
+def _load_resume(store: Any, meta: Mapping[str, Any]) -> _SdeResume | None:
+    """Load and validate the newest complete generation of this job.
+
+    ``load_latest`` skips a damaged newest generation and restores the previous
+    complete one (``fallback_from`` names the skipped generation), so a failed
+    manifest switch after the data was written never loses the last valid
+    snapshot. Every payload is validated against the fresh ``meta`` record, and
+    the staged tile references are checked for availability, integrity and
+    coverage before the driver resumes.
+    """
+    snapshot = store.load_latest()
+    if snapshot is None:
+        return None
+    stored_meta = snapshot.get(KEY_META)
+    if stored_meta is None:
+        raise SdeCheckpointError(
+            f"checkpoint generation {snapshot.generation} holds no sde.meta "
+            f"record (committed keys: {sorted(snapshot.values)})"
+        )
+    verify_snapshot_meta(stored_meta, meta)
+    cursor = snapshot.get(KEY_CURSOR)
+    if not isinstance(cursor, Mapping):
+        raise SdeCheckpointError(
+            f"checkpoint generation {snapshot.generation} holds no sde.cursor "
+            "record; the next work unit cannot be resolved"
+        )
+    completed = cursor.get("completed")
+    if not isinstance(completed, Mapping):
+        raise SdeCheckpointError(
+            "checkpoint generation "
+            f"{snapshot.generation} has a cursor without a completed interval"
+        )
+    level = str(cursor.get("level", "batch"))
+    tiles_payload = snapshot.get(KEY_TILES)
+    refs: tuple[Mapping[str, Any], ...] = ()
+    if isinstance(tiles_payload, Mapping):
+        raw = tiles_payload.get("staged", ())
+        if not isinstance(raw, (list, tuple)):
+            raise SdeCheckpointError("sde.tiles holds a malformed staged list")
+        refs = tuple(raw)
+        if len(refs) != int(completed["tiles"]):
+            raise SdeCheckpointError(
+                f"the cursor claims {int(completed['tiles'])} completed tile(s) "
+                f"but {len(refs)} staged product record(s) are referenced"
+            )
+        verify_staged_refs(snapshot, refs, point_count=int(completed["points"]))
+    elif int(completed["tiles"]):
+        raise SdeCheckpointError(
+            f"the cursor claims {int(completed['tiles'])} completed tile(s) but "
+            "the generation carries no staged products"
+        )
+    time_payload = snapshot.get(KEY_TIME) or None
+    if time_payload is not None and not isinstance(time_payload, Mapping):
+        raise SdeCheckpointError("sde.time holds a malformed snapshot record")
+    if level == "time" and cursor.get("time") is not None and time_payload is None:
+        raise SdeCheckpointError(
+            "the cursor names an integration boundary but the generation holds "
+            "no sde.time record"
+        )
+    return _SdeResume(
+        generation=int(snapshot.generation),
+        fallback_from=(
+            None if snapshot.fallback_from is None else int(snapshot.fallback_from)
+        ),
+        level=level,
+        cursor=cursor,
+        reducers=snapshot.get(KEY_REDUCERS) or None,
+        time_payload=time_payload,
+        snapshot=snapshot,
+        staged_refs=refs,
+    )
+
+
+def _write_transaction(store: Any, payloads: Mapping[str, Any]) -> Any:
+    """Publish every staged key of one consistent snapshot atomically."""
+    transaction = store.transaction()
+    try:
+        for key, payload in payloads.items():
+            transaction.put(key, payload)
+        return transaction.commit()
+    except Exception:
+        transaction.abort()
+        raise
+
+
+def _decode_staged_tile(snapshot: Any, ref: Mapping[str, Any]) -> dict[str, Any]:
+    """Rebuild the compact products of one completed scan tile."""
+    payload = snapshot.values[str(ref["key"])]
+    return {
+        str(name): decode_product(product)
+        for name, product in payload["products"].items()
+    }
+
+
+def _restore_observer_batches(
+    resume: _SdeResume,
+    observers: Mapping[str, Any],
+    point_count: int,
+) -> dict[str, list[list[Any]]]:
+    """Restore the observer payloads of the trajectory batches already merged."""
+    restored: dict[str, list[list[Any]]] = {
+        name: [[] for _ in range(point_count)] for name in observers
+    }
+    if not observers:
+        return restored
+    tiles_payload = resume.snapshot.get(KEY_TILES)
+    saved = (
+        {}
+        if not isinstance(tiles_payload, Mapping)
+        else dict(tiles_payload.get("observers") or {})
+    )
+    if set(saved) != set(observers):
+        raise SdeCheckpointIncompatibleError(
+            f"the committed snapshot holds observer payloads for {sorted(saved)} "
+            f"but this job configures {sorted(observers)}"
+        )
+    for name, per_point in saved.items():
+        if not isinstance(per_point, list) or len(per_point) != point_count:
+            raise SdeCheckpointCorruptError(
+                f"the committed observer payloads of {name!r} cover "
+                f"{len(per_point) if isinstance(per_point, list) else '?'} "
+                f"scan point(s) but the scan has {point_count}"
+            )
+        restored[name] = [list(batches) for batches in per_point]
+    return restored
+
+
+def _check_next_unit(
+    resume: _SdeResume,
+    tiles: Sequence[int],
+    tile_size: int,
+    point_count: int,
+    batch_size: int,
+    batches_per_tile: int,
+    *,
+    batch_index: int,
+) -> None:
+    """Verify the cursor's next work unit matches this run's plan geometry."""
+    unit = resume.cursor.get("next_unit")
+    if not isinstance(unit, Mapping):
+        raise SdeCheckpointCorruptError(
+            "the cursor names a tile to resume but carries no work-unit record"
+        )
+    tile_index = int(resume.next_tile_index or 0)
+    tile_start = int(tiles[tile_index])
+    tile_stop = min(tile_start + tile_size, point_count)
+    if (int(unit["tile_start"]), int(unit["tile_stop"])) != (tile_start, tile_stop):
+        raise SdeCheckpointIncompatibleError(
+            f"the committed next work unit covers scan points "
+            f"[{unit['tile_start']}, {unit['tile_stop']}) but tile {tile_index} "
+            f"of this plan covers [{tile_start}, {tile_stop}); the scan tile "
+            "geometry changed"
+        )
+    expected_start = batch_index * batch_size
+    if int(unit["batch_start"]) != expected_start:
+        raise SdeCheckpointIncompatibleError(
+            f"the committed next work unit starts at trajectory "
+            f"{unit['batch_start']} but batch {batch_index} of this plan starts "
+            f"at {expected_start}; the trajectory batch geometry changed"
+        )
+    if not 0 <= batch_index < batches_per_tile:
+        raise SdeCheckpointCorruptError(
+            f"the committed next work unit names batch {batch_index} of a tile "
+            f"this plan splits into {batches_per_tile} batch(es)"
+        )
+
+
+class _TimeSnapshotSink:
+    """Decide when a time-level snapshot is due and hand it to the writer.
+
+    The runtime calls :meth:`due` at every integration chunk boundary and
+    :meth:`capture` with the integration state of that boundary once the chunk
+    has been consumed by every consumer. The rule repeats the planner's: the
+    first boundary at or after the previous snapshot plus the requested
+    interval, counted in *integration steps*. Observer checks and the state-norm
+    guard can only shorten a chunk, so a snapshot may move earlier but never
+    later than the interval the plan declared.
+    """
+
+    def __init__(self, *, interval: int | None, total_steps: int, commit: Any) -> None:
+        self.interval = None if interval is None else int(interval)
+        self.total_steps = int(total_steps)
+        self.commit = commit
+        self.last_step = 0
+        self.count = 0
+
+    def due(self, step: int) -> bool:
+        """Whether the boundary after integration step ``step`` is a snapshot."""
+        step = int(step)
+        if step <= self.last_step or step >= self.total_steps:
+            return False
+        if self.interval is None:
+            return True
+        return step - self.last_step >= self.interval
+
+    def capture(self, payload: Mapping[str, Any]) -> None:
+        """Commit one boundary snapshot and advance the snapshot cursor."""
+        self.commit(payload)
+        self.last_step = int(payload["step"])
+        self.count += 1
+
+
 def run_streamed_job(
     engine: Any,
     data: Any | None,
@@ -1168,6 +1677,14 @@ def run_streamed_job(
     hands every chunk to the consumers, finalizes them and folds their small
     products into the per-point trajectory reducers. Nothing of the record
     survives the pass.
+
+    With ``plan.checkpoint_plan`` enabled the driver is also the resume driver
+    (§10): it reads the newest complete generation of the job's checkpoint
+    store before it integrates anything, skips the work units the cursor
+    already covers, restores the reducer, consumer, observer and integration
+    state of the unit in progress, and commits one consistent generation after
+    every completed work unit (and at every safe integration boundary when the
+    level is ``time``). A finished unit is never redone and never merged twice.
     """
     from qphase_sde.runtime.scan import SDEParameterGridAdapter
     from qphase_sde.runtime.typed_execution import _run_typed_analyze
@@ -1290,9 +1807,166 @@ def run_streamed_job(
     tile_products: list[dict[str, Any]] = []
     result_meta: dict[str, Any] = {}
     tiles = list(range(0, point_count, tile_size))
+    batches_per_tile = max(1, -(-point_n_traj // batch_size))
+
+    # -- resume state (§10) --------------------------------------------------
+    store = getattr(context, "checkpoints", None)
+    checkpoint_plan = plan.checkpoint_plan
+    checkpoint_level = "off" if checkpoint_plan is None else str(checkpoint_plan.level)
+    store_enabled = bool(store is not None and getattr(store, "enabled", False))
+    if checkpoint_level != "off" and not store_enabled:
+        raise SdeCheckpointError(
+            f"engine.sde.checkpoint.level={checkpoint_level!r} needs the job's "
+            "checkpoint service, but this run was started without an enabled "
+            "CheckpointStore. The planner refuses such a plan, so the plan was "
+            "executed without the runtime service."
+        )
+    checkpointing = checkpoint_level != "off"
+    checkpoint_meta: dict[str, Any] = {}
+    staged_refs: list[Mapping[str, Any]] = []
+    resume: _SdeResume | None = None
+    completed_tiles = 0
+    resume_tile: int | None = None
+    resume_batch = 0
+    resume_time: Mapping[str, Any] | None = None
+    trajectory_samples = 0
+    if checkpointing:
+        checkpoint_meta = build_snapshot_meta(
+            config=config,
+            plan=plan,
+            model=model,
+            backend=backend,
+            integrator=engine._required_integrator(),
+            analysers=analysers,
+            observers=dict(observers),
+            record_modes=record_modes,
+            group_size=group_size,
+            master_seed=master_seed,
+            sample_dtype=_sample_dtype(backend),
+            grid_axes=None if grid is None else dict(grid.axes),
+            graph_digest=_graph_digest(graph),
+            level=checkpoint_level,
+        )
+        resume = _load_resume(store, checkpoint_meta)
+    if resume is not None:
+        completed_tiles = resume.completed_tiles
+        resume_tile = resume.next_tile_index
+        resume_batch = resume.next_batch_index
+        trajectory_samples = int(
+            resume.cursor["completed"].get("trajectory_samples", 0)
+        )
+        if completed_tiles > len(tiles):
+            raise SdeCheckpointIncompatibleError(
+                f"the cursor claims {completed_tiles} completed tile(s) but this "
+                f"scan is split into {len(tiles)} tile(s)"
+            )
+        if resume_tile is not None:
+            _check_next_unit(
+                resume,
+                tiles,
+                tile_size,
+                point_count,
+                batch_size,
+                batches_per_tile,
+                batch_index=resume_batch,
+            )
+        if checkpoint_level == "time" and resume.level == "time":
+            resume_time = resume.time_payload
+        tile_products = [
+            _decode_staged_tile(resume.snapshot, ref) for ref in resume.staged_refs
+        ]
+        staged_refs = list(resume.staged_refs)
+        observer_batches = _restore_observer_batches(resume, observers, point_count)
+        if reporter is not None:
+            reporter.status(
+                "SDE resume from checkpoint generation "
+                f"{resume.generation}"
+                + (
+                    ""
+                    if resume.fallback_from is None
+                    else f" (generation {resume.fallback_from} was damaged)"
+                )
+                + f": {completed_tiles} tile(s) and {len(tile_products)} staged "
+                "product set(s) restored",
+                stage="sampling",
+            )
+
+    def _commit_snapshot(
+        *,
+        cursor: Mapping[str, Any],
+        reducers_payload: Mapping[str, Any] | None,
+        time_payload: Mapping[str, Any] | None = None,
+        tile_index: int | None = None,
+        tile_payload: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Publish one consistent generation: cursor, reducers, staged tiles.
+
+        The engine cursor, the trajectory reducer state of the tile in
+        progress, the already staged compact products and the observer payloads
+        are committed together through one transaction (§10), so a restart
+        never sees a cursor whose products are missing or the other way round.
+        """
+        payloads: dict[str, Any] = {
+            KEY_META: checkpoint_meta,
+            KEY_CURSOR: cursor,
+            KEY_TILES: {
+                "staged": list(staged_refs),
+                "observers": (
+                    {}
+                    if not observers
+                    else {
+                        str(name): [
+                            list(payloads) for payloads in observer_batches[name]
+                        ]
+                        for name in sorted(observers)
+                    }
+                ),
+            },
+            # The store carries an unchanged key over from the base
+            # generation, so an absent record is written as an empty one: a
+            # batch-level commit must never keep a stale time snapshot alive.
+            KEY_REDUCERS: {} if reducers_payload is None else reducers_payload,
+            KEY_TIME: {} if time_payload is None else time_payload,
+        }
+        if tile_payload is not None:
+            payloads[TILE_KEY_PREFIX + str(tile_index)] = tile_payload
+        _write_transaction(store, payloads)
+
+    def _commit_time_snapshot(
+        integration: Mapping[str, Any],
+        *,
+        unit: Mapping[str, Any],
+        completed: Mapping[str, Any],
+        schedule: Any,
+        reducers: Any,
+    ) -> None:
+        """Write one mid-batch snapshot at a safe integration boundary."""
+        cursor = {
+            "level": "time",
+            "next_unit": dict(unit),
+            "completed": dict(completed),
+            "time": {
+                "step": int(integration["step"]),
+                "valid_samples": int(integration["valid_samples"]),
+                "sequence": int(integration["sequence"]),
+            },
+        }
+        _commit_snapshot(
+            cursor=cursor,
+            reducers_payload=None if reducers is None else reducers.checkpoint(),
+            time_payload={
+                "protocol": SDE_SNAPSHOT_PROTOCOL,
+                "unit": dict(unit),
+                "integration": dict(integration),
+                "consumers": schedule.checkpoint_states(),
+            },
+        )
+
     for tile_index, tile_start in enumerate(tiles):
         tile_stop = min(tile_start + tile_size, point_count)
         tile_points = tile_stop - tile_start
+        if tile_index < completed_tiles:
+            continue
         if reporter is not None:
             reporter.status(
                 f"SDE time-streamed tile {tile_index + 1}/{len(tiles)} "
@@ -1310,9 +1984,28 @@ def run_streamed_job(
             if compiled
             else None
         )
+        if resume_tile == tile_index and resume is not None and resume_batch > 0:
+            # A tile that already merged batches of this run carries their
+            # reducer state; a tile that starts from its first batch restores
+            # nothing, so no batch of the previous tile can be merged twice.
+            if reducers is not None:
+                if not isinstance(resume.reducers, Mapping) or not resume.reducers:
+                    raise SdeCheckpointCorruptError(
+                        f"the committed snapshot names tile {tile_index}, batch "
+                        f"{resume_batch} as the next work unit but holds no "
+                        "trajectory reducer state for it"
+                    )
+                reducers.restore(resume.reducers)
         for batch_index, batch_start in enumerate(range(0, point_n_traj, batch_size)):
             batch_stop = min(batch_start + batch_size, point_n_traj)
             batch_count = batch_stop - batch_start
+            if (
+                resume is not None
+                and tile_index == resume_tile
+                and batch_index < resume_batch
+            ):
+                # Already merged into the reducer state this run restored.
+                continue
             cancellation = getattr(context, "cancellation", None)
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
@@ -1346,6 +2039,30 @@ def run_streamed_job(
                 batch_scope = engine._trajectory_batch_scope(
                     batch_start, batch_stop, point_n_traj
                 )
+            unit_record = {
+                "tile_index": int(tile_index),
+                "tile_start": int(tile_start),
+                "tile_stop": int(tile_stop),
+                "tile_points": int(tile_points),
+                "batch_index": int(batch_index),
+                "batch_start": int(batch_start),
+                "batch_stop": int(batch_stop),
+                "batch_count": int(batch_count),
+            }
+            completed_before = {
+                "tiles": int(tile_index),
+                "points": int(tile_start),
+                "units": int(tile_index * batches_per_tile + batch_index),
+                "batches_in_tile": int(batch_index),
+                "trajectory_samples": int(trajectory_samples),
+            }
+            restore_time = (
+                resume_time
+                if resume_time is not None
+                and tile_index == resume_tile
+                and batch_index == resume_batch
+                else None
+            )
             with batch_scope:
                 state_schedule = TimeConsumerSchedule(
                     compiled,
@@ -1362,6 +2079,31 @@ def run_streamed_job(
                     context=context,
                 )
                 try:
+                    if restore_time is not None:
+                        state_schedule.restore_states(restore_time["consumers"])
+                    sink = None
+                    if checkpointing and checkpoint_level == "time":
+                        sink = _TimeSnapshotSink(
+                            interval=(
+                                None
+                                if checkpoint_plan is None
+                                else checkpoint_plan.time_interval_steps
+                            ),
+                            total_steps=int(time_grid.total_steps),
+                            commit=lambda integration,
+                            _unit=unit_record,
+                            _done=(completed_before),
+                            _schedule=state_schedule,
+                            _reducers=reducers: (
+                                _commit_time_snapshot(
+                                    integration,
+                                    unit=_unit,
+                                    completed=_done,
+                                    schedule=_schedule,
+                                    reducers=_reducers,
+                                )
+                            ),
+                        )
                     run = run_sde_streamed(
                         engine,
                         model,
@@ -1386,6 +2128,12 @@ def run_streamed_job(
                         rng_group_counts=group_counts,
                         observers=dict(observers),
                         cancellation=cancellation,
+                        resume=(
+                            None
+                            if restore_time is None
+                            else restore_time["integration"]
+                        ),
+                        snapshot_sink=sink,
                     )
                 finally:
                     state_schedule.release()
@@ -1422,16 +2170,108 @@ def run_streamed_job(
                         reducers.consume(item, point_offset, product, reporter)
             if not result_meta:
                 result_meta.update(run.meta)
+            trajectory_samples += int(run.valid_samples) * batch_count * tile_points
+            last_batch = batch_index + 1 >= batches_per_tile
             del run
             engine._release_backend_pool()
-        if reducers is not None:
-            point_products = [reducers.finalize(index) for index in range(tile_points)]
-            tile_result = (
-                _concat_products(point_products, stack=True)
-                if grid is not None or tile_points > 1
-                else point_products[0]
+            # -- the completed tile -------------------------------------------------
+            tile_payload: dict[str, Any] | None = None
+            if last_batch and reducers is not None:
+                point_products = [
+                    reducers.finalize(index) for index in range(tile_points)
+                ]
+                tile_result = (
+                    _concat_products(point_products, stack=True)
+                    if grid is not None or tile_points > 1
+                    else point_products[0]
+                )
+                tile_products.append(tile_result)
+                if checkpointing:
+                    encoded = {
+                        str(name): encode_product(dataset)
+                        for name, dataset in sorted(tile_result.items())
+                    }
+                    tile_payload = {
+                        "index": int(tile_index),
+                        "point_range": [int(tile_start), int(tile_stop)],
+                        "products": encoded,
+                    }
+                    staged_refs.append(
+                        staged_tile_ref(
+                            index=tile_index,
+                            key=TILE_KEY_PREFIX + str(tile_index),
+                            point_range=(tile_start, tile_stop),
+                            products=encoded,
+                        )
+                    )
+            if not checkpointing:
+                continue
+            # -- commit point (§10) ------------------------------------------
+            if last_batch:
+                completed = {
+                    "tiles": int(tile_index + 1),
+                    "points": int(tile_stop),
+                    "units": int((tile_index + 1) * batches_per_tile),
+                    "batches_in_tile": 0,
+                    "trajectory_samples": int(trajectory_samples),
+                }
+                next_unit = (
+                    {
+                        "tile_index": int(tile_index + 1),
+                        "tile_start": int(tiles[tile_index + 1]),
+                        "tile_stop": int(
+                            min(tiles[tile_index + 1] + tile_size, point_count)
+                        ),
+                        "tile_points": int(
+                            min(tiles[tile_index + 1] + tile_size, point_count)
+                            - tiles[tile_index + 1]
+                        ),
+                        "batch_index": 0,
+                        "batch_start": 0,
+                        "batch_stop": min(batch_size, point_n_traj),
+                        "batch_count": min(batch_size, point_n_traj),
+                    }
+                    if tile_index + 1 < len(tiles)
+                    else None
+                )
+            else:
+                completed = {
+                    "tiles": int(tile_index),
+                    "points": int(tile_start),
+                    "units": int(tile_index * batches_per_tile + batch_index + 1),
+                    "batches_in_tile": int(batch_index + 1),
+                    "trajectory_samples": int(trajectory_samples),
+                }
+                next_batch_start = batch_start + batch_count
+                next_unit = {
+                    "tile_index": int(tile_index),
+                    "tile_start": int(tile_start),
+                    "tile_stop": int(tile_stop),
+                    "tile_points": int(tile_points),
+                    "batch_index": int(batch_index + 1),
+                    "batch_start": int(next_batch_start),
+                    "batch_stop": int(min(next_batch_start + batch_size, point_n_traj)),
+                    "batch_count": int(
+                        min(next_batch_start + batch_size, point_n_traj)
+                        - next_batch_start
+                    ),
+                }
+            _commit_snapshot(
+                cursor={
+                    "level": "batch",
+                    "next_unit": next_unit,
+                    "completed": completed,
+                    "time": None,
+                },
+                # A completed tile's reducers are finalized and their products
+                # staged: what the next tile needs is a fresh reducer, never the
+                # state of the tile that just finished.
+                reducers_payload=(
+                    None if reducers is None or last_batch else reducers.checkpoint()
+                ),
+                tile_index=tile_index,
+                tile_payload=tile_payload,
             )
-            tile_products.append(tile_result)
 
     if not result_meta:
         result_meta = {}

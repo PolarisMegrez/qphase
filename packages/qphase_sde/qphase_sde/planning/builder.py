@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from qphase.backend.rng_state import rng_handle_footprint
+from qphase.backend.rng_state import rng_capabilities, rng_handle_footprint
 from qphase.data import DataKind
 
 from qphase_sde.contracts.streaming import observer_streaming_declarations
@@ -43,6 +43,7 @@ from .memory import (
 )
 from .plans import (
     PLANNER_VERSION,
+    CheckpointRequest,
     NodeExecutionPlan,
     SDEExecutionPlan,
     SDEMemoryEstimate,
@@ -59,6 +60,7 @@ from .streaming import (
     NodePhase,
     typed_time_scope,
 )
+from .streaming import resolve_checkpoint_plan as _resolve_checkpoint_plan
 from .streaming import resolve_time_plan as _resolve_time_plan
 from .time_grid import (
     SamplingSchedule,
@@ -134,6 +136,7 @@ def build_execution_plan(
     job: str | None = None,
     storage_provider: Any = DEFAULT_STORAGE_PROVIDER,
     writer_capability: Any | None = None,
+    checkpoint: CheckpointRequest | None = None,
 ) -> SDEExecutionPlan:
     """Validate a job and choose the three execution dimensions of its plan.
 
@@ -143,6 +146,11 @@ def build_execution_plan(
     raises before anything is allocated when the time plan cannot be
     satisfied; ``auto`` falls back to the materialized record and records every
     blocker.
+
+    ``checkpoint`` resolves the resume policy of the job (§10) into a
+    :class:`~.plans.CheckpointPlan`. Its capability gate is decided here, so an
+    explicit ``time`` level that the backend RNG or a plugin cannot honour is
+    refused at planning time instead of being discovered mid-run.
     """
     time_grid = resolve_time_grid(t0=config.t0, t1=config.t1, dt=config.dt)
     steps = time_grid.total_steps
@@ -291,14 +299,22 @@ def build_execution_plan(
         job=job,
     )
     streamed = time_plan.streaming
+    checkpoint_plan = _resolve_checkpoint_plan(
+        request=CheckpointRequest() if checkpoint is None else checkpoint,
+        time_plan=time_plan,
+        chunk_steps=time_chunk_steps,
+        total_steps=steps,
+        rng_capabilities=rng_capabilities(backend),
+        scope=scope,
+        observer_declarations=observer_declarations,
+        job=job,
+    )
     # Every analyser node is sized from its own resolved input stream: the
     # channel count, sample precision and effective sample count the phase
     # carries are what the node really consumes. The budget decision and the
     # reported node plans read this one mapping.
     node_phases: dict[str, NodePhase] = (
-        {phase.analyser: phase for phase in scope.phases}
-        if scope is not None
-        else {}
+        {phase.analyser: phase for phase in scope.phases} if scope is not None else {}
     )
     # The per-trajectory record buffer holds one chunk when the run is
     # time-streamed and the whole record on the materialized reference path.
@@ -455,9 +471,7 @@ def build_execution_plan(
             group_size=logical_rng_group,
             streamed=streamed,
             history_tail_bytes=(
-                batch_size
-                * scope.history_tail_channels_per_point
-                * complex_itemsize
+                batch_size * scope.history_tail_channels_per_point * complex_itemsize
                 if streamed and scope is not None
                 else 0
             ),
@@ -689,9 +703,7 @@ def build_execution_plan(
         common_host = host_reserve + deferred_host + retained_host_trajectory
         return {
             "advance": (
-                device_reserve
-                + advance_working_device * tile
-                + scan_products_device,
+                device_reserve + advance_working_device * tile + scan_products_device,
                 host_reserve + advance_working_host * tile + scan_products_host,
             ),
             "chunk_analysis": (
@@ -713,9 +725,7 @@ def build_execution_plan(
                 + finalize_host_per_point,
             ),
             "scan_finalize": (
-                common_device
-                + 2 * scan_products_device
-                + finalize_device_per_point,
+                common_device + 2 * scan_products_device + finalize_device_per_point,
                 common_host + 2 * scan_products_host + finalize_host_per_point,
             ),
         }
@@ -792,9 +802,9 @@ def build_execution_plan(
         assert host_budget is not None
         raise SDEMemoryPlanningError(
             _minimum_working_set_message(
-                host_budget, fixed["chunk_analysis"][1] + stage_coefficients[
-                    "chunk_analysis"
-                ][1], "host"
+                host_budget,
+                fixed["chunk_analysis"][1] + stage_coefficients["chunk_analysis"][1],
+                "host",
             )
         )
 
@@ -1046,6 +1056,7 @@ def build_execution_plan(
         time_streaming_requested=time_plan.requested,
         time_streaming_resolved=time_plan.strategy,
         streaming_blockers=tuple(blocker.describe() for blocker in time_plan.blockers),
+        checkpoint_plan=checkpoint_plan,
     )
 
 
@@ -1144,9 +1155,7 @@ def _node_plans(
                 accumulated_bytes=retained * scan_size,
                 final_product_bytes=retained,
                 real_channels=0 if source is None else int(source.real_channels),
-                input_channels=(
-                    0 if source is None else len(source.input_modes)
-                ),
+                input_channels=(0 if source is None else len(source.input_modes)),
                 output_channels=(
                     0
                     if source is None

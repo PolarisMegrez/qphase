@@ -171,7 +171,7 @@ class CoherenceCarrierTimeConsumer:
             max_history_samples=lags,
             allows_empty_chunks=True,
             supports_early_termination=True,
-            supports_restore=False,
+            supports_restore=True,
             retains_history=lags > 0,
             requires_sampling_stride=None,
             state_bytes_per_trajectory=declaration.state_bytes_per_trajectory,

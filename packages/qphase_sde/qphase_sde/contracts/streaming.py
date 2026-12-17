@@ -336,6 +336,10 @@ class TimeConsumerCapabilities:
     ``max_history_samples`` is the largest number of past samples the consumer
     keeps (the declaration's ``max_lookahead_samples`` is the forward delay).
     ``requires_sampling_stride`` pins the sampling grid the consumer expects.
+    ``supports_restore`` states that ``checkpoint`` exports the complete
+    cross-chunk state as portable values and that ``restore`` continues the
+    stream exactly from it; the planner needs it on every time-phase node of a
+    job that asks for the ``time`` resume level.
     For a transform, ``anchor_lag_samples``, ``output_dtype``,
     ``output_modes``, ``channel_names`` and ``units`` describe its output
     stream and must agree with its final declaration.
@@ -434,8 +438,17 @@ class TimeConsumer(Protocol):
     next ordered chunk of the same stream and either accumulates into the state
     or returns zero or more consumable views for its successors. ``finalize``
     handles the tail and emits the complete products of one point's
-    trajectories. ``checkpoint`` / ``restore`` serialize that state; the V1
-    runtime defines them but does not call them yet.
+    trajectories.
+
+    ``checkpoint`` / ``restore`` carry that state across a time-level resume:
+    the runtime calls them at every safe integration boundary
+    (``checkpoint.level: time``), so a payload must hold the *complete*
+    cross-chunk state as portable values — including anything a transform has
+    not delivered yet — and ``restore`` must rebuild a state that continues the
+    stream exactly. A consumer that cannot do so reports
+    ``TimeConsumerCapabilities.supports_restore=False`` and the planner refuses
+    the time level for a job that configures it; batch-level resume replays the
+    interrupted trajectory batch and needs no state snapshot.
     """
 
     def capabilities(self) -> TimeConsumerCapabilities:
@@ -489,6 +502,14 @@ class ObserverStreamingDeclaration:
     time-streamed job refuses. ``can_stop_batch`` / ``can_fail_job`` report
     whether the configured observer can end the batch before the planned number
     of steps, which a consumer that needs the final length cannot accept.
+
+    ``exact_state`` states that the observer exports its whole run state through
+    :meth:`Observer.export_state` as portable values and accepts it back through
+    :meth:`Observer.import_state`, so a time-level resume can restore the
+    debounce counters, the confirmed hits and their timestamps instead of
+    re-deriving a different stream. An observer that cannot do so keeps the
+    conservative default and the planner refuses a time-level resume for a job
+    that configures it.
     """
 
     bounded_state: bool = False
@@ -496,6 +517,7 @@ class ObserverStreamingDeclaration:
     can_stop_batch: bool = False
     can_fail_job: bool = False
     state_bytes_per_trajectory: int = 0
+    exact_state: bool = False
 
     @property
     def streaming_capable(self) -> bool:
@@ -515,6 +537,7 @@ class ObserverStreamingDeclaration:
             "can_stop_batch": self.can_stop_batch,
             "can_fail_job": self.can_fail_job,
             "state_bytes_per_trajectory": self.state_bytes_per_trajectory,
+            "exact_state": self.exact_state,
         }
 
 
@@ -720,10 +743,9 @@ def _check_consistency(label: str, declaration: Any, implementation: Any) -> Non
             f"sampling stride declared {declaration.sampling_stride}, "
             f"implemented {implementation.requires_sampling_stride}"
         )
-    if (
-        implementation.real_channels is not None
-        and int(implementation.real_channels) != int(declaration.real_channels)
-    ):
+    if implementation.real_channels is not None and int(
+        implementation.real_channels
+    ) != int(declaration.real_channels):
         deltas.append(
             f"real_channels declared {declaration.real_channels}, implemented "
             f"{implementation.real_channels}"

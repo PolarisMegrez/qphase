@@ -26,6 +26,8 @@ __all__ = [
     "SDEMemoryEstimate",
     "SDEMemoryPlanningError",
     "SDETimeGrid",
+    "CheckpointPlan",
+    "CheckpointRequest",
     "NodeExecutionPlan",
     "StreamedPlanUnavailableError",
     "TimeBlocker",
@@ -255,6 +257,101 @@ class TimePlan:
 
 
 @dataclass(frozen=True)
+class CheckpointRequest:
+    """What a job asks of the resume machinery (§10).
+
+    ``level`` is the resume granularity the job requests: ``off`` never
+    checkpoints, ``batch`` commits after every completed work unit (one
+    trajectory batch of one scan tile, merged into its reducers), ``time``
+    additionally snapshots at safe integration-step boundaries inside a batch.
+    ``time_interval_steps`` is the requested spacing of those boundaries in
+    *integration steps* (never a progress-report interval); ``None`` means every
+    safe chunk boundary.
+
+    The *enablement and retention* policy stays in
+    ``system.scan_runtime.checkpoint``: ``store_enabled`` is that shared
+    setting, reported here so the planner can refuse an explicit request that
+    the system configuration would silently drop.
+    """
+
+    level: str = "off"
+    time_interval_steps: int | None = None
+    store_enabled: bool | None = None
+    job: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the request shape."""
+        if self.level not in {"off", "batch", "time"}:
+            raise ValueError(
+                f"checkpoint level must be 'off', 'batch' or 'time', got {self.level!r}"
+            )
+        if self.time_interval_steps is not None:
+            if int(self.time_interval_steps) < 1:
+                raise ValueError(
+                    "checkpoint.time_interval_steps must be a positive number of "
+                    f"integration steps, got {self.time_interval_steps!r}"
+                )
+            if self.level != "time":
+                raise ValueError(
+                    "checkpoint.time_interval_steps only applies to the 'time' "
+                    f"level, not to level {self.level!r}"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-compatible request metadata."""
+        return {
+            "level": self.level,
+            "time_interval_steps": self.time_interval_steps,
+            "store_enabled": self.store_enabled,
+            "job": self.job,
+        }
+
+
+@dataclass(frozen=True)
+class CheckpointPlan:
+    """The resolved resume plan of one job.
+
+    ``work_unit`` names the granularity the runtime commits: one trajectory
+    batch of one scan tile when the time phase is streamed. ``level`` is the
+    level the runtime really implements for this job — the planner refuses an
+    explicit request it cannot honour instead of downgrading it.
+
+    For the ``time`` level the plan lists the *safe boundaries* the runtime may
+    snapshot at (nominal chunk ends aligned upward to ``time_interval_steps``
+    integration steps) and ``max_redo_steps``: the largest number of
+    integration steps that has to be redone when the job stops right after a
+    snapshot. Observer checks and the state-norm guard can only shorten a
+    chunk, so the bound holds for the executed run as well.
+    """
+
+    level: str
+    requested: str
+    work_unit: str
+    time_interval_steps: int | None
+    chunk_steps: int
+    snapshot_boundaries: tuple[int, ...]
+    max_redo_steps: int
+    rng_recoverability: str
+    rng_algorithm: str
+    restorable_nodes: tuple[str, ...]
+    observer_exact_state: bool
+    store_enabled: bool
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the job writes a checkpoint at all."""
+        return self.level != "off"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-compatible checkpoint-plan metadata."""
+        payload = asdict(self)
+        payload["enabled"] = self.enabled
+        payload["snapshot_boundaries"] = list(self.snapshot_boundaries)
+        payload["restorable_nodes"] = list(self.restorable_nodes)
+        return payload
+
+
+@dataclass(frozen=True)
 class NodeExecutionPlan:
     """Execution phase and memory facts of one graph node."""
 
@@ -336,6 +433,7 @@ class SDEExecutionPlan:
     time_streaming_requested: str = "auto"
     time_streaming_resolved: str = "materialized"
     streaming_blockers: tuple[str, ...] = ()
+    checkpoint_plan: CheckpointPlan | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-compatible plan metadata.
@@ -356,6 +454,8 @@ class SDEExecutionPlan:
             payload["time_plan"] = self.time_plan.to_dict()
         if self.budget is not None:
             payload["budget"] = self.budget.to_dict()
+        if self.checkpoint_plan is not None:
+            payload["checkpoint_plan"] = self.checkpoint_plan.to_dict()
         if self.observer_check_interval_steps is None:
             payload.pop("observer_check_interval_steps")
         if self.effective_chunk_steps is None:

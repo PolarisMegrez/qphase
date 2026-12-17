@@ -23,6 +23,7 @@ Public API
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
@@ -40,6 +41,7 @@ from qphase_sde.observer.base import (
     Observer,
     ObserverContext,
     ObserverDecision,
+    ObserverStateUnavailableError,
     ObserverStreamingDeclaration,
 )
 
@@ -47,6 +49,13 @@ __all__ = [
     "FirstPassageObserver",
     "FirstPassageObserverConfig",
 ]
+
+
+def _host(value: Any) -> np.ndarray | None:
+    """Copy one optional device array to a host array for a snapshot."""
+    if value is None:
+        return None
+    return np.array(convert_to_numpy(value))
 
 
 class FirstPassageObserverConfig(PluginConfigBase):
@@ -229,7 +238,10 @@ class FirstPassageObserver(Observer):
 
         Its state and final payload are two handfuls of ``n_traj`` arrays, so a
         time-streamed job can carry it. ``stop_batch``/``fail_job`` may end the
-        batch before the planned step count, which the planner reports.
+        batch before the planned step count, which the planner reports. The
+        whole run state — the confirmed hits, their timestamps, the debounce
+        run counters and the last observed value — is exported through
+        :meth:`export_state`, so a time-level resume restores it exactly.
         """
         cfg = self._cfg
         return ObserverStreamingDeclaration(
@@ -239,6 +251,7 @@ class FirstPassageObserver(Observer):
             can_fail_job=cfg.action == "fail_job",
             # hit/censored/4 float arrays/first_hit_step/effective_end_time
             state_bytes_per_trajectory=8 * 8,
+            exact_state=True,
         )
 
     def initialize(self, context: ObserverContext) -> None:
@@ -287,6 +300,7 @@ class FirstPassageObserver(Observer):
         self._effective_end_time = np.full(n_traj, default_end)
         self._checks_seen = 0
         self._device: dict[str, Any] | None = None
+        self._pending_device: dict[str, Any] | None = None
 
     def observe(self, y: Any, t: float, step: int) -> ObserverDecision | None:
         """Check the rule against the live state at a due step.
@@ -352,6 +366,79 @@ class FirstPassageObserver(Observer):
         """Record the effective run end time for every trajectory."""
         del step
         self._effective_end_time = np.full(self._n_traj, float(t))
+
+    def export_state(self) -> dict[str, Any]:
+        """Export the complete live state as portable host arrays.
+
+        The debounce state lives on the device while the run advances; a
+        snapshot has to cross processes, so every field is materialized here
+        (the small per-trajectory arrays the observer already keeps on the host
+        are copied as well). The rule operands are derived from the
+        configuration and are re-staged on restore instead of being stored.
+        """
+        device = self._device or {}
+        return {
+            "observer": self.name,
+            "n_traj": int(self._n_traj),
+            "integration_t0": float(self._integration_t0),
+            "checks_seen": int(self._checks_seen),
+            "hit": np.array(self._hit, dtype=bool),
+            "first_hit_time": np.array(self._first_hit_time, dtype=np.float64),
+            "first_hit_step": np.array(self._first_hit_step, dtype=np.int64),
+            "value_before_hit": np.array(self._value_before_hit, dtype=np.float64),
+            "value_at_hit": np.array(self._value_at_hit, dtype=np.float64),
+            "effective_end_time": np.array(self._effective_end_time, dtype=np.float64),
+            "device_run": _host(device.get("run")),
+            "device_run_start_time": _host(device.get("run_start_time")),
+            "device_run_start_step": _host(device.get("run_start_step")),
+            "device_value_before_run": _host(device.get("value_before_run")),
+            "device_last_value": _host(device.get("last_value")),
+            "device_hit": _host(device.get("hit")),
+        }
+
+    def import_state(self, payload: Any) -> None:
+        """Restore a state exported by :meth:`export_state`.
+
+        The device arrays are re-staged on the next ``observe`` call, so a
+        restored observer continues exactly where the snapshot was taken: the
+        same debounce runs, the same confirmed hits and the same last observed
+        value, which decides ``value_before_hit`` of a hit that arrives after
+        the restore.
+        """
+        if not isinstance(payload, Mapping):
+            raise ObserverStateUnavailableError(
+                "first-passage observer state must be a mapping, got "
+                f"{type(payload).__name__}"
+            )
+        if str(payload.get("observer", "")) != self.name:
+            raise ObserverStateUnavailableError(
+                f"observer state belongs to {payload.get('observer')!r}, not "
+                f"{self.name!r}"
+            )
+        self._n_traj = int(payload["n_traj"])
+        self._integration_t0 = float(payload["integration_t0"])
+        self._checks_seen = int(payload["checks_seen"])
+        self._hit = np.array(payload["hit"], dtype=bool)
+        self._first_hit_time = np.array(payload["first_hit_time"], dtype=np.float64)
+        self._first_hit_step = np.array(payload["first_hit_step"], dtype=np.int64)
+        self._value_before_hit = np.array(payload["value_before_hit"], dtype=np.float64)
+        self._value_at_hit = np.array(payload["value_at_hit"], dtype=np.float64)
+        self._effective_end_time = np.array(
+            payload["effective_end_time"], dtype=np.float64
+        )
+        self._pending_device = {
+            key: payload[source]
+            for key, source in (
+                ("run", "device_run"),
+                ("run_start_time", "device_run_start_time"),
+                ("run_start_step", "device_run_start_step"),
+                ("value_before_run", "device_value_before_run"),
+                ("last_value", "device_last_value"),
+                ("hit", "device_hit"),
+            )
+            if payload.get(source) is not None
+        }
+        self._device = None
 
     def finalize(self) -> dict[str, Any]:
         """Return per-trajectory first-passage results and the rule echo."""
@@ -433,6 +520,7 @@ class FirstPassageObserver(Observer):
             return self._device
         n_traj = self._n_traj
         real_dtype = y.real.dtype if hasattr(y, "real") else float
+        pending = self._pending_device or {}
         state: dict[str, Any] = {
             "hit": xp.zeros(n_traj, dtype=bool),
             "run": xp.zeros(n_traj, dtype=np.int64),
@@ -441,6 +529,8 @@ class FirstPassageObserver(Observer):
             "run_start_step": xp.zeros(n_traj, dtype=np.int64),
             "last_value": xp.zeros(n_traj, dtype=real_dtype),
         }
+        for name, value in pending.items():
+            state[name] = xp.asarray(np.asarray(value), dtype=state[name].dtype)
         rule = self._cfg.rule
         if rule == "linear_projection":
             state["weights"] = xp.asarray(
@@ -450,6 +540,7 @@ class FirstPassageObserver(Observer):
             state["left_vector"] = xp.asarray(self._left_vector)
             state["reference"] = xp.asarray(self._reference)
         self._device = state
+        self._pending_device = None
         return state
 
     def _observable(self, xp: Any, y: Any, state: dict[str, Any]) -> Any:

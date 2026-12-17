@@ -160,6 +160,9 @@ def _report_payload(
                     if blocker.missing_capability
                 }
             ),
+            "checkpoint": (
+                None if plan.checkpoint_plan is None else plan.checkpoint_plan.to_dict()
+            ),
             "blocked_products": sorted(
                 {
                     product

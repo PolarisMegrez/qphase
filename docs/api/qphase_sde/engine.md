@@ -27,6 +27,7 @@ Top-level keys live under `engine.sde` in a job file:
 | `trajectory_output` | `{stride: int, modes: list[int]} \| None` | Published trajectory product. `null` publishes none. |
 | `time_streaming` | `"off" \| "auto" \| "required"` | Time-streaming policy; quote the value in YAML. |
 | `record_modes` | `list[int] \| None` | Physical modes to retain; `None` stores all modes. |
+| `checkpoint` | `{level: "off" \| "batch" \| "time", time_interval_steps: int \| None}` | Resume level and time-snapshot interval in integration steps; see "Checkpoint and resume". |
 
 `keep_traj` and `save_stride` were removed: the schema rejects them and names
 the replacement. `trajectory_output` is the only switch deciding whether a
@@ -135,6 +136,57 @@ materialized path: a product that would have to be *published* while the run
 advances (the trajectory record, or a chunk-local transform output) needs an
 incremental writer, and a chunk-local transform that feeds no successor would
 be dropped silently. The materialized reference path is never refused.
+
+## Checkpoint and resume
+
+`engine.sde.checkpoint` states only what resume level the job *requires*.
+Whether a checkpoint is written at all, how many generations are retained and
+whether they are cleaned after success stay under the shared
+`system.scan_runtime.checkpoint` policy (`enabled`, `keep_on_success`,
+`retain_generations`, `interval_chunks`). A level other than `off` requested
+while the shared service is disabled is refused at planning time instead of
+silently redoing the whole job.
+
+| Level | Commit point | Notes |
+| :-- | :-- | :-- |
+| `off` | none | No checkpoint; a failure redoes the whole job. |
+| `batch` | one trajectory batch of one scan tile, already folded into its reducers | The SDE layer defines the work unit. A restart *replays* the interrupted batch from that boundary with the same random stream, so no RNG state has to be exported; this is the default long-job recovery when a GPU RNG cannot be exported. |
+| `time` | a safe integration boundary inside a batch, after every consumer processed it | Also holds the physical step, the state, every RNG handle state, the observer states, both sample cursors and every node's consumer state and bounded history per scan point. Capability gate: the backend must export an exact RNG state (NumPy), every time-phase consumer must declare `supports_restore`, every observer `exact_state`. CuPy reports `replay_only`, so an explicit `time` request is refused at planning time and points at batch replay. |
+
+`time_interval_steps` is counted in **integration steps** (never in progress
+refresh intervals). The plan's `checkpoint_plan` lists the safe boundaries
+aligned upward (`snapshot_boundaries`) and the largest number of steps a
+restart may have to redo (`max_redo_steps`); observer checks and the state-norm
+guard can only shorten a chunk, so a snapshot moves earlier, never past the
+declared bound.
+
+One snapshot holds the protocol and algorithm version, the normalized
+scientific configuration and its fingerprint, the graph, plugin and model
+kernel fingerprints (including the SHA-256 of each plugin's source file, so an
+uncommitted project plugin is not identified by a git revision alone), the
+dtype, the time grid, the RNG algorithm and logical grouping, the backend
+limits, the execution layout (tile, batch and chunk geometry), the completed
+interval and next work unit, references to the staged compact products of the
+completed scan tiles (content-addressed keys of the same store, verified for
+availability, array shapes and non-overlapping point intervals on load) and the
+trajectory reducer state of the tile in progress. A restore rebuilds derived
+indices, temporary buffers and compiled objects; device pointers, closures and
+streams are never persisted. Overlapping intervals, a wrong count, mismatched
+labels or shapes, and a changed scientific configuration or execution layout
+are refused (V1 refuses a resume that changes the tile, batch or chunk
+geometry). Only settings outside the scientific fingerprint may change:
+`system.reporting`, `system.logging`, `system.scan_runtime.checkpoint`, the
+storage layout settings and cosmetic job fields such as `save` or `tags`.
+
+```yaml
+engine:
+  sde:
+    time_streaming: required
+    trajectory_output: null
+    checkpoint:
+      level: time
+      time_interval_steps: 500
+```
 
 ## `mode: analyze`
 

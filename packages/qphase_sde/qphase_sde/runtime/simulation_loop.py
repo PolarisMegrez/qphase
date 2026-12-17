@@ -21,12 +21,13 @@ Public API
 from __future__ import annotations
 
 import time as _time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from qphase.backend.base import BackendBase
+from qphase.backend.rng_state import RngState, export_rng_state, restore_rng_state
 from qphase.backend.xputil import convert_to_numpy, get_xp
 
 from qphase_sde.contracts.streaming import TimeChunk, TimeChunkEnd
@@ -49,6 +50,7 @@ from qphase_sde.planning import (
     resolve_time_grid,
 )
 from qphase_sde.runtime.buffers import SDEBufferCache
+from qphase_sde.runtime.resume import SdeCheckpointIncompatibleError
 from qphase_sde.runtime.rng import (
     _AdaptiveNoiseRNG,
     _GroupedRNG,
@@ -289,9 +291,7 @@ def _prepare_run(
         except Exception as e:
             raise RuntimeError(f"Failed to initialize RNG: {e}") from e
 
-    record_modes, saved_modes, output_modes = _mode_selection(
-        engine.config, model
-    )
+    record_modes, saved_modes, output_modes = _mode_selection(engine.config, model)
 
     # Online observers: initialize against the run layout and check the
     # initial condition. The engine schedules observe rounds at multiples
@@ -883,9 +883,7 @@ def run_sde(
             if advancer.state_norm_limit is not None:
                 # A fused chunk must end on the next configured norm check too,
                 # so a mid-chunk escape is caught at its own integer step.
-                chunk = min(
-                    chunk, max(1, advancer.next_state_check_step - advancer.k)
-                )
+                chunk = min(chunk, max(1, advancer.next_state_check_step - advancer.k))
         k0 = advancer.k
         if use_adaptive:
             y_prev = advancer.y
@@ -1112,6 +1110,8 @@ def run_sde_streamed(
     rng_group_size: int | None = None,
     rng_group_counts: tuple[int, ...] | None = None,
     observers: dict[str, Any] | None = None,
+    resume: dict[str, Any] | None = None,
+    snapshot_sink: Any | None = None,
 ) -> StreamedRun:
     """Run one pass and deliver the record to time consumers chunk by chunk.
 
@@ -1125,6 +1125,19 @@ def run_sde_streamed(
     integrator collects the samples of a chunk in a bounded buffer before they
     are delivered, so analysis granularity never changes the integration call
     boundary and the observer cadence is not used as an analysis trigger.
+
+    ``resume`` is the integration state of a time-level snapshot (§10): the
+    physical step, the state, the RNG handles, the observers, the sample
+    cursors and the stop state of an interrupted batch. The pass then continues
+    at that boundary instead of integrating from step zero; the consumer states
+    are restored by the caller, which owns the schedule. ``snapshot_sink`` is
+    asked at every chunk boundary whether a snapshot is due and receives the
+    integration state of that boundary *after* every consumer processed the
+    chunk and every transform delivered its views.
+
+    The pass is synchronous on a single stream, so a boundary snapshot observes
+    a completed forward step; a backend whose device work is asynchronous
+    materializes the state before it is committed.
     """
     del warmup_min_steps
     setup = _prepare_run(
@@ -1189,6 +1202,23 @@ def run_sde_streamed(
 
     valid_samples = 0
     sequence = 0
+    initial_delivered = False
+    resume_state = None
+    if resume is not None:
+        resume_state = _apply_resume(
+            setup,
+            advancer,
+            resume,
+            n_traj=int(n_traj),
+            n_traj_per_point=int(n_traj_per_point),
+            point_count=int(point_count),
+            steps=int(steps),
+        )
+        valid_samples = resume_state["valid_samples"]
+        sequence = resume_state["sequence"]
+        initial_delivered = resume_state["initial_delivered"]
+        next_observe_step = resume_state["next_observe_step"]
+        stop_observer = resume_state["stop_observer"]
 
     def _deliver(
         samples: Any,
@@ -1237,10 +1267,11 @@ def run_sde_streamed(
 
     # The initial state is observation sample x[0] when the run has no
     # warm-up; with a warm-up the first observation sample is reached by
-    # integrating to W.
+    # integrating to W. A restored stream that already delivered it must not
+    # deliver it twice: the consumers carry the sample in their state.
     if cancellation is not None:
         cancellation.raise_if_cancelled()
-    if warmup_steps == 0:
+    if warmup_steps == 0 and not initial_delivered:
         initial = advancer.y[:, None, :][:, :, list(record_modes)]
         _deliver(
             initial,
@@ -1250,6 +1281,7 @@ def run_sde_streamed(
             final=steps == 0,
         )
         valid_samples = 1
+        initial_delivered = True
 
     while advancer.k < steps and stop_observer is None:
         if cancellation is not None:
@@ -1296,6 +1328,29 @@ def run_sde_streamed(
             final=final,
         )
         valid_samples = max(valid_samples, int(analysis_stop))
+        if (
+            snapshot_sink is not None
+            and not final
+            and stop_observer is None
+            and snapshot_sink.due(advancer.k)
+        ):
+            # A safe boundary (§10): the chunk has been integrated, every
+            # consumer processed it in order and every transform handed its
+            # views downstream; the next chunk has not started. The state is
+            # materialized on the host, which on an asynchronous backend also
+            # waits for the forward step to complete.
+            snapshot_sink.capture(
+                _integration_snapshot(
+                    setup,
+                    advancer,
+                    valid_samples=int(valid_samples),
+                    sequence=int(sequence),
+                    initial_delivered=bool(initial_delivered),
+                    next_observe_step=next_observe_step,
+                    stop_observer=stop_observer,
+                    chunk_limit=int(setup.chunk_limit),
+                )
+            )
 
         if _progress_hook is not None:
             now = _time.monotonic()
@@ -1372,6 +1427,155 @@ def run_sde_streamed(
         stopped_early=stop_observer is not None,
         effective_steps=int(advancer.k),
     )
+
+
+def _rng_handles(rng: Any) -> tuple[Any, ...]:
+    """Return the individual generator handles behind an RNG container."""
+    handles = getattr(rng, "handles", None)
+    if handles is not None:
+        return tuple(handles)
+    if isinstance(rng, (list, tuple)):
+        return tuple(rng)
+    return (rng,)
+
+
+def _integration_snapshot(
+    setup: _RunSetup,
+    advancer: _FixedStepAdvancer,
+    *,
+    valid_samples: int,
+    sequence: int,
+    initial_delivered: bool,
+    next_observe_step: int | None,
+    stop_observer: str | None,
+    chunk_limit: int,
+) -> dict[str, Any]:
+    """Collect the integration state of one safe boundary (§10 point 3).
+
+    The snapshot carries the physical step, the state, every RNG handle state,
+    the observer states, both sample cursors (the analysis cursor is the valid
+    sample count; the V1 streamed path publishes no trajectory record, so the
+    output cursor is empty), whether the initial sample was already delivered,
+    the stop state and the effective length. Every array is materialized on the
+    host, so nothing device-bound reaches the checkpoint.
+    """
+    backend = setup.be
+    return {
+        "step": int(advancer.k),
+        "t": float(advancer.t),
+        "y": np.array(convert_to_numpy(advancer.y), copy=True),
+        "y_dtype": str(setup.y.dtype),
+        "next_state_check_step": int(advancer.next_state_check_step),
+        "valid_samples": int(valid_samples),
+        "sequence": int(sequence),
+        "initial_delivered": bool(initial_delivered),
+        "next_observe_step": (
+            None if next_observe_step is None else int(next_observe_step)
+        ),
+        "stop_observer": stop_observer,
+        "steps": int(setup.steps),
+        "warmup_steps": int(setup.warmup_steps),
+        "chunk_limit": int(chunk_limit),
+        "analysis_cursor": int(valid_samples),
+        "output_cursor": None,
+        "rng": {
+            "handles": [
+                export_rng_state(backend, handle).to_dict()
+                for handle in _rng_handles(advancer.rng)
+            ]
+        },
+        "observers": {
+            name: observer.export_state() for name, observer in setup.observer_items
+        },
+    }
+
+
+def _apply_resume(
+    setup: _RunSetup,
+    advancer: _FixedStepAdvancer,
+    resume: dict[str, Any],
+    *,
+    n_traj: int,
+    n_traj_per_point: int,
+    point_count: int,
+    steps: int,
+) -> dict[str, Any]:
+    """Adopt a time-level integration snapshot (§10) and return its cursors.
+
+    The restored state is validated against the run that is about to continue:
+    the state shape and dtype, the trajectory count, the RNG handle count and
+    algorithm and the observer set must match the freshly prepared setup. A
+    snapshot of another ensemble or another plugin set is refused instead of
+    being integrated into a different stream.
+    """
+    if not isinstance(resume, Mapping):
+        raise SdeCheckpointIncompatibleError(
+            "the time snapshot carries no integration record"
+        )
+    backend = setup.be
+    step = int(resume["step"])
+    if not 0 <= step <= int(steps):
+        raise SdeCheckpointIncompatibleError(
+            f"the time snapshot was taken at integration step {step}, outside "
+            f"the {int(steps)} step(s) of this run"
+        )
+    if stop_observer := resume.get("stop_observer"):
+        raise SdeCheckpointIncompatibleError(
+            f"the time snapshot was taken after observer {stop_observer!r} "
+            "ended the batch; a finished stream has nothing left to resume"
+        )
+    state = _state_on_backend(backend, resume["y"], resume["y_dtype"])
+    expected_shape = (int(n_traj), int(setup.model.n_modes))
+    if tuple(state.shape) != expected_shape:
+        raise SdeCheckpointIncompatibleError(
+            f"the time snapshot holds a state of shape {tuple(state.shape)} but "
+            f"this run integrates {expected_shape}"
+        )
+    advancer.y = state
+    setup.y = state
+    advancer.k = step
+    advancer.t = setup.t0 + step * setup.dt
+    advancer.next_state_check_step = int(resume["next_state_check_step"])
+    handles = _rng_handles(advancer.rng)
+    saved_handles = list(resume["rng"]["handles"])
+    if len(saved_handles) != len(handles):
+        raise SdeCheckpointIncompatibleError(
+            f"the time snapshot holds {len(saved_handles)} RNG handle state(s) "
+            f"but this run derives {len(handles)}"
+        )
+    for handle, saved in zip(handles, saved_handles, strict=True):
+        restore_rng_state(backend, handle, RngState.from_dict(saved))
+    saved_observers = resume.get("observers") or {}
+    if set(saved_observers) != {name for name, _ in setup.observer_items}:
+        raise SdeCheckpointIncompatibleError(
+            f"the time snapshot holds observer state for "
+            f"{sorted(saved_observers)} but this run configures "
+            f"{sorted(name for name, _ in setup.observer_items)}"
+        )
+    for name, observer in setup.observer_items:
+        observer.import_state(saved_observers[name])
+    valid_samples = int(resume["valid_samples"])
+    if valid_samples > int(setup.steps) + 1:
+        raise SdeCheckpointIncompatibleError(
+            f"the time snapshot reports {valid_samples} delivered sample(s) for "
+            f"a run of {int(setup.steps)} step(s)"
+        )
+    return {
+        "valid_samples": valid_samples,
+        "sequence": int(resume["sequence"]),
+        "initial_delivered": bool(resume["initial_delivered"]),
+        "next_observe_step": (
+            None
+            if resume.get("next_observe_step") is None
+            else int(resume["next_observe_step"])
+        ),
+        "stop_observer": None,
+    }
+
+
+def _state_on_backend(backend: Any, value: Any, dtype: str) -> Any:
+    """Place a host snapshot array onto the backend with its recorded dtype."""
+    return backend.asarray(np.asarray(value), dtype=np.dtype(dtype))
 
 
 def _check_state_norm(y: Any, t: float, limit: float) -> None:

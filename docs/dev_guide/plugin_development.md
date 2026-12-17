@@ -260,6 +260,14 @@ survive an empty chunk, and whether they accept a shorter record.
   integers; use compensated sums or a pairwise merge for a long record with a
   large offset. Keep the accumulators on the samples' backend and move only the
   small summaries to the host at `finalize`.
+* `checkpoint(state)` / `restore(snapshot, plan, backend)` are the `time` resume
+  level's interface: the runtime calls them at every safe integration boundary,
+  so the payload must be the *complete* cross-chunk state (including anything a
+  transform has not delivered yet) and only portable host values
+  (`contracts.snapshot.portable_snapshot_payload` converts and validates it).
+  A consumer that cannot do this keeps `supports_restore=False`: the planner
+  then refuses the `time` level for a job configuring it, while the `batch`
+  level replays the interrupted trajectory batch and needs no state snapshot.
 
 #### Required test boundaries
 

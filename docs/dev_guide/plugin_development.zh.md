@@ -245,6 +245,12 @@ class MyAnalyser(Analyser):
 * 累加使用 `float64`（或 `complex128`），样本计数至少 64 位；长记录叠加
   大偏置时使用补偿求和或成对合并。累加量留在样本所在的后端，只在 `finalize`
   把小摘要回传主机。
+* `checkpoint(state)` / `restore(snapshot, plan, backend)` 是 `time` 恢复等级的
+  接口：运行时在每个安全积分边界调用它们，因此载荷必须是**完整**的跨块状态
+  （变换尚未交付的尾部也要在其中），且只用可移植的主机值
+  （`contracts.snapshot.portable_snapshot_payload` 会转换并校验）。实现不了就保持
+  `supports_restore=False`：规划期会拒绝为该分析器启用 `time` 恢复，`batch` 等级
+  重放被中断的轨迹批次，不需要状态快照。
 
 #### 必测边界
 

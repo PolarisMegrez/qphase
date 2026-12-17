@@ -253,7 +253,7 @@ def _capabilities(
         max_history_samples=declaration.max_lookahead_samples,
         allows_empty_chunks=True,
         supports_early_termination=True,
-        supports_restore=False,
+        supports_restore=True,
         retains_history=int(declaration.max_lookahead_samples) > 0,
         requires_sampling_stride=None,
         state_bytes_per_trajectory=declaration.state_bytes_per_trajectory,
