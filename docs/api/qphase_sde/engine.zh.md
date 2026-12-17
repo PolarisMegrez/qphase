@@ -55,8 +55,9 @@ f_Nyquist = pi / (dt * analysis_stride)           # Nyquist 频率（降低）
 ```
 
 轨迹输出单独配置。`trajectory_output: null` 不发布 `trajectories` 产品；
-`{stride: N, modes: [...]}` 保存所选物理模式的每 `N` 个积分步，且 `stride` 必须是
-`analysis_stride` 的整数倍：
+`{stride: N, modes: [...]}` 保存所选物理模式的每 `N` 个积分步。两套采样网格相互
+独立：一次积分调用返回两套网格的并集，各自保留自己的列选择，因此 `stride` 不需要
+是 `analysis_stride` 的整数倍：
 
 ```yaml
 engine:
@@ -106,8 +107,13 @@ PyYAML 会把裸写的 `off` 解析为布尔 `False`，因此枚举会拒绝布�
 `time_streaming: "off"`。执行计划记录请求的策略、解析出的策略以及每一条阻断原因
 （`time_streaming_requested`、`time_streaming_resolved`、`streaming_blockers`，
 以及完整的 `time_plan` 与 `budget` 段）。若不存在时间有界的计划，`required`
-会在规划期、任何分配之前失败。若计划确实解析为流式策略，执行入口会以明确错误
-拒绝，因为本构建尚未接入时间分块运行时；物化参照路径永远不会被拒绝。
+会在规划期、任何分配之前失败。解析为流式策略的计划走时间分块运行时：每个轨迹
+批次逐块推进，把每一块的样本交给分析器图里的时间消费者，因此不分配整段记录
+缓冲。块内变换链由这一循环执行：一个变换每块只调用一次（无论有多少后继读取它
+的输出），它的前瞻持有样本会在后继 finalize 之前送达后继。本版仍未接线的图会被
+以定位明确的错误拒绝，而不是回退到物化路径：需要在推进过程中**发布**的产品（轨迹
+记录，或块内变换的输出）需要增量 writer，而没有后继读取的块内变换会被静默丢弃。
+物化参照路径永远不会被拒绝。
 
 ## `mode: analyze`
 

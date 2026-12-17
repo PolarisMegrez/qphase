@@ -29,10 +29,14 @@ except Exception as e:  # pragma: no cover - environments without numba
 
 from qphase.backend.base import BackendBase as Backend
 from qphase.backend.base import BackendConfigBase
+from qphase.backend.rng_state import RngHandleFootprint
 
 __all__ = [
     "NumbaBackend",
 ]
+
+#: One live ``_NumbaRNG`` handle: its wrapped NumPy PCG64 generator state.
+_NUMBA_HANDLE_BYTES: int = 256
 
 
 class NumbaConfig(BackendConfigBase):
@@ -213,6 +217,16 @@ class NumbaBackend(Backend):
 
     def rng(self, seed: int | None) -> Any:
         return _NumbaRNG(seed)
+
+    def rng_handle_footprint(self, rng: Any | None = None) -> RngHandleFootprint:
+        """Declare the host bytes one live Numba generator handle occupies."""
+        return RngHandleFootprint(
+            host_bytes=_NUMBA_HANDLE_BYTES,
+            note=(
+                "_NumbaRNG wraps a numpy.random.Generator(PCG64); its host state "
+                "is the same boxed bit-generator dictionary, no device state"
+            ),
+        )
 
     def spawn_rngs(self, master_seed: int, n: int) -> list[Any]:
         ss = np.random.SeedSequence(master_seed)

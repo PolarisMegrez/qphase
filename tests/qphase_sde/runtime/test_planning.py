@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from qphase.backend.rng_state import RngHandleFootprint
 from qphase.core.scan import ScanSpec
 from qphase_sde.analyser.trajectory_diagnostic import TrajectoryDiagnostics
 from qphase_sde.contracts.analyser import (
@@ -21,10 +22,19 @@ class FakeBackend:
     def backend_name(self):
         return "cupy"
 
+    def rng_handle_footprint(self, rng=None):
+        """Declare a device backend's generator state footprint."""
+        del rng
+        return RngHandleFootprint(device_bytes=64 * 1024, note="planner double")
+
 
 class FakeNumpyBackend(FakeBackend):
     def backend_name(self):
         return "numpy"
+
+    def rng_handle_footprint(self, rng=None):
+        del rng
+        return RngHandleFootprint(host_bytes=256, note="planner double")
 
 
 class FakeModel:
@@ -144,9 +154,7 @@ def _batch_local_workspace_graph(reducer_names=("reducer",)):
         ProductNode(
             node_id=f"analyser.{name}",
             producer="analyser:reducer",
-            requirements=[
-                ProductRequirement(name="signal", kind=DataKind.TIME_SERIES)
-            ],
+            requirements=[ProductRequirement(name="signal", kind=DataKind.TIME_SERIES)],
             outputs=[ProductDeclaration(name=name, kind=DataKind.STATISTICS)],
         )
         for name in reducer_names
@@ -379,8 +387,7 @@ def _production_reducer_case(name):
         n_traj = 2048
     elif name == "quadratic_moments":
         matrix = [
-            [1.0 if row == column else 0.0 for column in range(16)]
-            for row in range(16)
+            [1.0 if row == column else 0.0 for column in range(16)] for row in range(16)
         ]
         analyser = QuadraticMomentAnalyser(
             modes=list(range(16)),
@@ -432,6 +439,9 @@ def test_production_reducer_retained_host_state_limits_scan_tile(name):
         trajectory_batch_size=64,
         rng_group_size=64,
         trajectory_output=None,
+        # The retained-state accounting of the *materialized* reference; a
+        # time-streamed plan budgets the declared bounded consumer state.
+        time_streaming="off",
     )
 
     plan = build_execution_plan(
@@ -481,9 +491,7 @@ def test_finalize_peak_has_exact_single_tile_host_budget_boundary(name):
         reserve = max(mib, min(256 * mib, budget // 16))
         return reserve + declared_host_peak <= budget
 
-    high_limit = next(
-        limit for limit in range(1, 4097) if fits_one_point(limit)
-    )
+    high_limit = next(limit for limit in range(1, 4097) if fits_one_point(limit))
     low_limit = high_limit - 1
     assert not fits_one_point(low_limit)
     config = EngineConfig(
@@ -495,6 +503,7 @@ def test_finalize_peak_has_exact_single_tile_host_budget_boundary(name):
         trajectory_batch_size=batch_size,
         rng_group_size=batch_size,
         trajectory_output=None,
+        time_streaming="off",
     )
     common = dict(
         config=config,
@@ -547,6 +556,7 @@ def test_single_batch_plan_counts_production_retained_memory(name):
         n_traj=n_traj,
         trajectory_batching="off",
         trajectory_output=None,
+        time_streaming="off",
     )
     plan = build_execution_plan(
         config=config,
@@ -622,12 +632,8 @@ def test_batch_local_multi_output_reducer_is_rejected():
                 reducer_node.model_copy(
                     update={
                         "outputs": [
-                            ProductDeclaration(
-                                name="first", kind=DataKind.STATISTICS
-                            ),
-                            ProductDeclaration(
-                                name="second", kind=DataKind.STATISTICS
-                            ),
+                            ProductDeclaration(name="first", kind=DataKind.STATISTICS),
+                            ProductDeclaration(name="second", kind=DataKind.STATISTICS),
                         ]
                     }
                 )
@@ -1494,9 +1500,7 @@ def test_observable_transform_batch_output_fits_only_when_batched():
             return False
         return True
 
-    auto_limit = next(
-        limit for limit in range(1, 4097) if fits("auto", None, limit)
-    )
+    auto_limit = next(limit for limit in range(1, 4097) if fits("auto", None, limit))
     # At the smallest budget auto-batching can fit, the unbatched plan —
     # whose peak includes the full-ensemble observable output — cannot.
     assert not fits("off", None, auto_limit)

@@ -14,12 +14,16 @@ analyser
     The 2.0 analyser contract (capabilities, workspace, work estimate).
 reducer
     The unified reducer lifecycle.
+streaming
+    The time-chunk consumer contract and its declaration/implementation check.
 peaks
     Peak candidate, fit-parameter and path contracts.
 coherence
     Coherence-frequency estimate contracts.
 tasks
     Frozen SDE engine task profiles (approved design, Phase 2 enforcement).
+snapshot
+    Portability boundary of an SDE snapshot (host materialization + core rules).
 """
 
 from . import (
@@ -29,6 +33,8 @@ from . import (
     peaks,
     quantities,
     reducer,
+    snapshot,
+    streaming,
     tasks,
 )
 
@@ -39,5 +45,7 @@ __all__ = [
     "peaks",
     "quantities",
     "reducer",
+    "snapshot",
+    "streaming",
     "tasks",
 ]

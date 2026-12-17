@@ -3,6 +3,19 @@
 One integration pass: build the RNG streams, step the integrator, poll
 observers and hand back a retained trajectory set. Analysers never run here -
 the typed product layer above decides what gets published.
+
+Physical advancement is shared by both execution strategies: a fixed-step run
+advances the integrator one *call boundary* at a time and decides which states
+to keep from the integer time grid, never from an accumulated floating clock.
+The materialized reference path then writes every sample into a whole-record
+buffer, while the time-streamed path hands the samples of each chunk to its
+time consumers and keeps nothing else. Both paths therefore produce identical
+sample sets, sample times and observer behaviour (task book §5.1, §6.3).
+
+Public API
+----------
+``run_sde`` : run one integration pass and return the retained trajectory.
+``run_sde_streamed`` : run one pass, delivering time chunks to consumers.
 """
 
 from __future__ import annotations
@@ -16,6 +29,7 @@ import numpy as np
 from qphase.backend.base import BackendBase
 from qphase.backend.xputil import convert_to_numpy, get_xp
 
+from qphase_sde.contracts.streaming import TimeChunk, TimeChunkEnd
 from qphase_sde.integrator.base import Integrator
 from qphase_sde.model import NoiseSpec, SDEModel
 from qphase_sde.observer.base import (
@@ -23,7 +37,13 @@ from qphase_sde.observer.base import (
     ObserverDecision,
     ObserverTriggeredError,
 )
-from qphase_sde.planning import recorded_modes, resolve_time_grid
+from qphase_sde.planning import (
+    ChunkSampling,
+    SamplingSchedule,
+    SDETimeGrid,
+    recorded_modes,
+    resolve_time_grid,
+)
 from qphase_sde.runtime.buffers import SDEBufferCache
 from qphase_sde.runtime.rng import (
     _AdaptiveNoiseRNG,
@@ -37,109 +57,67 @@ class TrajectoryDivergenceError(RuntimeError):
     """Raised when an SDE trajectory leaves a configured state-norm bound."""
 
 
-def run_sde(
+@dataclass
+class _RunSetup:
+    """Everything both execution strategies resolve before the loop starts.
+
+    The setup is strategy-independent on purpose: the initial state, the RNG
+    streams, the observer instances and the safety guards are resolved exactly
+    once, so a time-streamed run and the materialized reference of the same job
+    differ only in what they do with the samples of each chunk.
+    """
+
+    be: Any
+    model: Any
+    integrator: Any
+    config: Any
+    dt: float
+    t0: float
+    observation_t0: float
+    steps: int
+    warmup_steps: int
+    y: Any
+    record_modes: tuple[int, ...]
+    rng: Any
+    observer_items: list[tuple[str, Any]]
+    observer_intervals: list[int]
+    next_observe_step: int | None
+    stop_observer: str | None
+    state_norm_limit: float | None
+    state_check_interval: int
+    use_adaptive: bool
+    adaptive_tol: float
+    adaptive_noise: Any
+    adaptive_rng: Any
+    current_dt: float
+    chunk_limit: int
+    use_chunked: bool
+    buf_cache: SDEBufferCache
+    n_traj: int
+
+
+def _prepare_run(
     engine: Any,
     model: SDEModel,
-    ic,
+    ic: Any,
     time: dict,
     n_traj: int,
-    solver: Integrator | None = None,
-    backend: BackendBase | None = None,
-    noise_spec: NoiseSpec | None = None,
-    seed: int | None = None,
-    master_seed: int | None = None,
-    per_traj_seeds: list[int] | None = None,
-    return_stride: int = 1,
-    rng_stream: str = "per_trajectory",
     *,
-    _progress_hook: Callable[[int, int, float, int, int], None] | None = None,
-    progress_interval_seconds: float = 1.0,
-    ic_index: int = 0,
-    ic_total: int = 1,
-    warmup_min_steps: int = 0,
-    warmup_min_seconds: float = 0.0,
-    rng: Any | None = None,
-    rng_group_seeds: tuple[int, ...] | None = None,
-    rng_group_size: int | None = None,
-    rng_group_counts: tuple[int, ...] | None = None,
-    observers: dict[str, Any] | None = None,
-) -> TrajectorySet:
-    """Run a multi-trajectory SDE simulation.
-
-    This method implements the full simulation logic, including:
-    - Backend and integrator resolution
-    - State class resolution
-    - RNG setup
-    - Simulation loop with progress reporting
-    - Result collection and packaging
-
-    Note
-    ----
-    Backend pre-checks and RNG setup can be done by the scheduler
-    before calling this method to provide better error messages.
-
-    Parameters
-    ----------
-    engine : Engine
-        Facade supplying the resolved configuration and plugin instances.
-    model : SDEModel
-        SDE model providing drift/diffusion and metadata
-    ic : array-like
-        Initial conditions
-    time : dict
-        Time spec with keys: t0 (optional integration start), dt, steps,
-        and optional observation_start. Samples before observation_start
-        are integrated but not retained.
-    n_traj : int
-        Number of trajectories
-    solver : Integrator, optional
-        Solver instance; overrides Engine default if provided
-    backend : BackendBase, optional
-        Backend instance; overrides Engine default if provided
-    noise_spec : NoiseSpec, optional
-        Noise specification
-    seed : int, optional
-        RNG seed
-    master_seed : int, optional
-        Master seed for per-trajectory streams
-    per_traj_seeds : list[int], optional
-        Explicit per-trajectory seeds
-    return_stride : int
-        Decimation factor for returned TrajectorySet
-    rng_stream : str
-        RNG strategy: 'per_trajectory' or 'batched'
-    progress_interval_seconds : float
-        Minimum time between progress reports
-    ic_index : int
-        Current IC index (for progress reporting)
-    ic_total : int
-        Total IC count (for progress reporting)
-    warmup_min_steps : int
-        Minimum steps before ETA estimation
-    warmup_min_seconds : float
-        Minimum time before ETA estimation
-    rng : any, optional
-        Pre-configured RNG handle(s) (from scheduler)
-    rng_group_seeds : tuple[int, ...], optional
-        Stable per-group seeds covering the trajectory ensemble.
-    rng_group_size : int, optional
-        Number of adjacent trajectories driven by each grouped seed.
-    rng_group_counts : tuple[int, ...], optional
-        Explicit per-group trajectory counts when the last group is
-        short; ``None`` derives uniform groups from ``rng_group_size``.
-    observers : dict[str, Any], optional
-        Online observers (SDEObserverProtocol) checked against the live
-        state at their configured cadence. Observers never mutate the
-        state or consume RNG; ``stop_batch`` truncates the output at the
-        confirming check and ``fail_job`` raises ObserverTriggeredError.
-
-    Returns
-    -------
-    TrajectorySet
-        The simulation result.
-
-    """
-    # Resolve dependencies
+    solver: Integrator | None,
+    backend: BackendBase | None,
+    seed: int | None,
+    master_seed: int | None,
+    per_traj_seeds: list[int] | None,
+    rng_stream: str,
+    rng: Any | None,
+    rng_group_seeds: tuple[int, ...] | None,
+    rng_group_size: int | None,
+    rng_group_counts: tuple[int, ...] | None,
+    observers: dict[str, Any] | None,
+    chunk_limit: int | None = None,
+    chunked: bool | None = None,
+) -> _RunSetup:
+    """Resolve backend, state, RNG, observers and safety guards of one pass."""
     be = backend or engine._default_backend
     if be is None:
         raise RuntimeError("No backend provided or configured.")
@@ -162,7 +140,6 @@ def run_sde(
     if warmup_steps < 0 or warmup_steps >= steps:
         raise ValueError("observation_start must lie before the integration end")
 
-    # Initialize state
     # Ensure IC is on the correct backend
     if hasattr(ic, "to_backend"):
         ic_be = ic.to_backend(be)
@@ -200,9 +177,7 @@ def run_sde(
 
             if _is_complex_recursive(ic):
                 float_dtype = be.config.float_dtype
-                target_dtype = (
-                    "complex64" if float_dtype == "float32" else "complex128"
-                )
+                target_dtype = "complex64" if float_dtype == "float32" else "complex128"
             else:
                 target_dtype = be.config.float_dtype
 
@@ -213,16 +188,14 @@ def run_sde(
     if y0.ndim == 1:
         y0 = be.expand_dims(y0, 0)
 
-    if y0.shape[0] != n_traj:
-        if y0.shape[0] == 1:
-            # Broadcast
-            y0 = be.repeat(y0, n_traj, axis=0)
+    if y0.shape[0] != n_traj and y0.shape[0] == 1:
+        # Broadcast
+        y0 = be.repeat(y0, n_traj, axis=0)
 
     # Initialize state variables (unwrap State object for loop performance)
     # We keep 'y' (data) and 't' (time) as separate variables to avoid
     # creating State objects in the inner loop.
     y = y0
-    t = float(t0)
     state_norm_limit = (
         None
         if engine.config is None or engine.config.max_state_norm is None
@@ -232,8 +205,7 @@ def run_sde(
         1 if engine.config is None else int(engine.config.state_check_interval_steps)
     )
     if state_norm_limit is not None:
-        _check_state_norm(y, t, state_norm_limit)
-    next_state_check_step = state_check_interval
+        _check_state_norm(y, t0, state_norm_limit)
 
     # Setup RNG if not pre-configured
     if rng is None:
@@ -251,8 +223,7 @@ def run_sde(
                         or (n_groups - 1) * group_size >= n_traj
                     ):
                         raise ValueError(
-                            "rng_group_seeds and rng_group_size do not cover "
-                            "n_traj"
+                            "rng_group_seeds and rng_group_size do not cover n_traj"
                         )
                     counts = (group_size,) * (n_groups - 1) + (
                         n_traj - (n_groups - 1) * group_size,
@@ -289,26 +260,15 @@ def run_sde(
         except Exception as e:
             raise RuntimeError(f"Failed to initialize RNG: {e}") from e
 
-    # Prepare output
-    rs = max(1, int(return_stride))
     record_modes = recorded_modes(
         getattr(engine.config, "record_modes", None), model.n_modes
     )
-    observation_steps = steps - warmup_steps
-    n_keep = (observation_steps // rs) + 1
-    out = be.empty((n_traj, n_keep, len(record_modes)), dtype=y.dtype)
-    keep_counter = 0
-    if warmup_steps == 0:
-        out[:, 0, :] = y[:, record_modes]
-        keep_counter = 1
 
     # Online observers: initialize against the run layout and check the
     # initial condition. The engine schedules observe rounds at multiples
     # of each observer's cadence; fused chunks are clamped so they always
     # end exactly on a due step (observers never sample inside a chunk).
-    observer_items: list[tuple[str, Any]] = (
-        list(observers.items()) if observers else []
-    )
+    observer_items: list[tuple[str, Any]] = list(observers.items()) if observers else []
     observer_intervals = [
         max(1, int(observer.check_interval_steps)) for _, observer in observer_items
     ]
@@ -328,27 +288,13 @@ def run_sde(
         for _, observer in observer_items:
             observer.initialize(observer_context)
         next_observe_step = min(observer_intervals)
-        stop_observer = _handle_observer_actions(observer_items, y, t, 0)
-
-    # Progress tracking
-    last_report_step = 0
-    last_report_time = None
-    start_time = _time.monotonic()
-    next_report_time = start_time + max(0.1, float(progress_interval_seconds))
-    s_ema = None
-    alpha = 0.2
-    warmup_time_thr = max(0.0, float(warmup_min_seconds))
-
-    # Main simulation loop
-    t_end = t0 + steps * dt
-    save_dt = dt * rs
-    next_save_step = warmup_steps + (rs if keep_counter else 0)
-    next_save_time = t0 + next_save_step * dt
+        stop_observer = _handle_observer_actions(observer_items, y, t0, 0)
 
     # Adaptive stepping setup
     use_adaptive = False
-    noise_spec = None
+    adaptive_noise = None
     adaptive_rng = None
+    adaptive_tol = 0.0
     # The engine facade resolves the configuration before it enters the
     # runtime; a configuration-less engine is rejected there, never defaulted
     # here.
@@ -360,10 +306,8 @@ def run_sde(
     ):  # noqa: E501
         use_adaptive = True
         # Use config tolerance if available, else fallback to integrator default
-        tol = (
-            config.atol
-            if config.atol is not None
-            else getattr(integrator, "tol", 1e-3)
+        adaptive_tol = (
+            config.atol if config.atol is not None else getattr(integrator, "tol", 1e-3)
         )
 
         # Update integrator bounds from config
@@ -372,16 +316,13 @@ def run_sde(
         if hasattr(integrator, "max_dt"):
             integrator.max_dt = config.max_dt
 
-        noise_spec = NoiseSpec(kind="independent", dim=model.noise_dim)
+        adaptive_noise = NoiseSpec(kind="independent", dim=model.noise_dim)
         # Adaptive integrators draw noise internally; hand grouped
         # streams through a Generator-style facade so per-group
         # provenance survives without leaking the private container.
         adaptive_rng = (
             _AdaptiveNoiseRNG(be, rng) if isinstance(rng, _GroupedRNG) else rng
         )
-
-    current_dt = dt
-    k = 0
 
     integrator_config = getattr(integrator, "config", None)
     requested_chunk_steps = int(getattr(integrator_config, "chunk_steps", 1))
@@ -394,135 +335,551 @@ def run_sde(
         and callable(chunk_step)
         and bool(supports_chunk(model, be))
     )
+    if chunked is not None:
+        # A time-streamed run follows the plan's chunk budget even when the
+        # integrator steps one fixed step at a time: the samples of a chunk
+        # are then collected in a bounded buffer before they are delivered.
+        use_chunked = use_chunked and chunked
+    if chunk_limit is None:
+        # The materialized reference has always advanced a non-fused
+        # integrator one step at a time.
+        chunk_limit = requested_chunk_steps if use_chunked else 1
+    chunk_limit = max(1, int(chunk_limit))
 
     # Buffer cache for temporary arrays used inside the integration loop.
     # This reduces per-step allocation overhead, especially on GPU backends.
     buf_cache = SDEBufferCache(be, max_entries_per_key=2)
 
-    while t < t_end - 1e-12 and stop_observer is None:
-        if use_chunked:
-            assert rng is not None, "RNG not initialized"
-            assert callable(chunk_step)
-            n_chunk = min(requested_chunk_steps, steps - k)
+    return _RunSetup(
+        be=be,
+        model=model,
+        integrator=integrator,
+        config=config,
+        dt=dt,
+        t0=t0,
+        observation_t0=observation_t0,
+        steps=steps,
+        warmup_steps=warmup_steps,
+        y=y,
+        record_modes=record_modes,
+        rng=rng,
+        observer_items=observer_items,
+        observer_intervals=observer_intervals,
+        next_observe_step=next_observe_step,
+        stop_observer=stop_observer,
+        state_norm_limit=state_norm_limit,
+        state_check_interval=state_check_interval,
+        use_adaptive=use_adaptive,
+        adaptive_tol=adaptive_tol,
+        adaptive_noise=adaptive_noise,
+        adaptive_rng=adaptive_rng,
+        current_dt=dt,
+        chunk_limit=chunk_limit,
+        use_chunked=use_chunked,
+        buf_cache=buf_cache,
+        n_traj=n_traj,
+    )
+
+
+class _FixedStepAdvancer:
+    """Advance the physical integration one call boundary at a time.
+
+    The advancer owns the current state ``y``, the integer step counter ``k``
+    and the state-norm guard. ``advance`` integrates ``n_steps`` fixed steps and
+    returns the states at the requested integer offsets of that chunk — either
+    the fused kernel's ``saved_states`` (a borrowed view) or, for a non-fused
+    integrator, a bounded buffer it fills step by step. Neither path decides a
+    sample boundary from a floating-point clock.
+    """
+
+    def __init__(self, setup: _RunSetup, *, save_capacity: int = 0) -> None:
+        self.setup = setup
+        self.be = setup.be
+        self.model = setup.model
+        self.integrator = setup.integrator
+        self.rng = setup.rng
+        self.dt = setup.dt
+        self.t0 = setup.t0
+        self.steps = setup.steps
+        self.n_traj = setup.n_traj
+        self.record_modes = setup.record_modes
+        self.buf_cache = setup.buf_cache
+        self.use_chunked = setup.use_chunked
+        self.y = setup.y
+        self.k = 0
+        self.t = setup.t0
+        self.state_norm_limit = setup.state_norm_limit
+        self.state_check_interval = setup.state_check_interval
+        self.next_state_check_step = setup.state_check_interval
+        self._save_capacity = max(0, int(save_capacity))
+        self._save_buffer: Any | None = None
+
+    @property
+    def n_columns(self) -> int:
+        """Number of recorded mode columns a sample block carries."""
+        return len(self.record_modes)
+
+    def _buffer(self, n_saved: int) -> Any:
+        """Return the bounded save buffer view for ``n_saved`` samples."""
+        if self._save_buffer is None or self._save_capacity < n_saved:
+            self._save_capacity = max(n_saved, self._save_capacity)
+            self._save_buffer = self.be.empty(
+                (self.n_traj, self._save_capacity, self.n_columns),
+                dtype=self.y.dtype,
+            )
+        return self._save_buffer[:, :n_saved, :]
+
+    def advance(
+        self,
+        n_steps: int,
+        offsets: tuple[int, ...] | list[int],
+        target: Any | None = None,
+    ) -> Any:
+        """Integrate ``n_steps`` steps and return the requested sample block.
+
+        ``offsets`` are integration offsets inside the chunk, sorted ascending
+        and strictly greater than zero: offset ``o`` is the state after step
+        ``k0 + o``. With ``target`` the block is written into that
+        preallocated array; otherwise a bounded internal buffer is used, whose
+        view stays valid until the next ``advance`` call.
+        """
+        n_steps = int(n_steps)
+        if n_steps < 1:
+            raise ValueError("advance needs at least one integration step")
+        n_saved = len(offsets)
+        if offsets and int(offsets[-1]) > n_steps:
+            raise ValueError(
+                f"save offset {int(offsets[-1])} exceeds the chunk of {n_steps} steps"
+            )
+        if self.use_chunked:
+            return self._advance_chunked(n_steps, offsets, target)
+        return self._advance_stepwise(n_steps, offsets, n_saved, target)
+
+    def _advance_chunked(
+        self,
+        n_steps: int,
+        offsets: tuple[int, ...] | list[int],
+        target: Any | None,
+    ) -> Any:
+        """One fused integrator call: the kernel returns the saved states."""
+        chunk_step = self.integrator.step_chunk
+        noise_dtype = self.y.real.dtype if hasattr(self.y, "real") else self.y.dtype
+        noise_shape = (n_steps, self.n_traj, self.model.noise_dim)
+        raw_noise = self.buf_cache.get(noise_shape, noise_dtype)
+        try:
+            draw_standard_normal_into(self.be, self.rng, raw_noise)
+            dt_sqrt = self.be.asarray(self.dt**0.5, dtype=raw_noise.dtype)
+            raw_noise *= dt_sqrt
+            result = chunk_step(
+                self.y,
+                self.t,
+                self.dt,
+                self.model,
+                raw_noise,
+                self.be,
+                n_steps=n_steps,
+                save_offsets=tuple(int(offset) for offset in offsets),
+                record_modes=self.record_modes,
+            )
+        finally:
+            self.buf_cache.put(raw_noise)
+        self.y = result.final_state
+        self.k = self.k + n_steps
+        self.t = self.t0 + self.k * self.dt
+        self._state_norm_check()
+        samples = result.saved_states
+        if target is not None:
+            if len(offsets):
+                target[...] = samples
+            return target
+        return samples
+
+    def _advance_stepwise(
+        self,
+        n_steps: int,
+        offsets: tuple[int, ...] | list[int],
+        n_saved: int,
+        target: Any | None,
+    ) -> Any:
+        """Take fixed steps one at a time and fill the bounded save buffer."""
+        assert self.rng is not None, "RNG not initialized"
+        dest = target if target is not None else self._buffer(n_saved)
+        noise_dtype = float
+        if hasattr(self.y, "real") and hasattr(self.y.real, "dtype"):
+            noise_dtype = self.y.real.dtype
+        elif hasattr(self.y, "dtype"):
+            noise_dtype = self.y.dtype
+        step_noise_shape = (self.n_traj, self.model.noise_dim)
+        columns = self.record_modes
+        cursor = 0
+        next_offset = int(offsets[0]) if n_saved else 0
+        for step_index in range(1, n_steps + 1):
+            raw_noise = self.buf_cache.get(step_noise_shape, noise_dtype)
+            try:
+                draw_standard_normal_into(self.be, self.rng, raw_noise)
+                dt_sqrt = self.dt**0.5
+                if hasattr(raw_noise, "dtype"):
+                    dt_sqrt = self.be.asarray(dt_sqrt, dtype=raw_noise.dtype)
+                raw_noise *= dt_sqrt
+                dy = self.integrator.step(
+                    self.y, self.t, self.dt, self.model, raw_noise, self.be
+                )
+            finally:
+                self.buf_cache.put(raw_noise)
+            self.y = self.y + dy
+            self.t = self.t + self.dt
+            self.k = self.k + 1
+            if cursor < n_saved and step_index == next_offset:
+                dest[:, cursor, :] = self.y[:, columns]
+                cursor += 1
+                next_offset = int(offsets[cursor]) if cursor < n_saved else 0
+            # A chunk of fixed steps must not skip the configured check steps:
+            # the guard fires at its own integer cadence, exactly as it did
+            # when the loop advanced one step per iteration.
+            if self.state_norm_limit is not None:
+                self._state_norm_check()
+        return dest
+
+    def _state_norm_check(self) -> None:
+        """Apply the configured state-norm guard at its integer cadence."""
+        limit = self.state_norm_limit
+        if limit is None:
+            return
+        if self.k >= self.next_state_check_step or self.k >= self.steps:
+            _check_state_norm(self.y, self.t, limit)
+            self.next_state_check_step = (
+                self.k // self.state_check_interval + 1
+            ) * self.state_check_interval
+
+
+def _grid_from_time(
+    time: dict, *, t0: float, observation_t0: float, dt: float, steps: int
+) -> tuple[SDETimeGrid, int]:
+    """Build the integer grid of one pass from its parsed time spec."""
+    del time
+    observation_offset = (observation_t0 - t0) / dt
+    warmup_steps = round(observation_offset)
+    grid = SDETimeGrid(
+        integration_t0=t0,
+        observation_t0=observation_t0,
+        integration_t1=t0 + steps * dt,
+        dt=dt,
+        total_steps=steps,
+        warmup_steps=warmup_steps,
+        observation_steps=steps - warmup_steps,
+    )
+    return grid, warmup_steps
+
+
+def _select_rows(
+    samples: Any, rows: tuple[int, ...] | None, start: int, stop: int
+) -> Any:
+    """Pick the rows of ``samples`` that belong to one logical sample grid."""
+    if rows is None:
+        return samples
+    if not rows or stop <= start:
+        return samples[:, :0, :]
+    contiguous = len(rows) == stop - start and tuple(rows) == tuple(
+        range(rows[0], rows[0] + len(rows))
+    )
+    if contiguous:
+        return samples[:, rows[0] : rows[0] + len(rows), :]
+    return samples[:, list(rows), :]
+
+
+def run_sde(
+    engine: Any,
+    model: SDEModel,
+    ic,
+    time: dict,
+    n_traj: int,
+    solver: Integrator | None = None,
+    backend: BackendBase | None = None,
+    noise_spec: NoiseSpec | None = None,
+    seed: int | None = None,
+    master_seed: int | None = None,
+    per_traj_seeds: list[int] | None = None,
+    return_stride: int = 1,
+    rng_stream: str = "per_trajectory",
+    *,
+    _progress_hook: Callable[[int, int, float, int, int], None] | None = None,
+    progress_interval_seconds: float = 1.0,
+    ic_index: int = 0,
+    ic_total: int = 1,
+    warmup_min_steps: int = 0,
+    warmup_min_seconds: float = 0.0,
+    rng: Any | None = None,
+    rng_group_seeds: tuple[int, ...] | None = None,
+    rng_group_size: int | None = None,
+    rng_group_counts: tuple[int, ...] | None = None,
+    observers: dict[str, Any] | None = None,
+    output_stride: int | None = None,
+    published_out: dict[str, Any] | None = None,
+) -> TrajectorySet:
+    """Run a multi-trajectory SDE simulation.
+
+    This method implements the full simulation logic, including:
+    - Backend and integrator resolution
+    - State class resolution
+    - RNG setup
+    - Simulation loop with progress reporting
+    - Result collection and packaging
+
+    Note
+    ----
+    Backend pre-checks and RNG setup can be done by the scheduler
+    before calling this method to provide better error messages.
+
+    Parameters
+    ----------
+    engine : Engine
+        Facade supplying the resolved configuration and plugin instances.
+    model : SDEModel
+        SDE model providing drift/diffusion and metadata
+    ic : array-like
+        Initial conditions
+    time : dict
+        Time spec with keys: t0 (optional integration start), dt, steps,
+        and optional observation_start. Samples before observation_start
+        are integrated but not retained.
+    n_traj : int
+        Number of trajectories
+    solver : Integrator, optional
+        Solver instance; overrides Engine default if provided
+    backend : BackendBase, optional
+        Backend instance; overrides Engine default if provided
+    noise_spec : NoiseSpec, optional
+        Unused; kept for signature compatibility with direct callers.
+    seed : int, optional
+        RNG seed
+    master_seed : int, optional
+        Master seed for per-trajectory streams
+    per_traj_seeds : list[int], optional
+        Explicit per-trajectory seeds
+    return_stride : int
+        Analysis sampling stride: decimation factor for returned TrajectorySet
+    rng_stream : str
+        RNG strategy: 'per_trajectory' or 'batched'
+    progress_interval_seconds : float
+        Minimum time between progress reports
+    ic_index : int
+        Current IC index (for progress reporting)
+    ic_total : int
+        Total IC count (for progress reporting)
+    warmup_min_steps : int
+        Minimum steps before ETA estimation
+    warmup_min_seconds : float
+        Minimum time before ETA estimation
+    rng : any, optional
+        Pre-configured RNG handle(s) (from scheduler)
+    rng_group_seeds : tuple[int, ...], optional
+        Stable per-group seeds covering the trajectory ensemble.
+    rng_group_size : int, optional
+        Number of adjacent trajectories driven by each grouped seed.
+    rng_group_counts : tuple[int, ...], optional
+        Explicit per-group trajectory counts when the last group is
+        short; ``None`` derives uniform groups from ``rng_group_size``.
+    observers : dict[str, Any], optional
+        Online observers (SDEObserverProtocol) checked against the live
+        state at their configured cadence. Observers never mutate the
+        state or consume RNG; ``stop_batch`` truncates the output at the
+        confirming check and ``fail_job`` raises ObserverTriggeredError.
+    output_stride : int, optional
+        Sampling stride of the published trajectory. It is independent of
+        ``return_stride``: one integrator call returns the *union* of both
+        sample grids and each grid reads its own rows.
+    published_out : dict, optional
+        When given and the output grid cannot be derived from the analysis
+        record, the output-grid samples are written here (keys ``data``,
+        ``dt``, ``modes``, ``valid_length``) instead of being resampled
+        afterwards.
+
+    Returns
+    -------
+    TrajectorySet
+        The simulation result.
+
+    """
+    del noise_spec
+    setup = _prepare_run(
+        engine,
+        model,
+        ic,
+        time,
+        n_traj,
+        solver=solver,
+        backend=backend,
+        seed=seed,
+        master_seed=master_seed,
+        per_traj_seeds=per_traj_seeds,
+        rng_stream=rng_stream,
+        rng=rng,
+        rng_group_seeds=rng_group_seeds,
+        rng_group_size=rng_group_size,
+        rng_group_counts=rng_group_counts,
+        observers=observers,
+    )
+    be = setup.be
+    dt = setup.dt
+    t0 = setup.t0
+    observation_t0 = setup.observation_t0
+    steps = setup.steps
+    warmup_steps = setup.warmup_steps
+    record_modes = setup.record_modes
+    integrator = setup.integrator
+    observer_items = setup.observer_items
+    observer_intervals = setup.observer_intervals
+    next_observe_step = setup.next_observe_step
+    stop_observer = setup.stop_observer
+    use_adaptive = setup.use_adaptive
+    current_dt = setup.current_dt
+    y = setup.y
+
+    rs = max(1, int(return_stride))
+    observation_steps = steps - warmup_steps
+    time_grid, _ = _grid_from_time(
+        time, t0=t0, observation_t0=observation_t0, dt=dt, steps=steps
+    )
+    schedule = SamplingSchedule(
+        grid=time_grid,
+        analysis_stride=rs,
+        output_stride=None if output_stride is None else int(output_stride),
+    )
+    n_keep = schedule.analysis_count
+    if n_keep != (observation_steps // rs) + 1:  # pragma: no cover - grid guard
+        raise RuntimeError("analysis sample count disagrees with the integer grid")
+    out = be.empty((n_traj, n_keep, len(record_modes)), dtype=y.dtype)
+
+    # The published trajectory keeps its own sampling grid. When that grid
+    # divides the analysis grid, the published product is a strided view of the
+    # analysis record and nothing extra is kept; otherwise the same integrator
+    # call returns the union of both grids and the output-grid samples land in
+    # their own buffer (§5.1).
+    out_pub: Any | None = None
+    publish_separately = False
+    if schedule.output_stride is not None:
+        publish_separately = bool(
+            published_out is not None and (int(schedule.output_stride) % rs != 0)
+        )
+        if publish_separately:
+            n_out = int(schedule.output_count or 0)
+            # The output record holds the *recorded* columns, like the analysis
+            # record; the published product selects its physical modes from
+            # them by name, so the two column sets never have to agree.
+            out_pub = be.empty((n_traj, n_out, len(record_modes)), dtype=y.dtype)
+
+    filled = 0
+    published_filled = 0
+    if warmup_steps == 0:
+        # The initial state is indexed by *physical* mode: record_modes maps a
+        # mode to its column of the live state, never its column of the record.
+        out[:, 0, :] = y[:, record_modes]
+        filled = 1
+        if out_pub is not None:
+            out_pub[:, 0, :] = y[:, record_modes]
+            published_filled = 1
+
+    # Progress tracking
+    last_report_step = 0
+    last_report_time = None
+    start_time = _time.monotonic()
+    next_report_time = start_time + max(0.1, float(progress_interval_seconds))
+    s_ema = None
+    alpha = 0.2
+    warmup_time_thr = max(0.0, float(warmup_min_seconds))
+    t_end = t0 + steps * dt
+
+    advancer = _FixedStepAdvancer(setup)
+
+    # A fixed-step run ends after its integer number of steps; an adaptive run
+    # ends when its error-controlled clock reaches the integration end, so the
+    # accepted-step counter is not its termination condition.
+    while (
+        advancer.t < t_end - 1e-12 if use_adaptive else advancer.k < steps
+    ) and stop_observer is None:
+        if use_adaptive:
+            chunk = 1
+        else:
+            chunk = min(setup.chunk_limit, steps - advancer.k)
             if next_observe_step is not None:
                 # Clamp fused chunks so they end exactly on the next due
                 # observer check; cadence stays exact without sampling
                 # inside a chunk.
-                n_chunk = min(n_chunk, max(1, next_observe_step - k))
-            noise_dtype = y.real.dtype if hasattr(y, "real") else y.dtype
-            noise_shape = (n_chunk, n_traj, model.noise_dim)
-            raw_noise = buf_cache.get(noise_shape, noise_dtype)
-            try:
-                draw_standard_normal_into(be, rng, raw_noise)
-                dt_sqrt = be.asarray(dt**0.5, dtype=raw_noise.dtype)
-                raw_noise *= dt_sqrt
-                save_offsets_list: list[int] = []
-                target_step = next_save_step
-                while target_step <= k + n_chunk:
-                    if target_step > k:
-                        save_offsets_list.append(target_step - k)
-                    target_step += rs
-                save_offsets = tuple(save_offsets_list)
-                result = chunk_step(
-                    y,
-                    t,
-                    dt,
-                    model,
-                    raw_noise,
-                    be,
-                    n_steps=n_chunk,
-                    save_offsets=save_offsets,
-                    record_modes=record_modes,
-                )
-            finally:
-                buf_cache.put(raw_noise)
-            y = result.final_state
-            next_k = k + n_chunk
-            next_t = t0 + next_k * dt
-            if state_norm_limit is not None and (
-                next_k >= next_state_check_step or next_k >= steps
+                chunk = min(chunk, max(1, next_observe_step - advancer.k))
+        k0 = advancer.k
+        if use_adaptive:
+            y_prev = advancer.y
+            t_prev = advancer.t
+            assert setup.adaptive_noise is not None
+            y_next, t_next, next_dt, error = integrator.step_adaptive(
+                advancer.y,
+                advancer.t,
+                current_dt,
+                setup.adaptive_tol,
+                model,
+                setup.adaptive_noise,
+                be,
+                setup.adaptive_rng,
+            )
+            del error
+            advancer.y = y_next
+            advancer.t = float(t_next)
+            current_dt = float(next_dt)
+            advancer.k = k0 + 1
+            if setup.state_norm_limit is not None and (
+                advancer.k >= advancer.next_state_check_step or advancer.k >= steps
             ):
-                _check_state_norm(y, next_t, state_norm_limit)
-                next_state_check_step = (
-                    next_k // state_check_interval + 1
-                ) * state_check_interval
-            n_saved = len(save_offsets)
-            if n_saved:
-                end = keep_counter + n_saved
-                out[:, keep_counter:end, :] = result.saved_states
-                keep_counter = end
-                next_save_step += n_saved * rs
-                next_save_time = t0 + next_save_step * dt
-            k += n_chunk
-            t = t0 + k * dt
-        else:
-            k += 1
-            y_prev = y
-            t_prev = t
-
-            if use_adaptive:
-                assert noise_spec is not None
-                y_next, t_next, next_dt, error = integrator.step_adaptive(
-                    y, t, current_dt, tol, model, noise_spec, be, adaptive_rng
+                _check_state_norm(advancer.y, advancer.t, setup.state_norm_limit)
+                advancer.next_state_check_step = (
+                    advancer.k // setup.state_check_interval + 1
+                ) * setup.state_check_interval
+            # Under adaptive stepping the step grid is error-controlled rather
+            # than integer, so a due sample is interpolated at its physical time.
+            while filled < n_keep:
+                target_time = observation_t0 + filled * rs * dt
+                if advancer.t < target_time - 1e-12:
+                    break
+                y_interp = setup.buf_cache.get(
+                    (n_traj, model.n_modes), advancer.y.dtype
                 )
-                y = y_next
-                t = float(t_next)
-                current_dt = float(next_dt)
-            else:
-                assert rng is not None, "RNG not initialized"
-                noise_dtype = float
-                if hasattr(y, "real") and hasattr(y.real, "dtype"):
-                    noise_dtype = y.real.dtype
-                elif hasattr(y, "dtype"):
-                    noise_dtype = y.dtype
-
-                step_noise_shape = (n_traj, model.noise_dim)
-                raw_noise = buf_cache.get(step_noise_shape, noise_dtype)
                 try:
-                    draw_standard_normal_into(be, rng, raw_noise)
-                    dt_sqrt = current_dt**0.5
-                    if hasattr(raw_noise, "dtype"):
-                        dt_sqrt = be.asarray(dt_sqrt, dtype=raw_noise.dtype)
-
-                    raw_noise *= dt_sqrt
-                    dy = integrator.step(y, t, current_dt, model, raw_noise, be)
-                finally:
-                    buf_cache.put(raw_noise)
-                y = y + dy
-                t += current_dt
-
-            if state_norm_limit is not None and (
-                k >= next_state_check_step or k >= steps
-            ):
-                _check_state_norm(y, t, state_norm_limit)
-                next_state_check_step = (
-                    k // state_check_interval + 1
-                ) * state_check_interval
-
-            while t >= next_save_time - 1e-12 and keep_counter < n_keep:
-                y_interp = buf_cache.get((n_traj, model.n_modes), y.dtype)
-                try:
-                    if t > t_prev + 1e-12:
-                        frac = (next_save_time - t_prev) / (t - t_prev)
+                    if advancer.t > t_prev + 1e-12:
+                        frac = (target_time - t_prev) / (advancer.t - t_prev)
                         frac = max(0.0, min(1.0, frac))
-                        y_interp[...] = y_prev + (y - y_prev) * frac
+                        y_interp[...] = y_prev + (advancer.y - y_prev) * frac
                     else:
-                        y_interp[...] = y
-
-                    out[:, keep_counter, :] = y_interp[:, record_modes]
-                    keep_counter += 1
-                    next_save_step += rs
-                    next_save_time += save_dt
+                        y_interp[...] = advancer.y
+                    out[:, filled, :] = y_interp[:, record_modes]
+                    filled += 1
                 finally:
-                    buf_cache.put(y_interp)
+                    setup.buf_cache.put(y_interp)
+        else:
+            k1 = k0 + chunk
+            sampling: ChunkSampling = schedule.chunk_sampling(k0, k1)
+            samples = advancer.advance(chunk, sampling.offsets)
+            analysis_start, analysis_stop = sampling.analysis_range
+            if analysis_stop > analysis_start:
+                rows = _select_rows(
+                    samples, sampling.analysis_rows, analysis_start, analysis_stop
+                )
+                out[:, analysis_start:analysis_stop, :] = rows
+                filled = analysis_stop
+            if out_pub is not None and sampling.output_range is not None:
+                output_start, output_stop = sampling.output_range
+                if output_stop > output_start:
+                    rows = _select_rows(
+                        samples, sampling.output_rows, output_start, output_stop
+                    )
+                    out_pub[:, output_start:output_stop, :] = rows
+                    published_filled = output_stop
+
+        y = advancer.y
+        k = advancer.k
+        t = advancer.t
 
         # Online observers run on their due steps (including chunk
         # boundaries); actions are fail_job > stop_batch > record.
-        if (
-            observer_items
-            and next_observe_step is not None
-            and k >= next_observe_step
-        ):
+        if observer_items and next_observe_step is not None and k >= next_observe_step:
             stop_observer = _handle_observer_actions(observer_items, y, t, k)
             next_observe_step = min(
                 (k // interval + 1) * interval for interval in observer_intervals
@@ -564,13 +921,24 @@ def run_sde(
                     )
                 except Exception:
                     pass
-
-    if stop_observer is None and keep_counter != n_keep:
-        raise RuntimeError(
-            f"SDE observation saved {keep_counter} samples, expected {n_keep}"
+    if stop_observer is None and filled != n_keep:
+        raise RuntimeError(f"SDE observation saved {filled} samples, expected {n_keep}")
+    if stop_observer is not None and filled < n_keep:
+        out = out[:, :filled]
+    if out_pub is not None and published_out is not None:
+        if stop_observer is not None and published_filled < out_pub.shape[1]:
+            out_pub = out_pub[:, :published_filled]
+        published_out.update(
+            {
+                "data": out_pub,
+                "t0": observation_t0,
+                "dt": dt * int(schedule.output_stride or 1),
+                "mode_indices": [int(mode) for mode in record_modes],
+                "valid_length": np.full(
+                    (n_traj,), int(out_pub.shape[1]), dtype=np.int64
+                ),
+            }
         )
-    if stop_observer is not None and keep_counter < n_keep:
-        out = out[:, :keep_counter]
 
     meta: dict[str, Any] = {
         "mode_indices": list(record_modes),
@@ -580,18 +948,20 @@ def run_sde(
         "integration_t1": t_end,
         "warmup_steps": warmup_steps,
     }
+    if schedule.output_stride is not None and not publish_separately:
+        meta["published_from_record"] = True
     if stop_observer is not None:
         meta.update(
             {
                 "stopped_early": True,
                 "stop_reason": f"observer:{stop_observer}",
-                "effective_steps": k,
+                "effective_steps": advancer.k,
             }
         )
     if observer_items:
         observer_payloads: dict[str, Any] = {}
         for name, observer in observer_items:
-            observer.note_end_of_run(float(t), k)
+            observer.note_end_of_run(float(advancer.t), advancer.k)
             observer_payloads[name] = observer.finalize()
         meta["observers"] = observer_payloads
 
@@ -602,13 +972,314 @@ def run_sde(
         meta=meta,
     )
 
+
+@dataclass(frozen=True)
+class StreamedRun:
+    """Outcome of one time-streamed integration pass.
+
+    No trajectory record comes back: the samples of every chunk went to the
+    time consumers, which returned their own small products.
+    """
+
+    products: dict[str, list[dict[str, Any]]]
+    observer_payloads: dict[str, Any]
+    meta: dict[str, Any]
+    valid_samples: int
+    stopped_early: bool
+    effective_steps: int
+
+
+def run_sde_streamed(
+    engine: Any,
+    model: SDEModel,
+    ic,
+    time: dict,
+    n_traj: int,
+    *,
+    schedule: SamplingSchedule,
+    chunk_steps: int,
+    consumers: Any,
+    point_count: int = 1,
+    n_traj_per_point: int | None = None,
+    trajectory_start: int = 0,
+    cancellation: Any | None = None,
+    solver: Integrator | None = None,
+    backend: BackendBase | None = None,
+    seed: int | None = None,
+    master_seed: int | None = None,
+    per_traj_seeds: list[int] | None = None,
+    rng_stream: str = "per_trajectory",
+    _progress_hook: Callable[[int, int, float, int, int], None] | None = None,
+    progress_interval_seconds: float = 1.0,
+    ic_index: int = 0,
+    ic_total: int = 1,
+    warmup_min_steps: int = 0,
+    warmup_min_seconds: float = 0.0,
+    rng: Any | None = None,
+    rng_group_seeds: tuple[int, ...] | None = None,
+    rng_group_size: int | None = None,
+    rng_group_counts: tuple[int, ...] | None = None,
+    observers: dict[str, Any] | None = None,
+) -> StreamedRun:
+    """Run one pass and deliver the record to time consumers chunk by chunk.
+
+    The physical advancement, the RNG stream, the observer cadence and the
+    safety guards are identical to :func:`run_sde`; only the destination of the
+    samples differs. No whole-record buffer exists here: the working set is one
+    chunk of samples plus the bounded cross-chunk state of every consumer.
+
+    ``schedule`` fixes the analysis sampling grid and the chunk boundaries;
+    ``chunk_steps`` is the plan's integration-call budget. A non-fused
+    integrator collects the samples of a chunk in a bounded buffer before they
+    are delivered, so analysis granularity never changes the integration call
+    boundary and the observer cadence is not used as an analysis trigger.
+    """
+    del warmup_min_steps
+    setup = _prepare_run(
+        engine,
+        model,
+        ic,
+        time,
+        n_traj,
+        solver=solver,
+        backend=backend,
+        seed=seed,
+        master_seed=master_seed,
+        per_traj_seeds=per_traj_seeds,
+        rng_stream=rng_stream,
+        rng=rng,
+        rng_group_seeds=rng_group_seeds,
+        rng_group_size=rng_group_size,
+        rng_group_counts=rng_group_counts,
+        observers=observers,
+        chunk_limit=max(1, int(chunk_steps)),
+        chunked=True,
+    )
+    be = setup.be
+    dt = setup.dt
+    t0 = setup.t0
+    observation_t0 = setup.observation_t0
+    steps = setup.steps
+    warmup_steps = setup.warmup_steps
+    record_modes = setup.record_modes
+    observer_items = setup.observer_items
+    observer_intervals = setup.observer_intervals
+    next_observe_step = setup.next_observe_step
+    stop_observer = setup.stop_observer
+    config = setup.config
+    analysis_stride = int(schedule.analysis_stride)
+    sample_dt = dt * analysis_stride
+
+    point_count = max(1, int(point_count))
+    if n_traj_per_point is None:
+        if int(n_traj) % point_count:
+            raise ValueError(
+                f"{n_traj} trajectories do not divide into {point_count} scan points"
+            )
+        n_traj_per_point = int(n_traj) // point_count
+    n_traj_per_point = int(n_traj_per_point)
+    if n_traj_per_point * point_count != int(n_traj):
+        raise ValueError(
+            f"{point_count} scan points x {n_traj_per_point} trajectories do "
+            f"not match the fused ensemble of {n_traj}"
+        )
+    advancer = _FixedStepAdvancer(setup)
+    start_time = _time.monotonic()
+    next_report_time = start_time + max(0.1, float(progress_interval_seconds))
+    warmup_time_thr = max(0.0, float(warmup_min_seconds))
+    t_end = t0 + steps * dt
+    last_report_step = 0
+    last_report_time = None
+    s_ema = None
+    alpha = 0.2
+
+    valid_samples = 0
+    sequence = 0
+
+    def _deliver(
+        samples: Any,
+        *,
+        step_range: tuple[int, int],
+        sample_start: int,
+        sample_stop: int,
+        final: bool,
+    ) -> None:
+        nonlocal sequence
+        if sample_stop <= sample_start:
+            return
+        end = TimeChunkEnd(
+            final=final,
+            stopped_early=final and stop_observer is not None,
+            stop_reason=None if stop_observer is None else f"observer:{stop_observer}",
+            steps_completed=int(advancer.k),
+            total_steps=int(steps),
+            valid_samples=int(sample_stop),
+        )
+        # The fused trajectory array is point-major: every scan point of the
+        # tile owns a contiguous block of rows, so each point consumes its own
+        # view and its own state. ``point_index`` is the tile-local row here
+        # and ``trajectory_start`` the global trajectory id this batch starts
+        # at within every point; the scheduler maps the row to the absolute
+        # scan point before a consumer sees it.
+        for point in range(point_count):
+            first = point * n_traj_per_point
+            view = samples[first : first + n_traj_per_point]
+            chunk = TimeChunk(
+                samples=view,
+                modes=record_modes,
+                sample_start=int(sample_start),
+                sample_stop=int(sample_stop),
+                t0=t0 + (warmup_steps + int(sample_start) * analysis_stride) * dt,
+                dt=sample_dt,
+                valid_length=int(sample_stop - sample_start),
+                end=end,
+                sequence=sequence,
+                point_index=point,
+                trajectory_start=int(trajectory_start),
+                step_range=step_range,
+            )
+            consumers.consume(chunk)
+        sequence += 1
+
+    # The initial state is observation sample x[0] when the run has no
+    # warm-up; with a warm-up the first observation sample is reached by
+    # integrating to W.
+    if cancellation is not None:
+        cancellation.raise_if_cancelled()
+    if warmup_steps == 0:
+        initial = advancer.y[:, None, :][:, :, list(record_modes)]
+        _deliver(
+            initial,
+            step_range=(0, 0),
+            sample_start=0,
+            sample_stop=1,
+            final=steps == 0,
+        )
+        valid_samples = 1
+
+    while advancer.k < steps and stop_observer is None:
+        if cancellation is not None:
+            # A safe boundary is every chunk, whether or not the chunk carries
+            # a sample: an observer-only or warm-up-heavy stream must stay
+            # cancellable where no consumer is ever called.
+            cancellation.raise_if_cancelled()
+        k0 = advancer.k
+        chunk = min(setup.chunk_limit, steps - k0)
+        if next_observe_step is not None:
+            chunk = min(chunk, max(1, next_observe_step - k0))
+        k1 = k0 + chunk
+        sampling = schedule.chunk_sampling(k0, k1)
+        samples = advancer.advance(chunk, sampling.offsets)
+        analysis_start, analysis_stop = sampling.analysis_range
+        stopped = False
+        if (
+            observer_items
+            and next_observe_step is not None
+            and advancer.k >= next_observe_step
+        ):
+            stop_observer = _handle_observer_actions(
+                observer_items, advancer.y, advancer.t, advancer.k
+            )
+            next_observe_step = min(
+                (advancer.k // interval + 1) * interval
+                for interval in observer_intervals
+            )
+            stopped = stop_observer is not None
+        final = stopped or advancer.k >= steps
+        rows = _select_rows(
+            samples, sampling.analysis_rows, analysis_start, analysis_stop
+        )
+        _deliver(
+            rows,
+            step_range=(k0, k1),
+            sample_start=analysis_start,
+            sample_stop=analysis_stop,
+            final=final,
+        )
+        valid_samples = max(valid_samples, int(analysis_stop))
+
+        if _progress_hook is not None:
+            now = _time.monotonic()
+            if now >= next_report_time:
+                progress = (advancer.t - t0) / (t_end - t0)
+                progress = max(0.0, min(1.0, progress))
+                k = advancer.k
+                steps_delta = k - last_report_step
+                if steps_delta > 0:
+                    dt_wall = now - (
+                        last_report_time if last_report_time else start_time
+                    )
+                    s_inst = dt_wall / steps_delta
+                    s_ema = (
+                        s_inst
+                        if s_ema is None
+                        else alpha * s_inst + (1.0 - alpha) * s_ema
+                    )
+                last_report_step = k
+                last_report_time = now
+                next_report_time = now + max(0.1, float(progress_interval_seconds))
+                elapsed = now - start_time
+                eta = float("nan")
+                progress = float(progress)
+                if progress > 0 and elapsed >= warmup_time_thr:
+                    eta = elapsed / progress * (1 - progress)
+                try:
+                    _progress_hook(
+                        int(progress * steps), steps, eta, ic_index, ic_total
+                    )
+                except Exception:
+                    pass
+
+    end = TimeChunkEnd(
+        final=True,
+        stopped_early=stop_observer is not None,
+        stop_reason=None if stop_observer is None else f"observer:{stop_observer}",
+        steps_completed=int(advancer.k),
+        total_steps=int(steps),
+        valid_samples=int(valid_samples),
+    )
+    products = consumers.finalize(end)
+
+    meta: dict[str, Any] = {
+        "mode_indices": list(record_modes),
+        "analysis_stride": analysis_stride,
+        "integration_t0": t0,
+        "observation_t0": observation_t0,
+        "integration_t1": t_end,
+        "warmup_steps": warmup_steps,
+        "time_chunk_steps": int(setup.chunk_limit),
+        "time_chunk_count": int(sequence),
+        "sample_dt": sample_dt,
+    }
+    if stop_observer is not None:
+        meta.update(
+            {
+                "stopped_early": True,
+                "stop_reason": f"observer:{stop_observer}",
+                "effective_steps": advancer.k,
+            }
+        )
+    observer_payloads: dict[str, Any] = {}
+    if observer_items:
+        for name, observer in observer_items:
+            observer.note_end_of_run(float(advancer.t), advancer.k)
+            observer_payloads[name] = observer.finalize()
+    del be, config
+    return StreamedRun(
+        products=products,
+        observer_payloads=observer_payloads,
+        meta=meta,
+        valid_samples=int(valid_samples),
+        stopped_early=stop_observer is not None,
+        effective_steps=int(advancer.k),
+    )
+
+
 def _check_state_norm(y: Any, t: float, limit: float) -> None:
     """Fail before downstream analysis when a trajectory has escaped."""
     xp = get_xp(y)
     squared_norm = xp.sum(xp.abs(y) ** 2, axis=-1)
-    max_norm = float(
-        np.asarray(convert_to_numpy(xp.sqrt(xp.max(squared_norm)))).item()
-    )
+    max_norm = float(np.asarray(convert_to_numpy(xp.sqrt(xp.max(squared_norm)))).item())
     if not np.isfinite(max_norm) or max_norm > limit:
         raise TrajectoryDivergenceError(
             "SDE trajectory escaped the configured state bound at "
@@ -682,6 +1353,9 @@ class SimulatedRun:
     trajectory: TrajectorySet
     meta: dict[str, Any]
     observer_payloads: dict[str, Any]
+    #: Output-grid trajectory, present only when the published trajectory
+    #: samples a grid the analysis record cannot be resampled onto.
+    published: TrajectorySet | None = None
 
 
 def run_simulate(
@@ -772,7 +1446,10 @@ def run_simulate(
 
         progress_hook = _sde_cb
 
-    traj_set: TrajectorySet = run_sde(engine,
+    output = getattr(engine.config, "trajectory_output", None)
+    published_out: dict[str, Any] | None = {} if output is not None else None
+    traj_set: TrajectorySet = run_sde(
+        engine,
         model=model,
         ic=ic,
         time=time_cfg,
@@ -784,7 +1461,20 @@ def run_simulate(
         rng_group_size=rng_group_size,
         rng_group_counts=rng_group_counts,
         observers=observers,
+        output_stride=None if output is None else int(output.stride),
+        published_out=published_out,
     )
+    published: TrajectorySet | None = None
+    if published_out:
+        published = TrajectorySet(
+            data=published_out["data"],
+            t0=float(published_out["t0"]),
+            dt=float(published_out["dt"]),
+            meta={
+                "mode_indices": list(published_out["mode_indices"]),
+                "valid_length": published_out["valid_length"],
+            },
+        )
     # Lift observer payloads out of the trajectory metadata immediately so
     # they ride along independently of trajectory retention choices in the
     # typed product layer. They intentionally do not participate in the
@@ -802,9 +1492,7 @@ def run_simulate(
         group_size = int(engine.config.n_traj) // n_scan
         observer_instances = observers or engine._normalised_observers()
         observer_results = {
-            name: observer_instances[name].split_payload(
-                payload, [group_size] * n_scan
-            )
+            name: observer_instances[name].split_payload(payload, [group_size] * n_scan)
             for name, payload in observer_results.items()
         }
     if reporter is not None:
@@ -814,9 +1502,7 @@ def run_simulate(
             unit="trajectory-step",
             stage="sampling",
             message=(
-                f"{progress_label} complete"
-                if progress_label
-                else "Sampling complete"
+                f"{progress_label} complete" if progress_label else "Sampling complete"
             ),
         )
 
@@ -835,4 +1521,5 @@ def run_simulate(
         trajectory=traj_set,
         meta=meta,
         observer_payloads=observer_results,
+        published=published,
     )

@@ -11,6 +11,7 @@ Public API
 ``NumpyBackend`` : Full backend implementation using NumPy arrays
 """
 
+import pickle
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -22,6 +23,7 @@ from qphase.backend.rng_state import (
     RNG_STATE_FORMAT,
     RNG_STATE_VERSION,
     RngCapabilities,
+    RngHandleFootprint,
     RngRecoverability,
     RngState,
     RngStateIncompatibleError,
@@ -36,6 +38,23 @@ __all__ = [
 
 #: Bit generator behind ``np.random.default_rng(seed)``.
 _DEFAULT_BIT_GENERATOR: str = np.random.PCG64.__name__.lower()
+
+#: One live NumPy generator handle: the boxed PCG64 state dictionary plus its
+#: buffered 32-bit word. Measured on this build (126 B pickled) and rounded up.
+_NUMPY_HANDLE_BYTES: int = 256
+
+
+def _measured_generator_state_bytes(rng: Any | None) -> int:
+    """Return the serialized bit-generator state size of a live handle."""
+    if rng is None:
+        return 0
+    state = getattr(getattr(rng, "bit_generator", None), "state", None)
+    if not isinstance(state, dict):
+        return 0
+    try:
+        return len(pickle.dumps(state))
+    except Exception:
+        return 0
 
 
 def _numpy_algorithm(rng: np.random.Generator) -> str:
@@ -141,6 +160,25 @@ class NumpyBackend(Backend):
             notes=(
                 "Generator.bit_generator.state is a plain dictionary holding the "
                 "full bit-generator position, including the buffered 32-bit word"
+            ),
+        )
+
+    def rng_handle_footprint(self, rng: Any | None = None) -> RngHandleFootprint:
+        """Declare the host bytes one live NumPy generator handle occupies.
+
+        ``np.random.default_rng`` returns a ``Generator`` plus a PCG64 bit
+        generator whose state dictionary pickles to 126 bytes on this build
+        (two 128-bit integers, the buffered 32-bit word and the dictionary
+        overhead). The declaration rounds that up; the live handle is measured
+        when one is supplied.
+        """
+        measured = _measured_generator_state_bytes(rng)
+        return RngHandleFootprint(
+            host_bytes=max(_NUMPY_HANDLE_BYTES, measured),
+            measured=measured > 0,
+            note=(
+                "numpy.random.Generator(PCG64): bit-generator state dictionary "
+                f"(measured pickle {measured or 126} B), no device state"
             ),
         )
 

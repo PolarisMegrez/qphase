@@ -13,7 +13,10 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from qphase.backend.rng_state import rng_handle_footprint
 from qphase.data import DataKind
+
+from qphase_sde.contracts.streaming import observer_streaming_declarations
 
 from ..contracts.quantities import SDEQuantity
 from .budget import MemoryEntry, build_memory_budget, chunk_working_entries
@@ -146,9 +149,7 @@ def build_execution_plan(
     output = config.trajectory_output
     trajectory_stride = None if output is None else int(output.stride)
     trajectory_samples = (
-        None
-        if trajectory_stride is None
-        else time_grid.sample_count(trajectory_stride)
+        None if trajectory_stride is None else time_grid.sample_count(trajectory_stride)
     )
     if output is not None:
         # Column selection is configuration validation: a published trajectory
@@ -195,7 +196,30 @@ def build_execution_plan(
         and supports_adaptive()
     )
 
+    if (
+        adaptive_active
+        and output is not None
+        and trajectory_stride is not None
+        and trajectory_stride % analysis_stride
+    ):
+        # Under adaptive stepping the saved samples are interpolated onto the
+        # analysis sample times; an output grid that the analysis record cannot
+        # be resampled onto would need its own interpolated record, which this
+        # build does not produce. Refuse before anything is allocated or drawn.
+        raise SDEMemoryPlanningError(
+            f"adaptive stepping interpolates the recorded samples onto the "
+            f"analysis grid (stride {analysis_stride}); trajectory_output.stride="
+            f"{trajectory_stride} is not a multiple of it, so the published "
+            "trajectory cannot be derived from the record. Set "
+            "trajectory_output.stride to a multiple of analysis_stride, align "
+            "the two grids, or disable adaptive stepping."
+        )
+
     backend_name = _backend_name(backend)
+    # What one live generator handle costs is the backend's own declaration:
+    # a host generator is a few hundred bytes of boxed state, a device
+    # generator keeps its whole cuRAND state in device memory.
+    rng_footprint = rng_handle_footprint(backend)
     analysis_enabled = bool(analysers)
     # ``trajectory_output`` is the single switch that publishes trajectories.
     should_keep = output is not None
@@ -207,6 +231,7 @@ def build_execution_plan(
         )
 
     # -- time dimension ------------------------------------------------------
+    observer_declarations = observer_streaming_declarations(observers)
     scope = (
         typed_time_scope(
             product_graph,
@@ -214,6 +239,7 @@ def build_execution_plan(
             analysis_stride=analysis_stride,
             sample_dt=float(config.dt) * analysis_stride,
             observers_present=bool(observers),
+            observers=observers,
             job=job,
         )
         if product_graph is not None
@@ -239,6 +265,7 @@ def build_execution_plan(
         writer_available=writer_available,
         writer_provider=writer_provider,
         writer_reason=writer_reason,
+        observer_declarations=observer_declarations,
         job=job,
     )
     streamed = time_plan.streaming
@@ -275,6 +302,22 @@ def build_execution_plan(
         complex_itemsize,
         label="materialized trajectory",
     )
+    if (
+        not streamed
+        and trajectory_stride is not None
+        and trajectory_samples is not None
+        and trajectory_stride % analysis_stride
+    ):
+        # The published trajectory samples a grid the analysis record cannot be
+        # resampled onto, so one integrator call fills a second record of its
+        # own. Both records are alive at once.
+        materialized_per_point += _checked_product(
+            n_traj,
+            int(trajectory_samples),
+            n_record_modes,
+            complex_itemsize,
+            label="published trajectory record",
+        )
     trajectory_analysers = _trajectory_analysers(analysers)
     batch_local: frozenset[str] = frozenset()
     batch_frontier: frozenset[str] = frozenset()
@@ -282,23 +325,15 @@ def build_execution_plan(
         batch_local, batch_frontier = typed_batch_scope(
             product_graph, analysers, validate=False
         )
-    time_node_labels = (
-        frozenset(
-            node_id.removeprefix("analyser.") for node_id in scope.time_nodes
-        )
-        if scope is not None
-        else frozenset()
-    )
     if product_graph is not None:
         if streamed:
-            # A time-streaming node declares its bounded state; the analyser
-            # workspace estimate covers the nodes that run on complete
-            # products (trajectory and scan phases).
-            workspace_analysers = {
-                name: analyser
-                for name, analyser in analysers.items()
-                if name not in time_node_labels
-            }
+            # A time-streaming node declares the bounded state of its chunk
+            # consumer (working entries below); its analyser estimate still
+            # covers what outlives the chunks - the per-trajectory payload a
+            # reducer retains across batches and the finalize/jackknife
+            # workspace. Excluding it would drop that retained host memory from
+            # both the decision and the report.
+            workspace_analysers = dict(analysers)
         elif batch_local:
             workspace_analysers = {
                 node_id.removeprefix("analyser."): analysers[
@@ -353,6 +388,17 @@ def build_execution_plan(
             time_chunk_steps=(time_chunk_steps if streamed else chunk_steps),
             record_samples=record_samples,
             n_record_modes=n_record_modes,
+            n_model_modes=int(model.n_modes),
+            published_samples=(
+                int(trajectory_samples)
+                if (
+                    not streamed
+                    and trajectory_stride is not None
+                    and trajectory_samples is not None
+                    and trajectory_stride % analysis_stride
+                )
+                else 0
+            ),
             noise_dim=int(model.noise_dim),
             complex_itemsize=complex_itemsize,
             real_itemsize=real_itemsize,
@@ -377,6 +423,9 @@ def build_execution_plan(
             state_bytes_per_point=(
                 0 if scope is None or not streamed else scope.state_bytes_per_point
             ),
+            rng_handle_host_bytes=rng_footprint.host_bytes,
+            rng_handle_device_bytes=rng_footprint.device_bytes,
+            rng_handle_note=rng_footprint.note,
         )
         working_cache[batch_size] = entries
         return entries
@@ -523,9 +572,7 @@ def build_execution_plan(
     retained_device_per_point = batch_workspace.retained_device_bytes
     retained_host_per_point = batch_workspace.retained_host_bytes
     working_device_per_point, working_host_per_point = working_for(trajectory_batch)
-    analyzer_device_per_point = (
-        batch_workspace.device_bytes + retained_device_per_point
-    )
+    analyzer_device_per_point = batch_workspace.device_bytes + retained_device_per_point
     analyzer_host_per_point = batch_workspace.host_bytes + retained_host_per_point
     device_per_point = analyzer_device_per_point + working_device_per_point
     host_per_point = analyzer_host_per_point + working_host_per_point
@@ -737,9 +784,7 @@ def build_execution_plan(
         trajectory_bytes_per_point=trajectory_per_point,
         state_bytes_per_point=state_per_point,
         noise_workspace_bytes_per_point=noise_per_point,
-        analyzer_workspace_bytes=(
-            analyzer_device_per_point + analyzer_host_per_point
-        )
+        analyzer_workspace_bytes=(analyzer_device_per_point + analyzer_host_per_point)
         * tile_size,
         analyzer_device_workspace_bytes=analyzer_device_per_point * tile_size,
         analyzer_host_workspace_bytes=analyzer_host_per_point * tile_size,
@@ -806,9 +851,7 @@ def build_execution_plan(
         trajectory_samples=trajectory_samples,
         time_streaming_requested=time_plan.requested,
         time_streaming_resolved=time_plan.strategy,
-        streaming_blockers=tuple(
-            blocker.describe() for blocker in time_plan.blockers
-        ),
+        streaming_blockers=tuple(blocker.describe() for blocker in time_plan.blockers),
     )
 
 
@@ -984,9 +1027,10 @@ def typed_batch_scope(
     for node in graph.topological_order():
         label = node.node_id.removeprefix("analyser.")
         analyser = analysers.get(label)
-        if analyser is None or not _analyzer_capabilities(
-            analyser
-        ).supports_trajectory_batching:
+        if (
+            analyser is None
+            or not _analyzer_capabilities(analyser).supports_trajectory_batching
+        ):
             continue
         if external_by_node[node.node_id] - {"trajectories"}:
             continue

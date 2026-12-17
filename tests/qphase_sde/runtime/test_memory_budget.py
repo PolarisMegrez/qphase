@@ -29,6 +29,8 @@ from qphase_sde.contracts.analyser import (
 from qphase_sde.engine import EngineConfig
 from qphase_sde.planning import SDEMemoryPlanningError, build_execution_plan
 
+from ..conftest import StubTimeConsumer
+
 MIB = 1024**2
 GIB = 1024**3
 
@@ -67,6 +69,11 @@ class _TimeAnalyser:
     def workspace(self, request):
         del request
         return AnalyserWorkspaceEstimate()
+
+    def time_consumer(self):
+        if self.declaration is None:
+            return None
+        return StubTimeConsumer(self.declaration)
 
     def reducer(self):
         return object() if self.reducer_enabled else None
@@ -292,16 +299,18 @@ def test_stages_report_simultaneous_liveness_not_a_sum():
     assert budget.device_peak_bytes < sum(stage.device_bytes for stage in budget.stages)
 
 
-def test_cache_pool_is_a_separate_column():
+def test_budget_headroom_is_a_separate_column():
     plan = _hand_plan()
     budget = plan.budget
     assert budget is not None
     assert budget.device_budget_bytes == 60 * GIB
-    assert budget.device_cache_pool_bytes == (
+    # Planning arithmetic, not a measured allocator pool: the unassigned part
+    # of the configured budget next to the peak the planner decided with.
+    assert budget.device_budget_headroom_bytes == (
         budget.device_budget_bytes - budget.device_peak_bytes
     )
-    assert budget.device_cache_pool_bytes > 0
-    # The pool is headroom, not a live object: it never enters a stage.
+    assert budget.device_budget_headroom_bytes > 0
+    # Headroom is not a live object: it never enters a stage.
     assert all(
         budget.device_peak_bytes
         >= sum(
@@ -419,7 +428,7 @@ def test_materialized_budget_decomposes_the_decided_peak_exactly():
     # The materialized path does not itemize chunk-analysis state: the
     # analyser workspace estimate owns those temporaries.
     assert "chunk_analysis.real_channels" not in entries
-    assert budget.host_cache_pool_bytes == (
+    assert budget.host_budget_headroom_bytes == (
         budget.host_budget_bytes - budget.host_peak_bytes
     )
 
@@ -515,3 +524,299 @@ def test_streaming_budget_scales_with_the_chunk_not_the_record():
     assert long.budget.device_peak_bytes == short.budget.device_peak_bytes
     assert long.budget.materialized_record_bytes == 128 * (10 * STEP_COUNT + 1) * 3 * 16
     assert short.budget.materialized_record_bytes == 128 * (STEP_COUNT + 1) * 3 * 16
+
+
+# ---------------------------------------------------------------------------
+# B2 / B3 / B4 / C1: what the budget bills and what it reports
+# ---------------------------------------------------------------------------
+
+
+class _WideModel:
+    """A hundred-mode model."""
+
+    name = "wide_model"
+    n_modes = 100
+    noise_dim = 6
+    params: dict = {}
+
+
+def _wide_plan(*, n_traj=8, record_modes=None, analysis_stride=1, output=None, **kw):
+    config = EngineConfig(
+        t0=0.0,
+        t1=0.2,
+        dt=0.01,
+        n_traj=n_traj,
+        seed=3,
+        rng_group_size=n_traj,
+        analysis_stride=analysis_stride,
+        trajectory_output=output,
+        trajectory_batching="off",
+        time_streaming=kw.pop("streaming", "off"),
+        record_modes=record_modes,
+    )
+    return build_execution_plan(
+        config=config,
+        grid=None,
+        model=_WideModel(),
+        backend=NumpyBackend(),
+        integrator=SimpleNamespace(config=SimpleNamespace(chunk_steps=1)),
+        analysers=_undeclared(),
+        resources=SimpleNamespace(memory_limit_mib=kw.pop("memory_mib", 4096)),
+        product_graph=_chain_graph(),
+        job="wide",
+    )
+
+
+def test_a_hundred_mode_model_billed_for_the_whole_state_and_one_column():
+    """B2: reading one mode of a 100-mode model still bills a 100-mode state."""
+    plan = _wide_plan(record_modes=[0], n_traj=8)
+    assert plan.budget is not None
+    entries = {
+        entry.item: entry for entry in plan.budget.stage("chunk_analysis").entries
+    }
+    complex_bytes = 16
+    # The integrator state is the *model* dimension, not the recorded columns.
+    assert (
+        entries["integration.state_current_next"].host_bytes
+        == 2 * 8 * 100 * complex_bytes
+    )
+    assert entries["integration.step_workspace"].host_bytes == 8 * 100 * complex_bytes
+    # The record really does carry one column of the flow.
+    assert entries["input_history.record"].host_bytes == 8 * 21 * 1 * complex_bytes
+    assert plan.memory.trajectory_bytes_per_point == 8 * 21 * 1 * complex_bytes
+
+
+def test_an_independent_output_grid_pays_for_its_own_record():
+    """B2: analysis stride 100 with output stride 1 keeps two records."""
+    plan = _wide_plan(
+        record_modes=[0],
+        n_traj=8,
+        analysis_stride=100,
+        output={"stride": 1},
+        streaming="off",
+    )
+    assert plan.budget is not None
+    entries = {
+        entry.item: entry for entry in plan.budget.stage("chunk_analysis").entries
+    }
+    # 20 steps, stride 100: the analysis record holds floor(20/100)+1 = 1
+    # sample; the published record holds every step -> 21 samples. One call
+    # serves both, but the two records are alive at the same time.
+    assert entries["input_history.record"].host_bytes == 8 * 1 * 1 * 16
+    assert entries["input_history.published_record"].host_bytes == 8 * 21 * 1 * 16
+    assert (
+        entries["input_history.record"].host_bytes
+        + entries["input_history.published_record"].host_bytes
+        < 8 * 21 * 100 * 16  # still far below a 100-mode full record
+    )
+
+
+def test_a_tight_budget_refuses_the_independent_output_grid():
+    """B2: the second record is charged, so a tight budget really refuses."""
+    fits = _wide_plan(
+        record_modes=[0],
+        n_traj=8,
+        analysis_stride=100,
+        output={"stride": 1},
+        memory_mib=2,
+    )
+    assert fits.budget is not None
+    assert fits.budget.to_dict()["host_reserve_bytes"] > 0
+    assert fits.budget.host_peak_bytes > fits.budget.to_dict()["host_reserve_bytes"]
+    with pytest.raises(SDEMemoryPlanningError):
+        _wide_plan(
+            record_modes=[0],
+            n_traj=256,
+            analysis_stride=100,
+            output={"stride": 1},
+            memory_mib=2,
+        )
+
+
+class _DeviceBackend:
+    """A device backend that declares where its generator state lives."""
+
+    config = SimpleNamespace(float_dtype="float64")
+
+    def backend_name(self):
+        return "cupy"
+
+    def rng_handle_footprint(self, rng=None):
+        del rng
+        from qphase.backend.rng_state import RngHandleFootprint
+
+        return RngHandleFootprint(device_bytes=2 * MIB, note="declared device state")
+
+
+class _UndeclaredDeviceBackend:
+    """A device backend that declares nothing: billed at both locations."""
+
+    config = SimpleNamespace(float_dtype="float64")
+
+    def backend_name(self):
+        return "cupy"
+
+
+def test_the_rng_handle_bill_follows_the_backend_and_the_group_count():
+    """B3: a device handle is not a few hundred bytes, and groups add up."""
+
+    def rng_entry(plan):
+        assert plan.budget is not None
+        entries = {e.item: e for e in plan.budget.stage("chunk_analysis").entries}
+        return entries["rng.generator_state"]
+
+    def config(group_size):
+        return EngineConfig(
+            t0=0.0,
+            t1=1.0,
+            dt=0.01,
+            n_traj=16,
+            seed=3,
+            rng_group_size=group_size,
+            time_streaming="required",
+            trajectory_batching="off",
+            trajectory_output=None,
+        )
+
+    host_plan = _plan(
+        config=config(16),
+        analysers=_declared(real_channels=2),
+        backend=NumpyBackend(),
+        device_memory=(80 * GIB, 80 * GIB),
+        memory_mib=16384,
+    )
+    host_entry = rng_entry(host_plan)
+    # One logical group of a NumPy job: a boxed PCG64 state on the host.
+    assert host_entry.device_bytes == 0
+    assert 0 < host_entry.host_bytes <= 4096
+
+    device_plan = _plan(
+        config=config(16),
+        analysers=_declared(real_channels=2),
+        backend=_DeviceBackend(),
+        device_memory=(80 * GIB, 80 * GIB),
+        memory_mib=16384,
+    )
+    device_entry = rng_entry(device_plan)
+    # The same ensemble on a device backend: the handle lives on the device and
+    # costs the backend's own declaration, not a host-sized constant.
+    assert device_entry.host_bytes == 0
+    assert device_entry.device_bytes >= 2 * MIB
+    assert device_entry.device_bytes > 1000 * host_entry.host_bytes
+
+    # More logical groups -> proportionally more live handles.
+    many = _plan(
+        config=config(4),
+        analysers=_declared(real_channels=2),
+        backend=_DeviceBackend(),
+        device_memory=(80 * GIB, 80 * GIB),
+        memory_mib=16384,
+    )
+    assert rng_entry(many).device_bytes == 4 * device_entry.device_bytes
+
+    # A backend that declares nothing is billed conservatively at both
+    # locations, so an unknown backend can never be under-counted.
+    unknown = _plan(
+        config=config(16),
+        analysers=_declared(real_channels=2),
+        backend=_UndeclaredDeviceBackend(),
+        device_memory=(80 * GIB, 80 * GIB),
+        memory_mib=16384,
+    )
+    unknown_entry = rng_entry(unknown)
+    assert unknown_entry.device_bytes >= 2 * MIB
+    assert unknown_entry.host_bytes >= 2 * MIB
+    assert "declares no RNG handle footprint" in unknown_entry.note
+
+
+class _RetainingAnalyser(_TimeAnalyser):
+    """A time-reduction analyser that declares its per-trajectory payload."""
+
+    def workspace(self, request):
+        return AnalyserWorkspaceEstimate(
+            host_bytes=1024,
+            retained_host_bytes=int(request.total_n_traj or request.n_traj)
+            * 4
+            * request.real_itemsize,
+        )
+
+
+def test_the_retained_per_batch_product_is_billed_and_grows():
+    """B4: a fixed batch keeps more product as the ensemble grows."""
+
+    def retained(n_traj, memory_mib=16384):
+        declaration = TimeStreamingDeclaration(real_channels=2)
+        analysers = {
+            "transform": _RetainingAnalyser(declaration=declaration),
+            "statistics": _RetainingAnalyser(declaration=declaration, reducer=True),
+        }
+        return _plan(
+            config=EngineConfig(
+                t0=0.0,
+                t1=0.2,
+                dt=0.01,
+                n_traj=n_traj,
+                seed=3,
+                rng_group_size=4,
+                time_streaming="required",
+                trajectory_batching="required",
+                trajectory_batch_size=4,
+                trajectory_output=None,
+            ),
+            analysers=analysers,
+            backend=NumpyBackend(),
+            device_memory=(80 * GIB, 80 * GIB),
+            memory_mib=memory_mib,
+        )
+
+    small = retained(8)
+    large = retained(64)
+    for plan, n_traj in ((small, 8), (large, 64)):
+        assert plan.budget is not None
+        # Both declared time nodes contribute their retained payload, priced by
+        # the whole ensemble and not by the batch.
+        retained_bytes = sum(
+            entry.host_bytes
+            for stage in plan.budget.stages
+            for entry in stage.entries
+            if entry.item == "analysis.analyser_workspace"
+        )
+        assert retained_bytes > 2 * n_traj * 4 * 8
+
+    assert large.budget.host_peak_bytes > small.budget.host_peak_bytes
+
+    # The retained amount is part of the decision, so a fixed batch with a
+    # larger ensemble can exceed the host budget and be refused.
+    with pytest.raises(SDEMemoryPlanningError):
+        retained(4096, memory_mib=2)
+
+
+def test_reserve_is_reported_once_and_matches_the_decision():
+    """C1: the reserve appears in every stage but is counted once."""
+    plan = _hand_plan()
+    budget = plan.budget
+    assert budget is not None
+    report = budget.to_dict()
+    reserve = budget.entry("reserve")
+    in_stages = [
+        stage.name
+        for stage in budget.stages
+        if any(entry.item == "reserve" for entry in stage.entries)
+    ]
+    assert len(in_stages) == len(budget.stages) >= 3
+    assert report["device_reserve_bytes"] == reserve.device_bytes
+    assert report["host_reserve_bytes"] == reserve.host_bytes
+    # The reserve the report shows is the reserve the decision used.
+    assert report["device_reserve_bytes"] == plan.memory.reserve_bytes
+    assert report["host_reserve_bytes"] == plan.memory.host_reserve_bytes
+    # And the JSON peak numbers are the numbers the plan decided with.
+    assert report["device_peak_bytes"] == plan.memory.estimated_device_peak_bytes
+    assert report["host_peak_bytes"] == plan.memory.estimated_host_peak_bytes
+    assert report["device_peak_bytes"] == budget.device_peak_bytes
+    assert report["host_peak_bytes"] == budget.host_peak_bytes
+    # Every stage holds the reserve once, so a per-stage sum is never doubled.
+    for stage in budget.stages:
+        total = sum(
+            entry.device_bytes for entry in stage.entries if entry.source == "reserve"
+        )
+        assert total == reserve.device_bytes

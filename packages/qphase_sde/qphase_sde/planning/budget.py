@@ -39,9 +39,11 @@ STATISTICS = "statistics"
 PRODUCTS = "products"
 RESERVE = "reserve"
 
-#: Bytes reserved per live generator handle: a NumPy PCG64 bit-generator state
-#: is a small dictionary of ints and one buffered 32-bit word.
-_GENERATOR_STATE_BYTES = 256
+#: Multiplier applied on top of a backend's declared RNG handle footprint. The
+#: declaration is the backend's own measurement or bound
+#: (:meth:`qphase.backend.rng_state.rng_handle_footprint`); the factor covers
+#: allocator granularity and driver-side bookkeeping around one generator.
+_RNG_HANDLE_SAFETY_FACTOR = 2
 
 
 @dataclass(frozen=True)
@@ -93,9 +95,12 @@ class MemoryBudget:
 
     ``device_peak_bytes``/``host_peak_bytes`` are the largest simultaneously
     live sums over the stages and equal the peak the planner decided with. The
-    cache-pool columns are the part of the configured budget that stays
-    unassigned (memory pool, JIT, framework, fragmentation); they are reported
-    next to the tables and never added to them.
+    ``*_budget_headroom_bytes`` columns are planning arithmetic — the part of
+    the configured budget that stays unassigned to any planned object (pool,
+    JIT, framework, fragmentation). They are **not** a measurement of a cache
+    pool: what an allocator really holds is only known from a real run (the
+    CuPy measurement in the M3b evidence); they are reported next to the tables
+    and never added to them.
     """
 
     backend: str
@@ -105,8 +110,8 @@ class MemoryBudget:
     peak_stage: str
     device_budget_bytes: int | None
     host_budget_bytes: int | None
-    device_cache_pool_bytes: int | None
-    host_cache_pool_bytes: int | None
+    device_budget_headroom_bytes: int | None
+    host_budget_headroom_bytes: int | None
     bounded_working_bytes: int
     materialized_record_bytes: int
     materialized_scan_bytes: int
@@ -121,8 +126,8 @@ class MemoryBudget:
             "peak_stage": self.peak_stage,
             "device_budget_bytes": self.device_budget_bytes,
             "host_budget_bytes": self.host_budget_bytes,
-            "device_cache_pool_bytes": self.device_cache_pool_bytes,
-            "host_cache_pool_bytes": self.host_cache_pool_bytes,
+            "device_budget_headroom_bytes": self.device_budget_headroom_bytes,
+            "host_budget_headroom_bytes": self.host_budget_headroom_bytes,
             "device_reserve_bytes": self._reserve("device"),
             "host_reserve_bytes": self._reserve("host"),
             "bounded_working_bytes": self.bounded_working_bytes,
@@ -133,11 +138,24 @@ class MemoryBudget:
         }
 
     def _reserve(self, location: str) -> int:
+        """Return the configured reserve at one location, counted once.
+
+        The reserve is one budget of bytes, not one per stage: the same
+        ``reserve`` entry is repeated in every stage it is live in, so summing
+        over the stages would report it three or four times. Each distinct
+        memory location (entry identity) is reported exactly once, and the
+        number equals the reserve the planner decided with.
+        """
+        seen: set[tuple[str, str]] = set()
         total = 0
         for stage in self.stages:
             for entry in stage.entries:
                 if entry.source != RESERVE:
                     continue
+                identity = (entry.source, entry.item)
+                if identity in seen:
+                    continue
+                seen.add(identity)
                 total += (
                     entry.device_bytes if location == "device" else entry.host_bytes
                 )
@@ -171,6 +189,8 @@ def chunk_working_entries(
     real_itemsize: int,
     group_size: int,
     streamed: bool,
+    n_model_modes: int = 0,
+    published_samples: int = 0,
     history_samples: int = 0,
     chunk_real_channels: int = 0,
     statistics_channels: int = 0,
@@ -178,6 +198,9 @@ def chunk_working_entries(
     retains_covariance: bool = False,
     state_bytes_per_trajectory: int = 0,
     state_bytes_per_point: int = 0,
+    rng_handle_host_bytes: int = 0,
+    rng_handle_device_bytes: int = 0,
+    rng_handle_note: str = "",
 ) -> tuple[MemoryEntry, ...]:
     """Return the simultaneously live working objects of one scan point.
 
@@ -187,16 +210,31 @@ def chunk_working_entries(
     dimension, ``A`` the real observation channels, ``K`` the statistical
     segment count and ``L`` the lookahead history.
 
+    The **integrator state** is sized by the model dimension (``n_model_modes``
+    — the whole state a solver carries), while the record buffers are sized by
+    the recorded column count (``n_record_modes``). A job that records one mode
+    of a hundred-mode model therefore still pays for a hundred-mode state, and
+    a published trajectory on a grid the analysis record cannot be resampled
+    onto pays for its own record (``published_samples``) next to the analysis
+    record instead of sharing it.
+
     A materialized run reports exactly the three objects the legacy estimate
     counted (state workspace, standard-normal block and the recorded
     amplitude); a time-streamed run itemizes the chunk record, the history and
     the chunk-analysis temporaries it declares, so the bounded working set is
     visible instead of hidden inside one number.
+
+    ``rng_handle_*_bytes`` are the backend's declared footprint of one live
+    generator handle (``qphase.backend.rng_state.rng_handle_footprint``); the
+    handles of one scan point are the logical groups of its trajectory batch,
+    so the billed amount follows the number of simultaneously live handles and
+    lands on the location the backend declares.
     """
     device = backend_name == "cupy"
     batch = int(batch_size)
     complex_bytes = int(complex_itemsize)
     real_bytes = int(real_itemsize)
+    groups = max(1, math.ceil(batch / max(1, group_size)))
 
     def place(nbytes: int, item: str, source: str, note: str = "") -> MemoryEntry:
         return MemoryEntry(
@@ -207,18 +245,19 @@ def chunk_working_entries(
             note=note,
         )
 
+    state_modes = int(n_model_modes) if int(n_model_modes) > 0 else int(n_record_modes)
     entries: list[MemoryEntry] = [
         place(
-            2 * batch * n_record_modes * complex_bytes,
+            2 * batch * state_modes * complex_bytes,
             "integration.state_current_next",
             INTEGRATION,
-            "current and next amplitude state of the batch",
+            "current and next amplitude state of the batch (model dimension)",
         ),
         place(
-            batch * n_record_modes * complex_bytes,
+            batch * state_modes * complex_bytes,
             "integration.step_workspace",
             INTEGRATION,
-            "solver working array and temporary step buffer",
+            "solver working array and temporary step buffer (model dimension)",
         ),
         place(
             batch * time_chunk_steps * noise_dim * real_bytes,
@@ -237,10 +276,44 @@ def chunk_working_entries(
             ),
         ),
     ]
+    # One live generator handle per logical RNG group of the batch; the backend
+    # declares what a handle costs, and what is billed here is that
+    # declaration times a safety factor, at the location the declaration names.
+    entries.append(
+        MemoryEntry(
+            source=RNG,
+            item="rng.generator_state",
+            device_bytes=(
+                groups
+                * max(0, int(rng_handle_device_bytes))
+                * _RNG_HANDLE_SAFETY_FACTOR
+            ),
+            host_bytes=(
+                groups * max(0, int(rng_handle_host_bytes)) * _RNG_HANDLE_SAFETY_FACTOR
+            ),
+            note=(
+                f"{groups} live logical-group generator handle(s) of one scan "
+                f"point x{_RNG_HANDLE_SAFETY_FACTOR} slack"
+                + (f": {rng_handle_note}" if rng_handle_note else "")
+            ),
+        )
+    )
     if not streamed:
+        if int(published_samples) > 0:
+            # The published trajectory samples a grid the analysis record cannot
+            # be resampled onto, so it is a second record alive at the same
+            # time as the first one - never a view of it.
+            entries.append(
+                place(
+                    batch * int(published_samples) * n_record_modes * complex_bytes,
+                    "input_history.published_record",
+                    INPUT_HISTORY,
+                    "published trajectory record B*N_out*D of its own grid",
+                )
+            )
         # The materialized path counts the analyser workspace as one declared
-        # number, so the working entries above are exactly the legacy
-        # per-point total and the budget decomposes it without new terms.
+        # number, so the working entries above are the per-point total the
+        # decision is made with, and the budget decomposes it without new terms.
         return tuple(entries)
 
     entries.append(
@@ -260,21 +333,12 @@ def chunk_working_entries(
                 "B*L*D retained lookahead samples",
             )
         )
-    groups = max(1, math.ceil(batch / max(1, group_size)))
     entries.append(
         place(
             time_chunk_steps * min(batch, max(1, group_size)) * noise_dim * real_bytes,
             "rng.group_scatter_temp",
             RNG,
             "non-contiguous per-group fill: one temporary of the group shape",
-        )
-    )
-    entries.append(
-        place(
-            groups * _GENERATOR_STATE_BYTES,
-            "rng.generator_state",
-            RNG,
-            "live logical-group generator handles of one scan point",
         )
     )
     if chunk_real_channels:
@@ -466,12 +530,12 @@ def build_memory_budget(
         peak_stage=peak_stage,
         device_budget_bytes=device_budget_bytes,
         host_budget_bytes=host_budget_bytes,
-        device_cache_pool_bytes=(
+        device_budget_headroom_bytes=(
             None
             if device_budget_bytes is None
             else max(0, device_budget_bytes - device_peak)
         ),
-        host_cache_pool_bytes=(
+        host_budget_headroom_bytes=(
             None if host_budget_bytes is None else max(0, host_budget_bytes - host_peak)
         ),
         bounded_working_bytes=max(

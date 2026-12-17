@@ -80,8 +80,6 @@ def recorded_distribution_versions() -> dict[str, str]:
     return versions
 
 
-
-
 # ---------------------------------------------------------------------------
 # 2.0 typed data bundle
 # ---------------------------------------------------------------------------
@@ -294,10 +292,18 @@ class SDEDataBundle:
                 for name, values in parameter_values.items()
             }
         else:
+            # A Cartesian grid addresses one axis per shape entry; a zipped grid
+            # walks every axis together, so its single extent indexes all of
+            # them at once.
+            positions = (
+                tuple(index)
+                if len(index) == len(self._scan_axes)
+                else (flat,) * len(self._scan_axes)
+            )
             meta["scan_point"] = {
                 name: values[position]
                 for (name, values), position in zip(
-                    self._scan_axes.items(), index, strict=True
+                    self._scan_axes.items(), positions, strict=True
                 )
             }
         meta["params"] = dict(meta["scan_point"])
@@ -587,18 +593,51 @@ def trajectory_output_product(
     analysis_stride: int,
     scan_size: int | None,
     n_traj_per_point: int | None,
+    output_record: Any | None = None,
 ) -> TimeSeriesDataset:
     """Build the published trajectory product from the recorded buffer.
 
-    The recorded buffer is sampled every ``analysis_stride`` integration
-    steps; ``stride`` must be an integer multiple of it, so the published
-    trajectory is a strided view with ``dt * stride`` sampling.
-    ``modes`` selects physical channels out of the recorded columns and
-    defaults to every recorded mode. The recorded buffer itself is reused
-    unchanged when both grids and both column sets already agree.
+    The recorded buffer is sampled every ``analysis_stride`` integration steps.
+    When ``output_record`` is given it already holds the samples of the output
+    grid — one integrator call returned the union of both grids — and the
+    product is built from it directly, so the output sampling needs no
+    relation to the analysis sampling at all. Without it, ``stride`` must be an
+    integer multiple of ``analysis_stride`` and the published trajectory is a
+    strided view of the record. ``modes`` selects physical channels out of the
+    recorded columns and defaults to every recorded mode; the recorded buffer
+    itself is reused unchanged when both grids and both column sets agree.
     """
     stride = int(stride)
     analysis_stride = int(analysis_stride)
+    if output_record is not None:
+        record = getattr(output_record, "data", output_record)
+        record_meta = getattr(output_record, "meta", None)
+        record_meta = dict(record_meta) if isinstance(record_meta, Mapping) else {}
+        selected = [int(mode) for mode in record_meta.get("mode_indices", ())]
+        if selected and modes is not None:
+            wanted = [int(mode) for mode in modes]
+            missing = [mode for mode in wanted if mode not in selected]
+            if missing:
+                raise ValueError(
+                    f"requested trajectory modes {missing} are not recorded; "
+                    f"the output record holds {selected}"
+                )
+            pick = [selected.index(mode) for mode in wanted]
+            if pick != list(range(len(selected))):
+                record = record[:, :, pick]
+                selected = wanted
+        record_meta["mode_indices"] = selected
+        record_meta["trajectory_stride"] = stride
+        return trajectory_product(
+            TrajectorySet(
+                data=record,
+                t0=float(getattr(output_record, "t0", 0.0)),
+                dt=float(getattr(output_record, "dt", 1.0)),
+                meta=record_meta,
+            ),
+            scan_size=scan_size,
+            n_traj_per_point=n_traj_per_point,
+        )
     if analysis_stride < 1 or stride < analysis_stride:
         raise ValueError(
             f"trajectory output stride {stride} must be a positive multiple of "
@@ -653,6 +692,32 @@ def trajectory_output_product(
 # ---------------------------------------------------------------------------
 
 
+def _scan_descriptor_is_consistent(
+    shape: tuple[int, ...], axes: Mapping[str, Any], combine: str
+) -> bool:
+    """Whether a recorded scan shape and its axes agree.
+
+    A Cartesian grid has one extent per parameter axis. A ``zipped`` grid walks
+    all its axes together, so it has a single extent — the common length of
+    every axis — and it is consistent exactly when all axes have that length.
+    """
+    if not shape:
+        return not axes
+    if any(extent < 1 for extent in shape):
+        return False
+    if combine == "zipped":
+        if len(shape) != 1:
+            return False
+        lengths = [len(np.asarray(values).reshape(-1)) for values in axes.values()]
+        return bool(lengths) and all(length == shape[0] for length in lengths)
+    if len(axes) != len(shape):
+        return False
+    return all(
+        len(np.asarray(values).reshape(-1)) == extent
+        for values, extent in zip(axes.values(), shape, strict=True)
+    )
+
+
 def restore_sde_bundle(manifest: Any, products: dict[str, Dataset]) -> SDEDataBundle:
     """Rebuild an SDEDataBundle from the current artifact manifest.
 
@@ -672,10 +737,11 @@ def restore_sde_bundle(manifest: Any, products: dict[str, Dataset]) -> SDEDataBu
     order = scan.get("dimension_order")
     if order is not None:
         axes = {str(name): axes[str(name)] for name in order}
-    if len(axes) != len(shape):
+    combine = scan.get("combine", "cartesian")
+    if not _scan_descriptor_is_consistent(shape, axes, combine):
         raise ValueError(
             f"{SDE_BUNDLE_TYPE_ID!r} scan descriptor is inconsistent: "
-            f"{len(axes)} axes for shape {shape}"
+            f"{len(axes)} axes for shape {shape} (combine={combine!r})"
         )
     raw_provenance = dict(manifest.provenance)
     sde_record = raw_provenance.get("sde")

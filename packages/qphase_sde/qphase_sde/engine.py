@@ -28,7 +28,7 @@ from qphase_sde.integrator.base import Integrator
 from qphase_sde.model import model_params
 from qphase_sde.planning import (
     SDEExecutionPlan,
-    StreamedPlanUnavailableError,
+    SDEMemoryPlanningError,
     build_execution_plan,
     resolve_time_grid,
 )
@@ -57,9 +57,7 @@ log = logging.getLogger(__name__)
 #: identity, the job output directory and the resolved plugin instances.
 #: They are wiring, never user configuration, so the schema accepts and
 #: drops them instead of reporting them as unknown fields.
-_FRAMEWORK_INJECTED_KEYS = frozenset(
-    {"name", "output_dir", "plugins", "product_graph"}
-)
+_FRAMEWORK_INJECTED_KEYS = frozenset({"name", "output_dir", "plugins", "product_graph"})
 
 
 def _positive_step_count(value: Any, field: str) -> int:
@@ -134,8 +132,7 @@ class TrajectoryOutputConfig(BaseModel):
             isinstance(mode, bool) or not isinstance(mode, int) for mode in modes
         ):
             raise ValueError(
-                "trajectory_output.modes must be physical mode indices, got "
-                f"{modes}"
+                f"trajectory_output.modes must be physical mode indices, got {modes}"
             )
         if isinstance(modes, list) and len(set(modes)) != len(modes):
             raise ValueError(
@@ -163,9 +160,7 @@ class EngineConfig(BaseModel):
     def _reject_removed_fields(cls, data: Any) -> Any:
         if not isinstance(data, Mapping):
             return data
-        removed = sorted(
-            key for key in ("keep_traj", "save_stride") if key in data
-        )
+        removed = sorted(key for key in ("keep_traj", "save_stride") if key in data)
         if removed:
             hints = []
             if "keep_traj" in removed:
@@ -183,18 +178,14 @@ class EngineConfig(BaseModel):
             raise ValueError(
                 f"engine.sde fields {removed} were removed; " + "; ".join(hints)
             )
-        unknown = sorted(
-            set(data) - set(cls.model_fields) - _FRAMEWORK_INJECTED_KEYS
-        )
+        unknown = sorted(set(data) - set(cls.model_fields) - _FRAMEWORK_INJECTED_KEYS)
         if unknown:
             raise ValueError(
                 f"unknown engine.sde field(s) {unknown}; known fields are "
                 f"{sorted(cls.model_fields)}"
             )
         if "name" in data and data["name"] != "sde":
-            raise ValueError(
-                f"engine.sde accepts no name field, got {data['name']!r}"
-            )
+            raise ValueError(f"engine.sde accepts no name field, got {data['name']!r}")
         return {
             key: value
             for key, value in data.items()
@@ -375,8 +366,7 @@ class EngineConfig(BaseModel):
             )
         if value not in ("off", "auto", "required"):
             raise ValueError(
-                "time_streaming must be 'off', 'auto' or 'required', got "
-                f"{value!r}"
+                f"time_streaming must be 'off', 'auto' or 'required', got {value!r}"
             )
         return value
 
@@ -388,19 +378,17 @@ class EngineConfig(BaseModel):
         modes = list(value) if isinstance(value, (list, tuple)) else value
         if isinstance(modes, list):
             if not modes:
-                raise ValueError("record_modes must not be empty; omit it to "
-                                 "record every mode")
+                raise ValueError(
+                    "record_modes must not be empty; omit it to record every mode"
+                )
             if any(
-                isinstance(mode, bool) or not isinstance(mode, int)
-                for mode in modes
+                isinstance(mode, bool) or not isinstance(mode, int) for mode in modes
             ):
                 raise ValueError(
                     f"record_modes must be physical mode indices, got {modes}"
                 )
             if len(set(modes)) != len(modes):
-                raise ValueError(
-                    f"record_modes must not contain duplicates: {modes}"
-                )
+                raise ValueError(f"record_modes must not contain duplicates: {modes}")
         return modes
 
     @model_validator(mode="after")
@@ -413,19 +401,11 @@ class EngineConfig(BaseModel):
         output = self.trajectory_output
         if output is None:
             return self
-        if output.stride % self.analysis_stride:
-            raise ValueError(
-                f"trajectory_output.stride={output.stride} must be an integer "
-                f"multiple of analysis_stride={self.analysis_stride}: the "
-                "recorded state buffer is written at the analysis sampling and "
-                "a coarser trajectory grid subsamples it. Finer trajectory "
-                "sampling than the analysis grid needs the time-chunk "
-                "sampling union, which this build does not implement."
-            )
+        # The two sampling grids are independent: analysis sampling and
+        # trajectory output each keep their own stride, and one integrator call
+        # returns the union of both grids with two column mappings (§5.1).
         if self.record_modes is not None and output.modes is not None:
-            missing = [
-                mode for mode in output.modes if mode not in self.record_modes
-            ]
+            missing = [mode for mode in output.modes if mode not in self.record_modes]
             if missing:
                 raise ValueError(
                     f"trajectory_output.modes {missing} are not recorded; "
@@ -533,6 +513,18 @@ class Engine(EngineBase):
             )
 
         if getattr(self.config, "mode", "simulate") == "analyze":
+            if str(getattr(self.config, "time_streaming", "auto")) == "required":
+                # An analyze job consumes a record that already exists; V1 has
+                # no bounded chunk path over file input, so the required policy
+                # cannot be honoured. Refuse before any input is touched.
+                raise SDEMemoryPlanningError(
+                    "time_streaming='required' cannot be satisfied for an "
+                    "analyze job: it consumes an upstream product whose whole "
+                    "record already exists, and V1 implements no time-chunked "
+                    "path over file input. Use time_streaming: 'off' (or "
+                    "'auto') for analyze jobs; the input product's own dt is "
+                    "used as-is and no sample is resampled."
+                )
             if not isinstance(data, DatasetResultProtocol):
                 raise TypeError(
                     "analyze mode requires a typed DatasetResultProtocol input"
@@ -574,18 +566,21 @@ class Engine(EngineBase):
                 importance="normal",
             )
         if plan.time_plan is not None and plan.time_plan.streaming:
-            # The planner resolves a time-streamed plan as soon as the
-            # analyser declarations allow it; the chunked runtime that would
-            # execute such a plan arrives with M3. Planning and execution may
-            # only disagree in this direction: an explicit refusal, never a
-            # silent materialized run of a streamed plan.
-            raise StreamedPlanUnavailableError(
-                "the plan resolved to a time-streamed strategy, but this build "
-                "does not wire the time-chunked runtime yet: the SDE execution "
-                "entry point cannot run a time-streamed plan. Set "
-                'time_streaming: "off" to ask for the materialized reference '
-                "path explicitly, or use analysers that do not declare time "
-                "streaming."
+            # The planner resolves a time-streamed strategy only when every
+            # time-phase declaration and observer boundedness fact allows it.
+            # The chunked runtime executes that plan; a graph whose time phases
+            # this runtime cannot wire yet is refused with a located error
+            # rather than silently run on the materialized path.
+            from qphase_sde.runtime.streaming import run_streamed_job
+
+            return run_streamed_job(
+                self,
+                data,
+                plan=plan,
+                reporter=reporter,
+                context=context,
+                graph=graph,
+                observers=observers,
             )
         if grid is not None:
             from qphase_sde.runtime.scan import SDEParameterGridAdapter
@@ -633,16 +628,12 @@ class Engine(EngineBase):
                 scan_size=grid.size,
                 n_traj_per_point=adapter.base_n_traj,
                 scan_coordinates=scan_coordinates,
+                published=outcome.published,
             )
             if graph is None:
-                if published is None:
-                    raise RuntimeError(
-                        "the SDE job publishes no product: it configures no "
-                        "analyser and trajectory_output: null"
-                    )
-                return SDEDataBundle(
-                    {"trajectories": published},
-                    self._job_provenance(grid=grid),
+                return self._observation_only_bundle(
+                    published,
+                    provenance=self._job_provenance(grid=grid),
                     scan_axes=dict(grid.axes),
                     scan_shape=grid.shape,
                     meta=meta,
@@ -707,16 +698,14 @@ class Engine(EngineBase):
             outcome.trajectory,
             scan_size=None,
             n_traj_per_point=plan.n_traj_per_point,
+            published=outcome.published,
         )
         if graph is None:
-            if published is None:
-                raise RuntimeError(
-                    "the SDE job publishes no product: it configures no "
-                    "analyser and trajectory_output: null"
-                )
-            return SDEDataBundle(
-                {"trajectories": published},
-                self._job_provenance(),
+            return self._observation_only_bundle(
+                published,
+                provenance=self._job_provenance(),
+                scan_axes={},
+                scan_shape=(),
                 meta=meta,
             )
         source = SDEDataBundle(
@@ -740,6 +729,7 @@ class Engine(EngineBase):
         scan_size: int | None,
         n_traj_per_point: int | None,
         scan_coordinates: Any | None = None,
+        published: TrajectorySet | None = None,
     ) -> Any | None:
         """Return the published trajectory product, or ``None`` when disabled."""
         assert self.config is not None
@@ -753,10 +743,45 @@ class Engine(EngineBase):
             analysis_stride=int(self.config.analysis_stride),
             scan_size=scan_size,
             n_traj_per_point=n_traj_per_point,
+            output_record=published,
         )
         if scan_coordinates is not None:
             product = add_scan_parameter_coordinates(product, scan_coordinates)
         return product
+
+    def _observation_only_bundle(
+        self,
+        published: Any | None,
+        *,
+        provenance: Any,
+        scan_axes: dict[str, Any],
+        scan_shape: tuple[int, ...],
+        meta: dict[str, Any],
+        n_traj_per_point: int | None = None,
+    ) -> Any:
+        """Publish the products of a job without analysers.
+
+        A job that configures no analyser publishes its retained trajectory
+        only when ``trajectory_output`` asks for one and its observer payloads
+        whenever an observer produced them. ``trajectory_output: null`` never
+        publishes a trajectory product, however the run was executed.
+        """
+        products: dict[str, Any] = {}
+        if published is not None:
+            products["trajectories"] = published
+        if not products and not meta.get("observer_payloads"):
+            raise RuntimeError(
+                "the SDE job publishes no product: it configures no analyser, "
+                "no observer and trajectory_output: null"
+            )
+        return SDEDataBundle(
+            products,
+            provenance,
+            scan_axes=scan_axes,
+            scan_shape=scan_shape,
+            meta=meta,
+            n_traj_per_point=n_traj_per_point,
+        )
 
     def _job_provenance(self, *, grid: Any | None = None) -> SDEProvenance:
         """Build the job-level provenance record from config and plugins."""
@@ -889,15 +914,10 @@ class Engine(EngineBase):
             return value[start:stop]
         return value
 
-
-    def _run_simulate(
-        self, *args: Any, **kwargs: Any
-    ) -> simulation_loop.SimulatedRun:
+    def _run_simulate(self, *args: Any, **kwargs: Any) -> simulation_loop.SimulatedRun:
         """Run one integration pass; see runtime.simulation_loop."""
         return simulation_loop.run_simulate(self, *args, **kwargs)
 
     def run_sde(self, *args: Any, **kwargs: Any) -> TrajectorySet:
         """Run one integration pass; see runtime.simulation_loop."""
         return simulation_loop.run_sde(self, *args, **kwargs)
-
-

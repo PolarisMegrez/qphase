@@ -36,6 +36,8 @@ from qphase_sde.planning import (
     typed_time_scope,
 )
 
+from ..conftest import StubTimeConsumer
+
 MIB = 1024**2
 
 
@@ -105,6 +107,11 @@ class _TimeAnalyser:
     def workspace(self, request):
         del request
         return AnalyserWorkspaceEstimate()
+
+    def time_consumer(self):
+        if self.declaration is None:
+            return None
+        return StubTimeConsumer(self.declaration)
 
     def reducer(self):
         return object() if self.reducer_enabled else None
@@ -733,7 +740,67 @@ def test_different_lookahead_aligns_on_the_global_sample_index():
     assert time_plan is not None
     assert time_plan.max_lag_samples == 4
     assert time_plan.max_delay_steps == 4 * 2
-    assert time_plan.max_delay_chunks == math.ceil(4 / time_plan.max_chunk_samples)
+    # A lag of L samples spans L*stride integration steps; the bound counts the
+    # chunks that span may cover plus the chunk boundary the anchor starts
+    # behind. It is a bound on *analysis* chunks, not on integration calls: an
+    # observer splits chunks further, and a non-fused integrator makes one call
+    # per step.
+    assert time_plan.max_delay_chunks == (
+        math.ceil(time_plan.max_delay_steps / time_plan.time_chunk_steps) + 1
+    )
+
+
+def test_delay_bound_counts_the_empty_sample_chunks():
+    """C2: the audit example - chunk 4, stride 10, lookahead 1.
+
+    An anchor sample two analysis strides away sits at integration step 10, so
+    it is only reached in the third integration chunk (steps 8..12). A bound of
+    ``ceil(L*stride/chunk_steps)`` would say 3 and a bound of
+    ``ceil(L/max_chunk_samples)`` would say 1; the documented bound counts the
+    chunks that really have to pass, including the chunks without a sample.
+    """
+    graph = _parallel_graph()
+    analysers = {
+        "moments": _streaming(max_lookahead_samples=0),
+        "statistics": _streaming(max_lookahead_samples=1),
+    }
+    plan = build_execution_plan(
+        config=EngineConfig(
+            t0=0.0,
+            t1=1.0,
+            dt=0.01,
+            n_traj=4,
+            seed=11,
+            rng_group_size=4,
+            analysis_stride=10,
+            time_streaming="required",
+            trajectory_output=None,
+        ),
+        grid=None,
+        model=_Model(),
+        backend=_Backend(),
+        integrator=SimpleNamespace(config=SimpleNamespace(chunk_steps=4)),
+        analysers=analysers,
+        resources=SimpleNamespace(gpu_memory_fraction=0.75, memory_limit_mib=16384),
+        device_memory=(80 * 1024**3, 80 * 1024**3),
+        product_graph=graph,
+        job="delay",
+    )
+    time_plan = plan.time_plan
+    assert time_plan is not None
+    assert time_plan.time_chunk_steps == 4
+    assert time_plan.max_lag_samples == 1
+    assert time_plan.max_delay_steps == 10
+    assert time_plan.max_delay_chunks == math.ceil(10 / 4) + 1 == 4
+
+    # The real number of chunks until the anchor arrives: sample index 1 is
+    # reached at step 10, which is the third chunk of four steps.
+    reached_in_chunk = math.ceil(10 / time_plan.time_chunk_steps)
+    assert reached_in_chunk == 3
+    assert time_plan.max_delay_chunks >= reached_in_chunk
+    # And it is a bound on analysis chunks only: the observer cadence and a
+    # non-fused integrator change how many calls the span costs.
+    assert time_plan.integration_call_limit == time_plan.time_chunk_count
 
 
 def test_sampling_stride_misalignment_is_located():

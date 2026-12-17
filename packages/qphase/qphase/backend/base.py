@@ -27,7 +27,7 @@ from pydantic import Field
 from qphase.core.errors import QPhaseRuntimeError
 from qphase.core.protocols import PluginBase, PluginConfigBase
 
-from .rng_state import RngCapabilities, RngState
+from .rng_state import RngCapabilities, RngHandleFootprint, RngState
 from .xputil import convert_to_numpy, get_xp
 
 __all__ = [
@@ -166,6 +166,10 @@ class BackendBase(PluginBase, Protocol):
         Spawn independent RNG streams deterministically.
     rng_capabilities() -> RngCapabilities
         Declare the RNG algorithm and its state recoverability level.
+    rng_handle_footprint(rng=None) -> RngHandleFootprint
+        Declare the host/device bytes one live generator handle of this
+        backend occupies (a device generator keeps its whole cuRAND state
+        on the device).
     export_rng_state(rng) -> RngState
         Optional: export an exact state snapshot (only when recoverability is
         'exact').
@@ -234,6 +238,7 @@ class BackendBase(PluginBase, Protocol):
     # RNG state (optional; callers must query rng_capabilities() first and go
     # through qphase.backend.rng_state, which never guesses a capability)
     def rng_capabilities(self) -> RngCapabilities: ...
+    def rng_handle_footprint(self, rng: Any | None = None) -> RngHandleFootprint: ...
     def export_rng_state(self, rng: Any) -> RngState: ...
     def restore_rng_state(self, rng: Any, state: RngState) -> Any: ...
 

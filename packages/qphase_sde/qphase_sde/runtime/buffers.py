@@ -5,9 +5,16 @@ small pool of pre-allocated arrays reduces the number of ``empty``/``zeros``
 calls per integration step, which is especially beneficial for GPU backends
 where frequent CUDA allocations can become a bottleneck.
 
+Buffers are pooled by **capacity**, not by exact shape: one dtype keeps at most
+``max_entries_per_key`` buffers and a request is served by the smallest pooled
+buffer that is large enough (a view of it is returned). A run that produces a
+long tail of slightly different shapes — the last chunk, an observer-clamped
+chunk, a per-point view — therefore reuses the same few buffers instead of
+growing the pool with every shape it ever saw (task book §8.2.4).
+
 Public API
 ----------
-``SDEBufferCache`` : Simple LRU-style cache keyed by ``(shape, dtype)``.
+``SDEBufferCache`` : Capacity-bounded buffer pool keyed by dtype.
 """
 
 from typing import Any
@@ -18,58 +25,135 @@ __all__ = ["SDEBufferCache"]
 
 
 class SDEBufferCache:
-    """Cache for reusing temporary arrays during SDE integration.
+    """Capacity-bounded pool of reusable temporary arrays.
 
-    The cache is keyed by ``(shape, dtype)``. Buffers returned by ``get`` are
-    not zeroed; callers must overwrite the entire array before use.
+    The pool is keyed by dtype only; a request takes the smallest pooled buffer
+    whose capacity covers it and receives a reshaped view. Buffers returned by
+    ``get`` are not zeroed; callers must overwrite the entire array before use.
 
     Parameters
     ----------
     backend : BackendBase
         Backend used to allocate new buffers when the cache misses.
     max_entries_per_key : int
-        Maximum number of buffers kept for each ``(shape, dtype)`` key.
+        Maximum number of buffers kept for each dtype.
+    max_buffers : int
+        Maximum number of buffers kept in total; the least recently returned
+        buffer is dropped when the limit would be exceeded.
 
     """
 
-    def __init__(self, backend: BackendBase, max_entries_per_key: int = 2) -> None:
+    def __init__(
+        self,
+        backend: BackendBase,
+        max_entries_per_key: int = 2,
+        *,
+        max_buffers: int = 4,
+    ) -> None:
         self.backend = backend
         self.max_entries_per_key = max(max_entries_per_key, 1)
-        self._cache: dict[tuple[tuple[int, ...], str], list[Any]] = {}
+        self.max_buffers = max(max_buffers, 1)
+        #: dtype name -> list of ``(buffer, capacity)`` pairs
+        self._pools: dict[str, list[tuple[Any, int]]] = {}
+        #: insertion order of the pooled entries, for bounded eviction
+        self._order: list[tuple[str, Any]] = []
 
-    def _key(self, shape: tuple[int, ...], dtype: Any) -> tuple[tuple[int, ...], str]:
-        dtype_key = str(dtype)
-        return (shape, dtype_key)
+    @staticmethod
+    def _capacity(buf: Any) -> int:
+        """Return the element capacity of the buffer that owns ``buf``."""
+        base = getattr(buf, "base", None)
+        owner = buf if base is None else base
+        size = getattr(owner, "size", None)
+        if size is not None:
+            return int(size)
+        shape = getattr(owner, "shape", ())
+        total = 1
+        for extent in shape:
+            total *= int(extent)
+        return total
+
+    @staticmethod
+    def _dtype_key(dtype: Any) -> str:
+        """Normalise a requested dtype (type object or dtype) to its name."""
+        name = getattr(dtype, "name", None)
+        if isinstance(name, str):
+            return name
+        try:
+            import numpy as np
+
+            return str(np.dtype(dtype).name)
+        except Exception:  # noqa: BLE001 - exotic backend dtype names
+            return str(dtype)
 
     def get(self, shape: tuple[int, ...], dtype: Any) -> Any:
         """Return a buffer of the requested shape and dtype.
 
-        If a matching buffer is in the cache, it is returned. Otherwise a new
-        buffer is allocated with ``backend.empty``.
+        A pooled buffer with sufficient capacity is reused through a view;
+        otherwise a new buffer is allocated with ``backend.empty``.
         """
-        key = self._key(shape, dtype)
-        pool = self._cache.get(key)
-        if pool:
-            return pool.pop()
-        return self.backend.empty(shape, dtype=dtype)
+        need = 1
+        for extent in shape:
+            need *= int(extent)
+        if need == 0:
+            return self.backend.empty(shape, dtype=dtype)
+        key = self._dtype_key(dtype)
+        pool = self._pools.get(key)
+        choice: tuple[Any, int] | None = None
+        if pool is not None:
+            for entry in pool:
+                if entry[1] >= need and (choice is None or entry[1] < choice[1]):
+                    choice = entry
+        if choice is None or pool is None:
+            return self.backend.empty(shape, dtype=dtype)
+        pool.remove(choice)
+        self._forget(key, choice[0])
+        buffer, _capacity = choice
+        return buffer.reshape(-1)[:need].reshape(shape)
 
     def put(self, buf: Any) -> None:
-        """Return a buffer to the cache for reuse.
+        """Return a buffer to the pool for reuse by capacity.
 
-        The buffer is only retained if the pool for its ``(shape, dtype)`` key
-        has not reached ``max_entries_per_key``.
+        The buffer is retained only while its dtype pool and the total pool
+        have room; the oldest entries are dropped first so a long tail of
+        shapes can never grow the pool without bound.
         """
         if buf is None:
             return
-        shape = getattr(buf, "shape", None)
-        dtype = getattr(buf, "dtype", None)
-        if shape is None or dtype is None:
+        base = getattr(buf, "base", None)
+        owner = buf if base is None else base
+        dtype = getattr(owner, "dtype", None)
+        if dtype is None:
             return
-        key = self._key(shape, dtype)
-        pool = self._cache.setdefault(key, [])
-        if len(pool) < self.max_entries_per_key:
-            pool.append(buf)
+        key = self._dtype_key(dtype)
+        capacity = self._capacity(owner)
+        if capacity <= 0:
+            return
+        pool = self._pools.setdefault(key, [])
+        pool.append((owner, capacity))
+        self._order.append((key, owner))
+        while len(pool) > self.max_entries_per_key:
+            dropped = pool.pop(0)
+            self._forget(key, dropped[0])
+        while sum(len(item) for item in self._pools.values()) > self.max_buffers:
+            oldest_key, oldest = self._order.pop(0)
+            entries = self._pools.get(oldest_key, [])
+            for index, entry in enumerate(entries):
+                if entry[0] is oldest:
+                    entries.pop(index)
+                    break
+
+    def _forget(self, key: str, buf: Any) -> None:
+        """Remove one buffer from the recency order."""
+        for index, (entry_key, entry) in enumerate(self._order):
+            if entry_key == key and entry is buf:
+                self._order.pop(index)
+                return
 
     def clear(self) -> None:
-        """Drop all cached buffers."""
-        self._cache.clear()
+        """Drop all pooled buffers."""
+        self._pools.clear()
+        self._order.clear()
+
+    def retained_bytes(self) -> int:
+        """Total element capacity currently pooled."""
+        return sum(capacity for pool in self._pools.values() for _, capacity in pool)

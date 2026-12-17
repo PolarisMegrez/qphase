@@ -40,6 +40,8 @@ from qphase_sde.engine import Engine, EngineConfig
 from qphase_sde.integrator.euler_maruyama import EulerMaruyama
 from qphase_sde.planning import build_plan_report
 
+from ..conftest import StubTimeConsumer
+
 MIB = 1024**2
 GIB = 1024**3
 SMOKE_STEPS = 50_000_000
@@ -227,6 +229,10 @@ class _TimeAnalyser:
     def workspace(self, request):
         del request
         return AnalyserWorkspaceEstimate()
+
+    def time_consumer(self):
+        declaration = TimeStreamingDeclaration(real_channels=12)
+        return StubTimeConsumer(declaration)
 
     def reducer(self):
         return object() if self.reducer_enabled else None

@@ -1,0 +1,544 @@
+"""qphase_sde: Time-consumer contract (2.0)
+---------------------------------------------------------
+The runtime-facing half of the time-streaming contract. A planner-facing
+declaration (:class:`~qphase_sde.contracts.analyser.TimeStreamingDeclaration`)
+states the bounded state a consumer needs; this module states *how* the runtime
+hands a trajectory record to that consumer, chunk by chunk, and how the
+declaration and the implementation are checked against each other.
+
+Ownership rules of one chunk (task book §5.2, §8.2):
+
+* the sample array is a **borrowed view** of the integrator's output; the
+  consumer reads it inside ``consume`` and must take its own copy before it
+  keeps anything beyond the call,
+* the chunk carries the half-open range ``[start, stop)`` of samples **first
+  reached** by this call — samples already delivered in an earlier chunk are
+  never counted again,
+* the chunk carries the absolute scan point and global trajectory mapping, so
+  history of different points, batches or jobs can never be mixed.
+
+Three consumer kinds share the interface:
+
+``transform``
+    block-local: ``consume`` returns zero or more consumable views
+    (:class:`TimeChunk` values) for its successors and ``finalize`` returns the
+    views of its drained tail; it emits no typed product of its own,
+``time_reduction``
+    accumulates per trajectory and emits one bounded Dataset at ``finalize``,
+``record_only``
+    reads the record without emitting a trajectory statistic.
+
+A transform chain is wired by the runtime, not by the consumer: one transform is
+called **once** per chunk no matter how many successors read its output, every
+successor receives the same views in topological order, and a successor is only
+finalized after the tail of every predecessor has been delivered to it.
+
+Public API
+----------
+TimeChunk
+    One ordered segment of a trajectory record handed to a consumer.
+TimeChunkEnd
+    Stream-end facts attached to every chunk and to ``finalize``.
+TimeConsumerSchema
+    Layout of the stream a consumer is prepared for.
+TimeConsumerContext
+    Backend, label, scan point and scheduler services of one invocation.
+TimeConsumerCapabilities
+    Implementation-side capability record of a consumer.
+TimeConsumer
+    The prepare/consume/finalize/checkpoint/restore protocol.
+TimeConsumerSupport
+    Both halves of the contract, after checking that they agree.
+time_consumer_support
+    Resolve and validate both halves of the contract for one analyser.
+owned_copy
+    Take an independent-lifetime copy of a borrowed chunk array.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, runtime_checkable
+
+__all__ = [
+    "ObserverStreamingDeclaration",
+    "TimeChunk",
+    "TimeChunkEnd",
+    "TimeConsumer",
+    "TimeConsumerCapabilities",
+    "TimeConsumerContext",
+    "TimeConsumerContractError",
+    "TimeConsumerKind",
+    "TimeConsumerSchema",
+    "TimeConsumerSupport",
+    "observer_streaming_declarations",
+    "owned_copy",
+    "time_consumer_support",
+]
+
+#: The three semantics a time consumer can declare.
+TimeConsumerKind = Literal["transform", "time_reduction", "record_only"]
+TIME_CONSUMER_KINDS: tuple[str, ...] = ("transform", "time_reduction", "record_only")
+
+#: Methods every consumer implementation must provide.
+_TIME_CONSUMER_METHODS: tuple[str, ...] = (
+    "prepare",
+    "consume",
+    "finalize",
+    "checkpoint",
+    "restore",
+)
+
+
+class TimeConsumerContractError(RuntimeError):
+    """Raised when the declaration and the implementation disagree.
+
+    Planning turns this into a located :class:`~qphase_sde.planning.TimeBlocker`
+    so that ``required`` fails before anything is allocated; the runtime raises
+    it when a streamed plan reaches an entry point with an incomplete
+    consumer. A declared capability without an implementation is *not* a
+    capability, and neither is an implementation without its declaration.
+    """
+
+
+@dataclass(frozen=True)
+class TimeChunkEnd:
+    """Stream-end facts of one chunk.
+
+    ``final`` marks the last chunk of the stream. ``valid_samples`` is the
+    number of samples of the whole stream delivered so far (never counting
+    padding): a stopped batch reports the samples that really exist.
+    """
+
+    final: bool = False
+    stopped_early: bool = False
+    stop_reason: str | None = None
+    steps_completed: int = 0
+    total_steps: int = 0
+    valid_samples: int = 0
+
+
+@dataclass(frozen=True)
+class TimeChunk:
+    """One ordered time segment of one realization set.
+
+    ``samples`` is a borrowed view of shape ``(n_traj, n_new, n_channel)``
+    holding the states first reached by this call. ``modes`` names the physical
+    mode of each delivered channel, in column order. ``sample_start`` and
+    ``sample_stop`` are the half-open range of *sampled signal indices* first
+    reached by this chunk; ``t0`` is the physical time of sample
+    ``sample_start`` and ``dt`` the real spacing of the delivered samples (the
+    analysis sampling interval, never a nominal one).
+    """
+
+    samples: Any
+    modes: tuple[int, ...]
+    sample_start: int
+    sample_stop: int
+    t0: float
+    dt: float
+    valid_length: int
+    end: TimeChunkEnd
+    sequence: int = 0
+    point_index: int = 0
+    trajectory_start: int = 0
+    step_range: tuple[int, int] = (0, 0)
+
+    @property
+    def n_new(self) -> int:
+        """Number of samples this chunk delivers."""
+        return int(self.sample_stop - self.sample_start)
+
+    @property
+    def n_traj(self) -> int:
+        """Number of trajectories in this stream."""
+        return int(self.samples.shape[0])
+
+    @property
+    def n_channels(self) -> int:
+        """Number of delivered mode channels."""
+        return int(self.samples.shape[2])
+
+    def __post_init__(self) -> None:
+        """Reject a chunk whose geometry contradicts itself."""
+        shape = getattr(self.samples, "shape", None)
+        if shape is None or len(shape) != 3:
+            raise ValueError(
+                "TimeChunk.samples must be a (n_traj, n_new, n_channel) view, "
+                f"got shape {shape}"
+            )
+        if int(shape[1]) != self.n_new:
+            raise ValueError(
+                f"TimeChunk holds {shape[1]} samples but declares the range "
+                f"[{self.sample_start}, {self.sample_stop})"
+            )
+        if int(shape[2]) != len(self.modes):
+            raise ValueError(
+                f"TimeChunk holds {shape[2]} channels but declares "
+                f"{len(self.modes)} modes"
+            )
+        if not 0 <= self.valid_length <= self.n_new:
+            raise ValueError(
+                f"TimeChunk.valid_length={self.valid_length} is outside "
+                f"[0, {self.n_new}]"
+            )
+
+
+@dataclass(frozen=True)
+class TimeConsumerSchema:
+    """Layout of the stream one consumer state is prepared for.
+
+    ``modes`` are the physical modes the chunk channels carry, ``planned_samples``
+    the number of samples the time plan expects for the whole stream (including
+    the initial state of a ``t0 = 0`` run). ``point_index`` is the absolute scan
+    point, so two points of one tile never share a state.
+    """
+
+    label: str
+    modes: tuple[int, ...]
+    dtype: str
+    n_traj: int
+    dt: float
+    t0: float
+    planned_samples: int
+    point_index: int = 0
+    statistical_blocks: int = 1
+
+
+@dataclass(frozen=True)
+class TimeConsumerContext:
+    """Services the runtime hands to one consumer invocation."""
+
+    backend: Any
+    label: str
+    point_index: int = 0
+    reporter: Any | None = None
+    cancellation: Any | None = None
+    scheduler: Any | None = None
+
+    def raise_if_cancelled(self) -> None:
+        """Raise when the scheduler cancelled the job."""
+        cancellation = self.cancellation
+        if cancellation is not None:
+            cancellation.raise_if_cancelled()
+
+    def report(self, *, completed: float, unit: str, stage: str = "analyze") -> None:
+        """Heartbeat progress through the scheduler reporter, when present."""
+        if self.reporter is not None:
+            self.reporter.update(completed=float(completed), unit=unit, stage=stage)
+
+
+@dataclass(frozen=True)
+class TimeConsumerCapabilities:
+    """Implementation-side capabilities of one time consumer.
+
+    ``kind`` is the semantic class of the consumer. ``bounded_state`` states
+    that the cross-chunk state does not grow with the number of chunks;
+    ``channels_resolved_at_runtime`` marks a consumer whose channel count is
+    only known from the run's recorded signal, which means its declaration could
+    not state the size of its bounded state and the planner must refuse it;
+    ``max_history_samples`` is the largest number of past samples the consumer
+    keeps (the declaration's ``max_lookahead_samples`` is the forward delay).
+    ``requires_sampling_stride`` pins the sampling grid the consumer expects.
+    """
+
+    kind: TimeConsumerKind = "time_reduction"
+    bounded_state: bool = True
+    max_lookahead_samples: int = 0
+    max_history_samples: int = 0
+    allows_empty_chunks: bool = True
+    supports_early_termination: bool = False
+    supports_restore: bool = False
+    retains_history: bool = False
+    requires_sampling_stride: int | None = None
+    channels_resolved_at_runtime: bool = False
+    backend_requirements: tuple[str, ...] = ()
+    state_bytes_per_trajectory: int = 0
+    state_bytes_per_point: int = 0
+
+    def __post_init__(self) -> None:
+        """Validate the declared magnitudes."""
+        if self.kind not in TIME_CONSUMER_KINDS:
+            raise ValueError(
+                f"unknown time consumer kind {self.kind!r}; expected one of "
+                f"{list(TIME_CONSUMER_KINDS)}"
+            )
+        for name in (
+            "max_lookahead_samples",
+            "max_history_samples",
+            "state_bytes_per_trajectory",
+            "state_bytes_per_point",
+        ):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be non-negative")
+        if self.requires_sampling_stride is not None and (
+            self.requires_sampling_stride < 1
+        ):
+            raise ValueError("requires_sampling_stride must be a positive integer")
+
+
+@runtime_checkable
+class TimeConsumer(Protocol):
+    """A compiled consumer of an ordered trajectory-record stream.
+
+    ``prepare`` creates the independent state of one tile / batch / node and
+    must not reuse state of another point or batch. ``consume`` receives the
+    next ordered chunk of the same stream and either accumulates into the state
+    or returns zero or more consumable views for its successors. ``finalize``
+    handles the tail and emits the complete products of one point's
+    trajectories. ``checkpoint`` / ``restore`` serialize that state; the V1
+    runtime defines them but does not call them yet.
+    """
+
+    def capabilities(self) -> TimeConsumerCapabilities:
+        """Return the implementation-side capability record."""
+        ...
+
+    def prepare(self, schema: TimeConsumerSchema, plan: Any, backend: Any) -> Any:
+        """Create the per-point, per-batch state of this consumer."""
+        ...
+
+    def consume(
+        self, chunk: TimeChunk, state: Any, context: TimeConsumerContext
+    ) -> Any:
+        """Consume the next ordered chunk.
+
+        A ``transform`` returns the views its successors should see: ``None``,
+        one :class:`TimeChunk` or a sequence of them, in delivery order. A
+        ``time_reduction`` / ``record_only`` consumer returns ``None`` and
+        accumulates into its state.
+        """
+        ...
+
+    def finalize(self, state: Any, end: TimeChunkEnd) -> Any:
+        """Emit the complete typed products of one point's trajectories.
+
+        A ``time_reduction`` / ``record_only`` consumer returns a mapping of
+        typed products. A ``transform`` returns the views of its drained tail in
+        the same form as :meth:`consume`; the runtime hands them to its
+        successors before any successor is finalized.
+        """
+        ...
+
+    def checkpoint(self, state: Any) -> dict[str, Any]:
+        """Serialize the cross-chunk state to portable sufficient statistics."""
+        ...
+
+    def restore(self, snapshot: Any, plan: Any, backend: Any) -> Any:
+        """Rebuild a state from a :meth:`checkpoint` payload."""
+        ...
+
+
+@dataclass(frozen=True)
+class ObserverStreamingDeclaration:
+    """Boundedness facts an observer declares for time-streamed runs.
+
+    An observer never sees the trajectory record, so its state is bounded by
+    the ensemble size unless the implementation accumulates a per-check event
+    list. ``bounded_state`` states that the state (and the final payload) does
+    not grow with the number of integration checks; ``unbounded_events`` marks
+    an observer that appends one record per check or per hit, which a
+    time-streamed job refuses. ``can_stop_batch`` / ``can_fail_job`` report
+    whether the configured observer can end the batch before the planned number
+    of steps, which a consumer that needs the final length cannot accept.
+    """
+
+    bounded_state: bool = False
+    unbounded_events: bool = False
+    can_stop_batch: bool = False
+    can_fail_job: bool = False
+    state_bytes_per_trajectory: int = 0
+
+    @property
+    def streaming_capable(self) -> bool:
+        """Whether the observer may run in a time-streamed job."""
+        return bool(self.bounded_state and not self.unbounded_events)
+
+    @property
+    def can_end_batch_early(self) -> bool:
+        """Whether the configured observer can end a batch before its last step."""
+        return bool(self.can_stop_batch or self.can_fail_job)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-compatible declaration metadata."""
+        return {
+            "bounded_state": self.bounded_state,
+            "unbounded_events": self.unbounded_events,
+            "can_stop_batch": self.can_stop_batch,
+            "can_fail_job": self.can_fail_job,
+            "state_bytes_per_trajectory": self.state_bytes_per_trajectory,
+        }
+
+
+def observer_streaming_declarations(
+    observers: Mapping[str, Any] | None,
+) -> tuple[tuple[str, ObserverStreamingDeclaration], ...]:
+    """Return the streaming declaration of every configured observer.
+
+    An observer that does not implement the declaration is conservatively
+    reported as unbounded, so the planner keeps an undeclared observer on the
+    materialized path instead of guessing.
+    """
+    declarations: list[tuple[str, ObserverStreamingDeclaration]] = []
+    for name, observer in (observers or {}).items():
+        provider = getattr(observer, "streaming_declaration", None)
+        declaration = provider() if callable(provider) else None
+        if not isinstance(declaration, ObserverStreamingDeclaration):
+            declaration = ObserverStreamingDeclaration(bounded_state=False)
+        declarations.append((str(name), declaration))
+    return tuple(declarations)
+
+
+@dataclass(frozen=True)
+class TimeConsumerSupport:
+    """Both halves of a consumer contract, after they have been checked."""
+
+    declaration: Any
+    capabilities: TimeConsumerCapabilities
+    consumer: Any
+
+
+def time_consumer_support(analyser: Any, *, label: str) -> TimeConsumerSupport | None:
+    """Return both halves of the time-consumer contract of one analyser.
+
+    ``None`` means the analyser does not claim time streaming at all. A claim
+    without an implementation, or an implementation that contradicts the
+    declaration, raises :class:`TimeConsumerContractError`: the two halves are
+    checked against each other at planning time so that a declared capability
+    can never run on a missing implementation.
+    """
+    provider = getattr(analyser, "execution_capabilities", None)
+    if not callable(provider):
+        return None
+    capabilities = provider()
+    declaration = getattr(capabilities, "time_streaming", None)
+    if not bool(getattr(capabilities, "supports_time_streaming", False)):
+        if declaration is not None:
+            raise TimeConsumerContractError(
+                f"analyser {label!r} declares a time streaming contract but "
+                "reports supports_time_streaming=False"
+            )
+        return None
+    if declaration is None:
+        raise TimeConsumerContractError(
+            f"analyser {label!r} reports supports_time_streaming=True without a "
+            "TimeStreamingDeclaration, so its bounded state cannot be planned"
+        )
+    factory = getattr(analyser, "time_consumer", None)
+    if not callable(factory):
+        raise TimeConsumerContractError(
+            f"analyser {label!r} declares time streaming but implements no "
+            "TimeConsumer: add time_consumer() returning a consumer with "
+            "prepare/consume/finalize/checkpoint/restore, or drop the "
+            "declaration"
+        )
+    consumer = factory()
+    if consumer is None:
+        raise TimeConsumerContractError(
+            f"analyser {label!r} declares time streaming but time_consumer() "
+            "returned None; a declared capability without an implementation is "
+            "not a capability"
+        )
+    missing = [
+        name
+        for name in (*_TIME_CONSUMER_METHODS, "capabilities")
+        if not callable(getattr(consumer, name, None))
+    ]
+    if missing:
+        raise TimeConsumerContractError(
+            f"time consumer of analyser {label!r} does not implement "
+            f"{missing}; the contract needs prepare/consume/finalize/"
+            "checkpoint/restore/capabilities"
+        )
+    implementation = consumer.capabilities()
+    if not isinstance(implementation, TimeConsumerCapabilities):
+        raise TimeConsumerContractError(
+            f"time consumer of analyser {label!r} returned "
+            f"{type(implementation).__name__} from capabilities(); expected "
+            "TimeConsumerCapabilities"
+        )
+    _check_consistency(label, declaration, implementation)
+    return TimeConsumerSupport(
+        declaration=declaration,
+        capabilities=implementation,
+        consumer=consumer,
+    )
+
+
+def _check_consistency(label: str, declaration: Any, implementation: Any) -> None:
+    """Reject a declaration that contradicts its implementation."""
+    if implementation.channels_resolved_at_runtime and int(declaration.real_channels):
+        raise TimeConsumerContractError(
+            f"time consumer of analyser {label!r} resolves its channels at run "
+            f"time but declares real_channels={declaration.real_channels}"
+        )
+    if not implementation.bounded_state:
+        raise TimeConsumerContractError(
+            f"time consumer of analyser {label!r} declares an unbounded cross-chunk "
+            "state; a time-streamed plan needs a bounded state"
+        )
+    deltas: list[str] = []
+    if int(implementation.max_lookahead_samples) != int(
+        declaration.max_lookahead_samples
+    ):
+        deltas.append(
+            "max_lookahead_samples "
+            f"declared {declaration.max_lookahead_samples}, implemented "
+            f"{implementation.max_lookahead_samples}"
+        )
+    if int(implementation.max_history_samples) > int(declaration.max_lookahead_samples):
+        deltas.append(
+            f"retains {implementation.max_history_samples} history samples but "
+            f"declares max_lookahead_samples={declaration.max_lookahead_samples}"
+        )
+    if declaration.requires_known_length and implementation.supports_early_termination:
+        deltas.append(
+            "declares requires_known_length=True but the implementation claims "
+            "supports_early_termination=True"
+        )
+    if int(implementation.state_bytes_per_trajectory) != int(
+        declaration.state_bytes_per_trajectory
+    ) or int(implementation.state_bytes_per_point) != int(
+        declaration.state_bytes_per_point
+    ):
+        deltas.append(
+            "state sizes declared "
+            f"({declaration.state_bytes_per_trajectory}/"
+            f"{declaration.state_bytes_per_point}) but implemented "
+            f"({implementation.state_bytes_per_trajectory}/"
+            f"{implementation.state_bytes_per_point})"
+        )
+    if implementation.requires_sampling_stride is not None and (
+        declaration.sampling_stride is not None
+        and int(implementation.requires_sampling_stride)
+        != int(declaration.sampling_stride)
+    ):
+        deltas.append(
+            f"sampling stride declared {declaration.sampling_stride}, "
+            f"implemented {implementation.requires_sampling_stride}"
+        )
+    if deltas:
+        raise TimeConsumerContractError(
+            f"time consumer of analyser {label!r} disagrees with its "
+            "TimeStreamingDeclaration: " + "; ".join(deltas)
+        )
+
+
+def owned_copy(samples: Any, backend: Any = None) -> Any:
+    """Return a copy of a borrowed chunk array with an independent lifetime.
+
+    A chunk view lives only for the duration of ``consume``: the next fused
+    integrator call overwrites it. Anything a consumer keeps — history, a last
+    state, cross-stream data — must be copied through this helper first.
+    """
+    if backend is not None:
+        copier = getattr(backend, "copy", None)
+        if callable(copier):
+            return copier(samples)
+    copier = getattr(samples, "copy", None)
+    if callable(copier):
+        return copier()
+    raise TypeError(
+        f"cannot copy a borrowed chunk array of type {type(samples).__name__}"
+    )

@@ -55,9 +55,12 @@ RngRecoverability
     ``exact`` / ``replay_only`` / ``unsupported``.
 RngCapabilities
     Backend-neutral capability record of one RNG algorithm.
+RngHandleFootprint
+    Backend-declared host/device bytes one live generator handle occupies.
 RngState
     Portable snapshot of one RNG handle at one exact stream position.
-rng_capabilities, export_rng_state, restore_rng_state, require_exact_rng_state
+rng_capabilities, rng_handle_footprint, export_rng_state, restore_rng_state,
+require_exact_rng_state
     Capability-gated helper functions callers use so a backend that cannot
     export state fails clearly instead of returning ``None``.
 encode_state_payload, decode_state_payload
@@ -84,6 +87,7 @@ __all__ = [
     "RNG_STATE_FORMAT",
     "RNG_STATE_VERSION",
     "RngCapabilities",
+    "RngHandleFootprint",
     "RngRecoverability",
     "RngState",
     "RngStateError",
@@ -95,6 +99,7 @@ __all__ = [
     "require_exact_rng_state",
     "restore_rng_state",
     "rng_capabilities",
+    "rng_handle_footprint",
 ]
 
 #: Envelope identifier of an exported RNG state.
@@ -163,6 +168,48 @@ class RngCapabilities:
     def exports_state(self) -> bool:
         """Whether an exact, restorable state snapshot can be exported."""
         return self.recoverability is RngRecoverability.EXACT
+
+
+@dataclass(frozen=True)
+class RngHandleFootprint:
+    """Backend-declared memory footprint of one *live* generator handle.
+
+    A generator handle is not a few bytes: a NumPy ``Generator`` carries a
+    boxed bit-generator state, and a device generator keeps its whole cuRAND
+    state on the device (the XORWOW state buffer is 1.3 MiB on the verified
+    CuPy build). A memory plan that bills a fixed constant for every handle
+    therefore under-counts a device ensemble by orders of magnitude.
+
+    ``host_bytes``/``device_bytes`` are the backend's own declaration at one
+    memory location; ``measured`` marks a declaration the backend measured or
+    read from the live handle rather than a rounded-up bound; ``note`` carries
+    the provenance of the number. Callers apply their own safety factor on top.
+    """
+
+    host_bytes: int = 0
+    device_bytes: int = 0
+    measured: bool = False
+    note: str = ""
+
+    def __post_init__(self) -> None:
+        """Reject negative sizes."""
+        if self.host_bytes < 0 or self.device_bytes < 0:
+            raise ValueError("RNG handle footprint sizes must be non-negative")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-compatible footprint metadata."""
+        return {
+            "host_bytes": self.host_bytes,
+            "device_bytes": self.device_bytes,
+            "measured": self.measured,
+            "note": self.note,
+        }
+
+
+#: Billed for one handle of a backend that declares no footprint at all. It is
+#: deliberately larger than every shipped backend's declaration, so an unknown
+#: backend is over-billed rather than under-billed.
+_UNDECLARED_HANDLE_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -313,6 +360,36 @@ def rng_capabilities(backend: Any) -> RngCapabilities:
         algorithm="unknown",
         recoverability=RngRecoverability.UNSUPPORTED,
         notes=f"{type(backend).__name__} does not declare an RNG state contract",
+    )
+
+
+def rng_handle_footprint(backend: Any, rng: Any | None = None) -> RngHandleFootprint:
+    """Return the memory footprint one live generator handle of a backend uses.
+
+    The backend's own declaration (:meth:`BackendBase.rng_handle_footprint`) is
+    authoritative: it knows which generator it creates and where the state
+    lives. A backend that declares nothing is billed
+    :data:`_UNDECLARED_HANDLE_BYTES` at *both* locations, because nothing says
+    where an unknown backend keeps its generator state: over-billing an unknown
+    backend is safe, under-billing one is not. ``rng`` is an optional live
+    handle a backend may use to refine its declaration.
+    """
+    query = getattr(backend, "rng_handle_footprint", None)
+    footprint = query(rng) if callable(query) else None
+    if isinstance(footprint, RngHandleFootprint):
+        return footprint
+    name = str(
+        getattr(backend, "backend_name", lambda: None)() or type(backend).__name__
+    )
+    return RngHandleFootprint(
+        host_bytes=_UNDECLARED_HANDLE_BYTES,
+        device_bytes=_UNDECLARED_HANDLE_BYTES,
+        measured=False,
+        note=(
+            f"{name} declares no RNG handle footprint; billed conservatively at "
+            "both host and device because the location of its generator state "
+            "is unknown"
+        ),
     )
 
 

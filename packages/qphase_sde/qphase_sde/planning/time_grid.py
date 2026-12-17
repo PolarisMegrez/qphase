@@ -28,6 +28,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 __all__ = [
+    "ChunkSampling",
     "SamplingSchedule",
     "SDETimeGrid",
     "mode_columns",
@@ -122,6 +123,35 @@ def _positive_stride(stride: int) -> int:
 
 
 @dataclass(frozen=True)
+class ChunkSampling:
+    """The samples one integration chunk ``(k0, k1]`` must return and return-to.
+
+    ``steps`` are the absolute integration steps the chunk has to save — the
+    union of the sampling grids that are active in this run — and ``offsets``
+    are the same values relative to ``k0``. ``analysis_rows`` selects which
+    rows of the returned sample block belong to the analysis grid
+    (``None`` means every row, the common single-grid case), and
+    ``analysis_range`` is the half-open range of analysis sample indices the
+    chunk first reaches. The output grid of the published trajectory carries
+    the same two fields.
+    """
+
+    k0: int
+    k1: int
+    steps: tuple[int, ...]
+    offsets: tuple[int, ...]
+    analysis_rows: tuple[int, ...] | None
+    analysis_range: tuple[int, int]
+    output_rows: tuple[int, ...] | None
+    output_range: tuple[int, int] | None
+
+    @property
+    def n_saved(self) -> int:
+        """Number of samples the chunk returns."""
+        return len(self.steps)
+
+
+@dataclass(frozen=True)
 class SamplingSchedule:
     """Analysis and trajectory-output sampling over one integer time grid.
 
@@ -207,6 +237,80 @@ class SamplingSchedule:
         """``save_steps`` relative to the chunk start ``k0``."""
         k0 = int(k0)
         return tuple(step - k0 for step in self.save_steps(k0, k1))
+
+    def chunk_sampling(self, k0: int, k1: int) -> ChunkSampling:
+        """Return the union save offsets and the per-grid row selection.
+
+        Two grids that sample the same run at different strides must both be
+        served by one integrator call, so the call returns the union of their
+        sample steps and each logical consumer picks its own rows and its own
+        column mapping afterwards (§5.1). The single-grid case — the analysis
+        grid alone, or an output grid that divides it — takes the closed-form
+        path and builds no intermediate set.
+        """
+        k0 = int(k0)
+        k1 = int(k1)
+        warmup = self.grid.warmup_steps
+        analysis_range = self.analysis_range(k0, k1)
+        output_range = self.output_range(k0, k1)
+        analysis_stride = int(self.analysis_stride)
+        output_stride = None if self.output_stride is None else int(self.output_stride)
+        if k1 <= k0:
+            return ChunkSampling(
+                k0=k0,
+                k1=k1,
+                steps=(),
+                offsets=(),
+                analysis_rows=(),
+                analysis_range=analysis_range,
+                output_rows=None if output_range is None else (),
+                output_range=output_range,
+            )
+        if output_stride is None:
+            start, stop = analysis_range
+            first = warmup + start * analysis_stride
+            steps = tuple(
+                range(first, warmup + stop * analysis_stride, analysis_stride)
+            )
+            return ChunkSampling(
+                k0=k0,
+                k1=k1,
+                steps=steps,
+                offsets=tuple(step - k0 for step in steps) if steps else (),
+                analysis_rows=None if steps else (),
+                analysis_range=analysis_range,
+                output_rows=None,
+                output_range=None,
+            )
+        # Both grids are active: build the union and remember which row each
+        # grid owns, so one physical call serves both without resampling.
+        rows: dict[int, list[int]] = {}
+        for stride, (start, stop) in (
+            (analysis_stride, analysis_range),
+            (output_stride, output_range or (0, 0)),
+        ):
+            for index in range(start, stop):
+                rows.setdefault(warmup + index * stride, [])
+        steps = tuple(sorted(rows))
+        position = {step: index for index, step in enumerate(steps)}
+        analysis_steps = [
+            warmup + index * analysis_stride for index in range(*analysis_range)
+        ]
+        output_steps = [
+            warmup + index * output_stride for index in range(*(output_range or (0, 0)))
+        ]
+        analysis_rows = tuple(position[step] for step in analysis_steps)
+        output_rows = tuple(position[step] for step in output_steps)
+        return ChunkSampling(
+            k0=k0,
+            k1=k1,
+            steps=steps,
+            offsets=tuple(step - k0 for step in steps),
+            analysis_rows=analysis_rows,
+            analysis_range=analysis_range,
+            output_rows=output_rows,
+            output_range=output_range,
+        )
 
     @property
     def strides(self) -> tuple[int, ...]:

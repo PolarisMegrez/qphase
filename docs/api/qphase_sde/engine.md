@@ -64,8 +64,10 @@ memory ~ n_traj * ((t1 - t0) / (dt * analysis_stride)) * n_modes * dtype_bytes
 
 Trajectory output is configured separately. `trajectory_output: null` publishes
 no `trajectories` product; `{stride: N, modes: [...]}` keeps every `N`-th
-integration step of the selected physical modes, and `stride` must be an
-integer multiple of `analysis_stride`:
+integration step of the selected physical modes. The two sampling grids are
+independent: one integrator call returns the union of both grids and each
+consumer keeps its own columns, so `stride` needs no relation to
+`analysis_stride`:
 
 ```yaml
 engine:
@@ -121,10 +123,18 @@ asks for `time_streaming: "off"`. The execution plan records the requested
 policy, the resolved strategy and every blocker (`time_streaming_requested`,
 `time_streaming_resolved`, `streaming_blockers`, plus the full `time_plan` and
 `budget` sections). `required` fails at planning time, before anything is
-allocated, when no bounded time plan exists. A plan that does resolve to the
-streaming strategy is refused by the execution entry point with an explicit
-error, because this build does not yet wire the time-chunked runtime; the
-materialized reference path is never refused.
+allocated, when no bounded time plan exists. A plan that resolves to the
+streaming strategy runs the time-chunked runtime: each trajectory batch
+advances chunk by chunk and hands its samples to the time consumers of the
+analyser graph, so no whole-record buffer is allocated. A chunk-local transform
+chain is executed by that loop: one transform runs once per chunk however many
+successors read its output, and the samples its lookahead holds back are
+delivered to the successors before they are finalized. What this build still
+cannot wire is refused with a located error instead of being run on the
+materialized path: a product that would have to be *published* while the run
+advances (the trajectory record, or a chunk-local transform output) needs an
+incremental writer, and a chunk-local transform that feeds no successor would
+be dropped silently. The materialized reference path is never refused.
 
 ## `mode: analyze`
 

@@ -38,10 +38,18 @@ random number is drawn.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from qphase.data import DataKind
+
+from qphase_sde.contracts.streaming import (
+    ObserverStreamingDeclaration,
+    TimeConsumerContractError,
+    observer_streaming_declarations,
+    time_consumer_support,
+)
 
 from .memory import _analyzer_capabilities
 from .plans import SDEMemoryPlanningError, TimeBlocker, TimePlan
@@ -178,6 +186,7 @@ def typed_time_scope(
     analysis_stride: int,
     sample_dt: float | None = None,
     observers_present: bool = False,
+    observers: Mapping[str, Any] | None = None,
     job: str | None = None,
 ) -> TimeScope:
     """Assign every graph node to a time phase and report blocking facts.
@@ -239,6 +248,39 @@ def typed_time_scope(
             )
         )
 
+    observer_declarations = observer_streaming_declarations(observers)
+    # An observer that is configured but whose declaration was not handed over
+    # is treated as one that may end the batch at any check: assuming less
+    # would let an early stop truncate a length-dependent segmentation.
+    observer_early_stop = (
+        bool(observers_present)
+        if observers is None
+        else any(
+            declaration.can_end_batch_early for _, declaration in observer_declarations
+        )
+    )
+    for observer_name, observer_declaration in observer_declarations:
+        if observer_declaration.streaming_capable:
+            continue
+        block(
+            "unbounded_observer_state",
+            (
+                f"observer {observer_name!r} does not declare a bounded state, "
+                "so the working set of a time-streamed run cannot be bounded"
+            ),
+            products=(),
+            missing="bounded_observer_state",
+            required=(
+                "an observer that declares a state and payload bounded in the "
+                "number of checks"
+            ),
+            available=(f"observer {observer_name!r}: {observer_declaration.to_dict()}"),
+            remedy=(
+                "declare Observer.streaming_declaration() with a bounded state, "
+                'or set time_streaming: "off" for the materialized reference path'
+            ),
+        )
+
     for node in graph.topological_order():
         label = node.node_id.removeprefix("analyser.")
         analyser = analysers.get(label)
@@ -246,11 +288,16 @@ def typed_time_scope(
             _analyzer_capabilities(analyser) if analyser is not None else None
         )
         declaration = None if capabilities is None else capabilities.time_streaming
-        streamable = bool(
-            capabilities is not None
-            and capabilities.supports_time_streaming
-            and declaration is not None
-        )
+        # Both halves of the time contract are required: the declaration alone
+        # is not a capability and neither is an implementation alone.
+        support = None
+        contract_error: str | None = None
+        if analyser is not None and capabilities is not None:
+            try:
+                support = time_consumer_support(analyser, label=label)
+            except TimeConsumerContractError as error:
+                contract_error = str(error)
+        streamable = support is not None
         dep_phases = {
             dep: phases[dep] for dep in predecessors[node.node_id] if dep in phases
         }
@@ -330,15 +377,48 @@ def typed_time_scope(
             continue
 
         # -- capability gate -------------------------------------------------
+        if support is not None and bool(
+            support.capabilities.channels_resolved_at_runtime
+        ):
+            # A declaration that states no channel count cannot size its own
+            # accumulators; the bound would silently be a one-channel one.
+            block(
+                "undeclared_time_streaming_channels",
+                "resolves the channels it materializes from the recorded "
+                "signal at run time, so the declaration cannot state the size "
+                "of its bounded state and the plan cannot size it",
+                node=node,
+                products=output_names,
+                missing="declared_channel_count",
+                required="a declaration whose real_channels matches the modes it reads",
+                available=(
+                    f"real_channels={support.declaration.real_channels}, "
+                    "state_bytes_per_trajectory="
+                    f"{support.declaration.state_bytes_per_trajectory}"
+                ),
+                remedy=(
+                    "configure the analyser's modes explicitly so its bounded "
+                    "state is declarable, or run the materialized reference path"
+                ),
+            )
+            continue
         if not streamable:
             materialized_axis = bool(
                 capabilities is not None
                 and capabilities.requires_materialized_time_axis
             )
             block(
-                "materialized_time_axis" if materialized_axis else "no_time_streaming",
                 (
-                    "requires the whole materialized time axis, so it has no "
+                    "time_consumer_contract_mismatch"
+                    if contract_error is not None
+                    else "materialized_time_axis"
+                    if materialized_axis
+                    else "no_time_streaming"
+                ),
+                (
+                    contract_error
+                    if contract_error is not None
+                    else "requires the whole materialized time axis, so it has no "
                     "bounded chunk path"
                     if materialized_axis
                     else "does not support incremental time-chunk consumption"
@@ -346,14 +426,24 @@ def typed_time_scope(
                 node=node,
                 products=output_names,
                 missing=(
-                    "bounded_time_axis_processing"
+                    "time_consumer_implementation"
+                    if contract_error is not None
+                    else "bounded_time_axis_processing"
                     if materialized_axis
                     else "supports_time_streaming"
                 ),
                 required=("an analyser that declares a bounded time-chunk contract"),
-                available="the analyser declares no time streaming contract",
+                available=(
+                    contract_error
+                    if contract_error is not None
+                    else "the analyser declares no time streaming contract"
+                ),
                 remedy=(
-                    'use time_streaming: auto or "off" to run the materialized '
+                    "implement the TimeConsumer contract the declaration "
+                    "promises, or drop the declaration and run the materialized "
+                    "reference path"
+                    if contract_error is not None
+                    else 'use time_streaming: auto or "off" to run the materialized '
                     "reference path within budget, or select an analyser with a "
                     "time-streaming implementation"
                 ),
@@ -447,7 +537,7 @@ def typed_time_scope(
                         "drop the analyser dt override or run the materialized path"
                     ),
                 )
-            if declaration.requires_known_length and observers_present:
+            if declaration.requires_known_length and observer_early_stop:
                 block(
                     "unknown_length_with_early_stop",
                     "segments its statistics by the final record length, but a "
@@ -594,6 +684,7 @@ def resolve_time_plan(
     writer_available: bool,
     writer_provider: str,
     writer_reason: str = "",
+    observer_declarations: tuple[tuple[str, ObserverStreamingDeclaration], ...] = (),
     job: str | None = None,
 ) -> TimePlan:
     """Resolve the time policy of one job into a :class:`~.plans.TimePlan`.
@@ -633,33 +724,68 @@ def resolve_time_plan(
                 )
             )
         else:
-            # Observer payloads and a retained trajectory are the only outputs;
-            # no analyser consumes the record along time, so there is nothing
-            # for a time phase to consume. The observer contract does not
-            # declare whether its payloads are bounded, so the V1 planner keeps
-            # such a job on the materialized path and says so.
-            blockers.append(
-                TimeBlocker(
-                    code="no_time_consumer",
-                    reason=(
-                        "the job configures no analyser: neither observer "
-                        "payloads nor a retained trajectory are consumed along "
-                        "time, so there is no time-phase consumer to plan"
-                    ),
-                    job=job,
-                    blocked_axis="time",
-                    missing_capability="time_phase_consumer",
-                    required=(
-                        "at least one analyser that consumes the record along time"
-                    ),
-                    available="observer payloads and/or trajectory_output only",
-                    remedy=(
-                        "add an analyser whose declaration supports time "
-                        'streaming, or set time_streaming: "off" for the '
-                        "materialized reference path"
-                    ),
+            # No analyser consumes the record along time. An observer-only job
+            # can still stream when every configured observer declares a state
+            # and payload bounded in the number of checks: the record is then
+            # advanced chunk by chunk and discarded, and only the observer's
+            # small products are kept. Without such a declaration there is
+            # nothing whose boundedness can be planned.
+            unbounded = [
+                name
+                for name, declaration in observer_declarations
+                if not declaration.streaming_capable
+            ]
+            if unbounded:
+                blockers.append(
+                    TimeBlocker(
+                        code="unbounded_observer_state",
+                        reason=(
+                            "the job configures no analyser, and observer(s) "
+                            f"{sorted(unbounded)!r} do not declare a state "
+                            "bounded in the number of checks"
+                        ),
+                        job=job,
+                        blocked_axis="time",
+                        missing_capability="bounded_observer_state",
+                        required=(
+                            "observers whose state and payload stay bounded, or "
+                            "an analyser that consumes the record along time"
+                        ),
+                        available=(
+                            f"observers {sorted(unbounded)!r} without a bounded "
+                            "state declaration"
+                        ),
+                        remedy=(
+                            "declare Observer.streaming_declaration(), or set "
+                            'time_streaming: "off" for the materialized '
+                            "reference path"
+                        ),
+                    )
                 )
-            )
+            elif not observer_declarations:
+                blockers.append(
+                    TimeBlocker(
+                        code="no_time_consumer",
+                        reason=(
+                            "the job configures no analyser and no observer: "
+                            "nothing consumes the record along time, so there is "
+                            "no time-phase consumer to plan"
+                        ),
+                        job=job,
+                        blocked_axis="time",
+                        missing_capability="time_phase_consumer",
+                        required=(
+                            "at least one analyser that consumes the record along "
+                            "time, or an observer with a bounded state declaration"
+                        ),
+                        available="trajectory_output only",
+                        remedy=(
+                            "add an analyser whose declaration supports time "
+                            'streaming, or set time_streaming: "off" for the '
+                            "materialized reference path"
+                        ),
+                    )
+                )
         if adaptive:
             blockers.append(
                 TimeBlocker(
@@ -775,8 +901,13 @@ def resolve_time_plan(
         ),
         max_delay_chunks=(
             0
-            if scope is None or max_chunk_samples < 1
-            else math.ceil(scope.max_lookahead_samples / max_chunk_samples)
+            if scope is None or scope.max_lookahead_samples < 1
+            else math.ceil(
+                scope.max_lookahead_samples
+                * int(schedule.analysis_stride)
+                / max(1, chunk_profile["chunk_steps"])
+            )
+            + 1
         ),
         statistical_blocks=1 if scope is None else scope.statistical_blocks,
         record_samples=record_samples,

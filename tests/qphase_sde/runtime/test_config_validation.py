@@ -160,11 +160,20 @@ def test_trajectory_output_requires_a_stride_object(payload):
         EngineConfig(trajectory_output=payload)
 
 
-def test_trajectory_stride_must_be_a_multiple_of_the_analysis_stride():
-    with pytest.raises(ValidationError, match="integer multiple"):
-        EngineConfig(analysis_stride=4, trajectory_output={"stride": 6})
-    accepted = EngineConfig(analysis_stride=4, trajectory_output={"stride": 12})
-    assert accepted.trajectory_output.stride == 12
+@pytest.mark.parametrize(
+    ("analysis_stride", "output_stride"),
+    [(4, 6), (4, 12), (3, 2), (1, 4), (2, 2)],
+)
+def test_analysis_and_trajectory_strides_are_independent(
+    analysis_stride, output_stride
+):
+    """Two sampling grids are legal together; V1 returns their union (§5.1)."""
+    config = EngineConfig(
+        analysis_stride=analysis_stride,
+        trajectory_output={"stride": output_stride},
+    )
+    assert config.analysis_stride == analysis_stride
+    assert config.trajectory_output.stride == output_stride
 
 
 # ---------------------------------------------------------------------------

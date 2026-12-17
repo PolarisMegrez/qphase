@@ -25,6 +25,7 @@ from ..contracts.analyser import (
     AnalyserExecutionCapabilities,
     AnalyserWorkspaceEstimate,
     AnalyserWorkspaceRequest,
+    TimeStreamingDeclaration,
 )
 from ..contracts.quantities import SDEMomentFamilySchema, SDEQuantity
 from ..products import TypedAxisSpec, assemble_typed_product, stack_payload_leaves
@@ -123,9 +124,18 @@ class MomentStatisticsAnalyser(Analyser):
         return AnalyserExecutionCapabilities(
             preferred_location="backend",
             supports_trajectory_batching=True,
-            supports_time_streaming=False,
+            supports_time_streaming=True,
             supports_scan_tiling=True,
+            time_streaming=_time_streaming_declaration(
+                cast(MomentStatisticsConfig, self.config)
+            ),
         )
+
+    def time_consumer(self) -> Any:
+        """Return the time-chunk consumer that complements the declaration."""
+        from .moment_statistics_stream import MomentStatisticsTimeConsumer
+
+        return MomentStatisticsTimeConsumer(self)
 
     def workspace(self, request: AnalyserWorkspaceRequest) -> AnalyserWorkspaceEstimate:
         config = cast(MomentStatisticsConfig, self.config)
@@ -145,24 +155,16 @@ class MomentStatisticsAnalyser(Analyser):
         total_n_traj = request.total_n_traj or request.n_traj
         batch_count = math.ceil(total_n_traj / request.n_traj)
         occupation_payload = total_n_traj * n_modes * request.real_itemsize
-        product_payload = (
-            total_n_traj * n_modes * n_modes * request.real_itemsize
-        )
+        product_payload = total_n_traj * n_modes * n_modes * request.real_itemsize
         trajectory_payload = occupation_payload + product_payload
-        fixed_payload = (
-            block_payload
-            + 2 * config.time_blocks * 8
-            + n_modes * 8
-        )
+        fixed_payload = block_payload + 2 * config.time_blocks * 8 + n_modes * 8
         # Finalize holds the batch payloads and concatenated arrays together.
         # The g2 jackknife then adds leave-one-out occupation/product arrays,
         # product-shaped values, and conservative finite/arithmetic temporaries.
         payload_and_concatenate = 2 * trajectory_payload
         jackknife_workspace = occupation_payload + 5 * product_payload
         retained_host_bytes = (
-            payload_and_concatenate
-            + jackknife_workspace
-            + batch_count * fixed_payload
+            payload_and_concatenate + jackknife_workspace + batch_count * fixed_payload
         )
         if request.backend_name == "cupy":
             return AnalyserWorkspaceEstimate(
@@ -597,6 +599,54 @@ def _block_boundaries(n_samples: int, requested: int, minimum: int) -> np.ndarra
     maximum = max(1, n_samples // minimum)
     count = min(requested, maximum)
     return np.linspace(0, n_samples, count + 1, dtype=int)
+
+
+def _time_streaming_declaration(
+    config: MomentStatisticsConfig,
+) -> TimeStreamingDeclaration:
+    """Bounded-state facts of the moment-statistics time consumer.
+
+    The state is one accumulator per selected mode and pair (§7.1), plus the
+    per-segment sums of ``time_blocks``. The statistical segmentation divides
+    the *valid* record into ``floor(k * S / K)`` samples, so it needs the final
+    length: a possible early stop of the ensemble is not compatible with it and
+    the declaration says so instead of segmenting a truncated record.
+    """
+    blocks = int(config.time_blocks)
+    if config.modes is None:
+        # The channel count is resolved from the recorded signal at run time;
+        # without it neither the number of moment channels nor the size of the
+        # joint-moment accumulators can be stated, so the declaration reports
+        # zero channels and the planner refuses to size it. Configuring the
+        # modes explicitly makes the bounded state declarable.
+        return TimeStreamingDeclaration(
+            max_lookahead_samples=0,
+            real_channels=0,
+            statistical_blocks=blocks,
+            retains_covariance=True,
+            state_bytes_per_trajectory=0,
+            state_bytes_per_point=0,
+            sampling_stride=None,
+            supports_early_termination=False,
+            requires_known_length=True,
+        )
+    n_modes = len(config.modes)
+    # Per trajectory: the total sums and the per-segment sums of ``n_i`` and
+    # ``n_i n_j``, each with its Neumaier compensation term.
+    per_trajectory = 2 * (1 + blocks) * (n_modes + n_modes * n_modes) * 8
+    # Per point: the sample counts and the segment boundaries.
+    per_point = blocks * 8 + (blocks + 1) * 8
+    return TimeStreamingDeclaration(
+        max_lookahead_samples=0,
+        real_channels=n_modes,
+        statistical_blocks=blocks,
+        retains_covariance=True,
+        state_bytes_per_trajectory=per_trajectory,
+        state_bytes_per_point=per_point,
+        sampling_stride=None,
+        supports_early_termination=False,
+        requires_known_length=True,
+    )
 
 
 def _symmetric(matrix: np.ndarray) -> np.ndarray:

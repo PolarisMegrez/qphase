@@ -42,6 +42,8 @@ from qphase_sde.planning import (
     plan_json,
 )
 
+from ..conftest import StubTimeConsumer
+
 MIB = 1024**2
 GIB = 1024**3
 
@@ -91,6 +93,12 @@ class _TimeAnalyser:
             supports_time_streaming=self.declaration is not None,
             time_streaming=self.declaration,
         )
+
+    def time_consumer(self):
+        """Return the implementation half of a declared time-streaming contract."""
+        if self.declaration is None:
+            return None
+        return StubTimeConsumer(self.declaration)
 
     def workspace(self, request):
         del request
@@ -538,7 +546,7 @@ def test_plan_json_exports_the_section_4_2_manifest():
         "scan_finalize",
     ]
     assert budget["device_peak_bytes"] == plan["memory"]["estimated_device_peak_bytes"]
-    assert budget["device_cache_pool_bytes"] == (
+    assert budget["device_budget_headroom_bytes"] == (
         plan["budget_bytes"] - budget["device_peak_bytes"]
     )
 
@@ -722,14 +730,15 @@ def test_fifty_million_step_plan_only_smoke():
 
 def test_fifty_million_steps_without_time_capable_declarations_is_refused():
     """``required`` with real (non-streaming) declarations fails at planning."""
-    from qphase_sde.analyser.moment_statistics import MomentStatisticsAnalyser
+    from qphase_sde.analyser.coherence_matrix import CoherenceMatrixAnalyser
 
-    analyser = MomentStatisticsAnalyser(modes=[0, 1, 2])
+    analyser = CoherenceMatrixAnalyser(modes=[0, 1, 2])
+    assert analyser.execution_capabilities().supports_time_streaming is False
     graph = ProductGraph(
         nodes=[
             ProductNode(
                 node_id="analyser.moments",
-                producer="analyser:moment_statistics",
+                producer="analyser:coherence_matrix",
                 requirements=list(analyser.input_requirements()),
                 outputs=list(analyser.output_specs(label="moments")),
             )
@@ -789,7 +798,14 @@ class _CountingEuler(EulerMaruyama):
         return super().step(y, t, dt, model, noise, be, **kwargs)
 
 
-def test_engine_execution_entry_refuses_a_time_streamed_plan():
+def test_engine_refuses_a_streamed_plan_its_runtime_cannot_wire():
+    """A plan whose time phase disagrees with its implementation is refused.
+
+    The planner accepts the graph because every node declares a time contract,
+    but a node planned as a chunk-local transform must implement a ``transform``
+    consumer. Refusing it here keeps the runtime from executing a chunk node as
+    a reducer (or the other way round) before any integration step runs.
+    """
     backend = _CountingNumpyBackend()
     integrator = _CountingEuler()
     config = EngineConfig(
@@ -814,7 +830,9 @@ def test_engine_execution_entry_refuses_a_time_streamed_plan():
         product_graph=_chain_graph(),
     )
 
-    with pytest.raises(StreamedPlanUnavailableError, match="time-chunked runtime"):
+    with pytest.raises(
+        StreamedPlanUnavailableError, match="must agree on whether the node"
+    ):
         engine.run()
 
     assert backend.rng_calls == 0
@@ -823,7 +841,7 @@ def test_engine_execution_entry_refuses_a_time_streamed_plan():
 
 
 def test_engine_runs_the_materialized_path_when_streaming_is_off():
-    """A real analyser declares no time streaming, so the job runs as before."""
+    """``time_streaming: "off"`` keeps the whole-record reference path."""
     from qphase.core.registry import discovery, registry
     from qphase_sde.graph import compile_product_graph
 
@@ -848,7 +866,7 @@ def test_engine_runs_the_materialized_path_when_streaming_is_off():
         seed=5,
         ic=[["1.0+0.0j", "0.0+0.0j", "0.0+0.0j"]],
         rng_group_size=4,
-        time_streaming="auto",
+        time_streaming="off",
         trajectory_output=None,
     )
     engine = Engine(
@@ -864,6 +882,8 @@ def test_engine_runs_the_materialized_path_when_streaming_is_off():
     result = engine.run()
     assert integrator.steps > 0
     assert "moments" in result.products
+    resolved = result.metadata["execution_plan"]["time_streaming_resolved"]
+    assert resolved == "materialized"
 
 
 def test_materialized_fallback_keeps_the_full_record_budget():

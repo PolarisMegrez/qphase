@@ -132,7 +132,9 @@ def test_engine_reuses_step_noise_buffer():
             self.noise_buffers = []
 
         def randn_into(self, rng, out):
-            self.noise_buffers.append(id(out))
+            # The pool hands out views of one storage; record the buffer's
+            # data pointer, which is what "reused, not reallocated" means.
+            self.noise_buffers.append(out.__array_interface__["data"][0])
             return super().randn_into(rng, out)
 
     backend = RecordingBackend()

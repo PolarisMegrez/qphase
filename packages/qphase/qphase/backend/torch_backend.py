@@ -20,10 +20,16 @@ from pydantic import Field
 
 from qphase.backend.base import BackendBase as Backend
 from qphase.backend.base import BackendConfigBase
+from qphase.backend.rng_state import RngHandleFootprint
 
 __all__ = [
     "TorchBackend",
 ]
+
+#: One live ``torch.Generator`` handle: ``Generator.get_state()`` returns a
+#: 5,056 B tensor on the verified build (Philox state), rounded up here. A
+#: generator created on a CUDA device keeps that state on the device.
+_TORCH_HANDLE_BYTES: int = 8 * 1024
 
 
 class TorchConfig(BackendConfigBase):
@@ -262,6 +268,26 @@ class TorchBackend(Backend):
         t = torch.randn(*shape, generator=g, device=dev)
         td = _to_torch_dtype(dtype)
         return t.to(dtype=cast(Any, td)) if td is not None else t
+
+    def rng_handle_footprint(self, rng: Any | None = None) -> RngHandleFootprint:
+        """Declare the bytes one live torch generator handle occupies.
+
+        The state lives on the device the generator was created on, so it is
+        billed at that location.
+        """
+        device = self.device()
+        if device is None or str(device).lower().startswith("cpu"):
+            return RngHandleFootprint(
+                host_bytes=_TORCH_HANDLE_BYTES,
+                note="torch.Generator state tensor (5,056 B on the verified build)",
+            )
+        return RngHandleFootprint(
+            device_bytes=_TORCH_HANDLE_BYTES,
+            note=(
+                "torch.Generator state tensor kept on device "
+                f"{device!r} (5,056 B host-side equivalent)"
+            ),
+        )
 
     def spawn_rngs(self, master_seed: int, n: int) -> list[Any]:
         ss = _np.random.SeedSequence(master_seed)

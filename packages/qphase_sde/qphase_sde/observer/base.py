@@ -13,6 +13,7 @@ Public API
 ``ObserverContext`` : Run-scoped context handed to observers at initialize.
 ``ObserverDecision`` : Structured whole-batch control-flow request.
 ``ObserverTriggeredError`` : Raised for an observer ``fail_job`` decision.
+``ObserverStreamingDeclaration`` : Boundedness facts of an observer's state.
 """
 
 from abc import ABC, abstractmethod
@@ -23,10 +24,13 @@ import numpy as np
 from qphase.backend.base import BackendBase
 from qphase.core.protocols import PluginBase, PluginConfigBase
 
+from qphase_sde.contracts.streaming import ObserverStreamingDeclaration
+
 __all__ = [
     "Observer",
     "ObserverContext",
     "ObserverDecision",
+    "ObserverStreamingDeclaration",
     "ObserverTriggeredError",
     "SDEObserverProtocol",
 ]
@@ -191,6 +195,16 @@ class Observer(PluginBase, ABC):
     @abstractmethod
     def finalize(self) -> dict[str, Any]:
         """Return the result payload for the current run."""
+
+    def streaming_declaration(self) -> ObserverStreamingDeclaration:
+        """Return the boundedness facts of this observer instance.
+
+        The base class makes the conservative assumption: an observer that does
+        not declare its state is treated as unbounded, so an observer-only job
+        needs an explicit declaration before it may stream. An implementation
+        that holds only per-trajectory arrays overrides this to report so.
+        """
+        return ObserverStreamingDeclaration(bounded_state=False)
 
     def merge_payloads(self, payloads: list[dict[str, Any]]) -> dict[str, Any]:
         """Concatenate declared per-trajectory fields across ordered batches."""

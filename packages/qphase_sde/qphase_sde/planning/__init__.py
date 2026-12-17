@@ -36,6 +36,7 @@ from .streaming import (
     typed_time_scope,
 )
 from .time_grid import (
+    ChunkSampling,
     SamplingSchedule,
     mode_columns,
     recorded_modes,
@@ -44,6 +45,7 @@ from .time_grid import (
 
 __all__ = [
     "CHUNK",
+    "ChunkSampling",
     "PLANNER_VERSION",
     "SCAN_FINALIZE",
     "TIME_PHASES",

@@ -41,6 +41,7 @@ from qphase.backend.base import BackendBase as Backend
 from qphase.backend.base import BackendConfigBase
 from qphase.backend.rng_state import (
     RngCapabilities,
+    RngHandleFootprint,
     RngRecoverability,
     RngState,
     RngStateUnavailableError,
@@ -54,6 +55,16 @@ _CUPY_VERSION: str = (
     getattr(cp, "__version__", "unknown") if _CUPY_AVAILABLE else "unavailable"
 )
 _CUPY_DEFAULT_BIT_GENERATOR: str = "xorwow"
+
+#: Declared device bytes of one live cuRAND generator handle of this backend.
+#: The XORWOW state buffer of the verified CuPy build is 1,376,256 B (1.3 MiB)
+#: — three orders of magnitude above the few hundred bytes a host generator
+#: needs — so a plan that bills handles as "a small dictionary" under-counts a
+#: device ensemble outright. This is *this backend's* declaration, read from the
+#: live state buffer when a handle exists
+#: (:meth:`CuPyBackend.rng_handle_footprint`), never a generic constant for all
+#: backends; callers add their own safety factor on top.
+_CUPY_HANDLE_BYTES: int = 1_376_256
 
 #: Evidence behind ``CuPyBackend.rng_capabilities().recoverability``; verified
 #: against the installed CuPy, never assumed.
@@ -309,6 +320,33 @@ class CuPyBackend(Backend):
     # -------------------------------------------------------------------------
     # RNG state capability (replay only: cuRAND state is not exportable)
     # -------------------------------------------------------------------------
+
+    def rng_handle_footprint(self, rng: Any | None = None) -> RngHandleFootprint:
+        """Declare the device bytes one live cuRAND generator handle occupies.
+
+        A CuPy generator keeps its whole cuRAND state in a device buffer, so the
+        handle is billed on the device, not the host. The live state buffer is
+        read when a handle is at hand; a plan, which runs before any generator
+        exists, is billed this backend's declared state size.
+        """
+        measured = 0
+        # The handle is either a bare cupy Generator or this backend's wrapper
+        # around one; the private state buffer hangs off its bit generator.
+        generator = getattr(rng, "_gen", rng)
+        bit_generator = getattr(generator, "bit_generator", generator)
+        state = getattr(bit_generator, "_state", None)
+        nbytes = getattr(state, "nbytes", None)
+        if isinstance(nbytes, int) and nbytes > 0:
+            measured = int(nbytes)
+        return RngHandleFootprint(
+            device_bytes=measured or _CUPY_HANDLE_BYTES,
+            measured=measured > 0,
+            note=(
+                f"cupy {_CUPY_VERSION} cuRAND {_CUPY_DEFAULT_BIT_GENERATOR} keeps "
+                f"its state in a device buffer ({_CUPY_HANDLE_BYTES} B declared "
+                "by this backend)"
+            ),
+        )
 
     def rng_capabilities(self) -> RngCapabilities:
         """Report the replay-only RNG state recoverability of CuPy generators.

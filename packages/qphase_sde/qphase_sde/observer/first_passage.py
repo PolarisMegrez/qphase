@@ -40,6 +40,7 @@ from qphase_sde.observer.base import (
     Observer,
     ObserverContext,
     ObserverDecision,
+    ObserverStreamingDeclaration,
 )
 
 __all__ = [
@@ -222,6 +223,23 @@ class FirstPassageObserver(Observer):
     def check_interval_steps(self) -> int:
         """Observer cadence in integration steps."""
         return int(self._cfg.check_interval_steps)
+
+    def streaming_declaration(self) -> ObserverStreamingDeclaration:
+        """Declare a state bounded by the ensemble, never by the checks.
+
+        Its state and final payload are two handfuls of ``n_traj`` arrays, so a
+        time-streamed job can carry it. ``stop_batch``/``fail_job`` may end the
+        batch before the planned step count, which the planner reports.
+        """
+        cfg = self._cfg
+        return ObserverStreamingDeclaration(
+            bounded_state=True,
+            unbounded_events=False,
+            can_stop_batch=cfg.action == "stop_batch",
+            can_fail_job=cfg.action == "fail_job",
+            # hit/censored/4 float arrays/first_hit_step/effective_end_time
+            state_bytes_per_trajectory=8 * 8,
+        )
 
     def initialize(self, context: ObserverContext) -> None:
         """Validate rule operands against the run and reset all state."""

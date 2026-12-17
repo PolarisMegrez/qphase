@@ -30,3 +30,49 @@ def product_payload(product: Any) -> dict[str, Any]:
             target = target.setdefault(key, {})
         target[parts[-1]] = value
     return payload
+
+
+class StubTimeConsumer:
+    """Planning-only time-consumer double.
+
+    It is the *implementation* half of a declared time-streaming contract: the
+    planner checks the two halves against each other, so a declaration-only
+    double would (correctly) be refused. Every runtime entry point raises, so a
+    planning-only test can never accidentally execute it.
+    """
+
+    def __init__(self, declaration: Any) -> None:
+        self.declaration = declaration
+
+    def capabilities(self) -> Any:
+        from qphase_sde.contracts.streaming import TimeConsumerCapabilities
+
+        declaration = self.declaration
+        return TimeConsumerCapabilities(
+            kind="time_reduction",
+            max_lookahead_samples=declaration.max_lookahead_samples,
+            max_history_samples=declaration.max_lookahead_samples,
+            supports_early_termination=declaration.supports_early_termination,
+            state_bytes_per_trajectory=declaration.state_bytes_per_trajectory,
+            state_bytes_per_point=declaration.state_bytes_per_point,
+            requires_sampling_stride=declaration.sampling_stride,
+        )
+
+    def prepare(self, schema: Any, plan: Any, backend: Any) -> Any:  # pragma: no cover
+        raise AssertionError("the planner prepared a time consumer")
+
+    def consume(  # pragma: no cover - planning only
+        self, chunk: Any, state: Any, context: Any
+    ) -> Any:
+        raise AssertionError("the planner consumed a time chunk")
+
+    def finalize(self, state: Any, end: Any) -> Any:  # pragma: no cover
+        raise AssertionError("the planner finalized a time consumer")
+
+    def checkpoint(self, state: Any) -> Any:  # pragma: no cover
+        raise AssertionError("the planner checkpointed a time consumer")
+
+    def restore(  # pragma: no cover - planning only
+        self, snapshot: Any, plan: Any, backend: Any
+    ) -> Any:
+        raise AssertionError("the planner restored a time consumer")

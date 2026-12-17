@@ -18,8 +18,7 @@ Commit protocol (write data, verify, then atomically switch the manifest)
    change behind its back (immutable snapshot / copy-on-write).
 2. ``tx.commit()`` writes every new payload to its blob file (name = SHA-256 of
    the bytes, written through a temporary file and an atomic rename, so an
-   existing blob is never overwritten), then builds the next generation record:
-   the union of the previous generation's entries and this transaction's keys.
+   existing blob is never overwritten), then builds the next generation record.
 3. The manifest — which names every retained generation and its complete entry
    list — is written to a temporary file, flushed, and swapped in with one
    ``os.replace``. That swap is the only publication point: a crash before it
@@ -30,6 +29,34 @@ Commit protocol (write data, verify, then atomically switch the manifest)
    and never deletes the latest generation; a long job therefore commits per
    work unit and reclaims intermediate generations instead of appending a full
    snapshot forever.
+
+Generation numbers and the recovery base
+----------------------------------------
+A generation that is retained is not necessarily every generation that is
+restorable, and a commit must never inherit its entry set from a damaged
+record. The two are therefore kept apart:
+
+* the **generation number** continues the manifest's numbering
+  (``latest_generation + 1``), so numbers stay monotonic even when the newest
+  record is damaged;
+* the **recovery base** is the newest retained generation that verifies
+  completely (every blob present with its recorded byte size and SHA-256, known
+  codec, decodable payload, recorded array shapes and dtypes equal). Only that
+  generation's entries are carried forward into the new one; generations newer
+  than the base are damaged by definition and are dropped from the retained set
+  during the commit that replaces them, so a damaged record can never consume
+  the retention slot of the last valid one;
+* a blob file that already exists under the content address is reused only
+  after its bytes were checked against the payload being committed. A mismatch
+  means the file was damaged, and the commit repairs it atomically (write to a
+  temporary file, then ``os.replace``) instead of publishing a generation that
+  references the damaged content.
+
+Nothing of this depends on in-process state: the base and the blob contents are
+re-derived from the directory on every commit, so a rollback followed by a
+restart in a fresh process is exactly as safe as one in the same process. An
+interrupted repair (or any failure before the manifest swap) leaves the manifest
+untouched, and the last verified generation stays restorable.
 
 Restore semantics
 -----------------
@@ -72,6 +99,28 @@ successfully, and with ``keep_on_success=False`` that removes the whole
 ``.checkpoints`` tree. The store is a trusted local job directory (payloads are
 pickled); it is not a security boundary.
 
+Portability of a payload
+------------------------
+A checkpoint is a durable artifact, so a payload must consist of plain Python
+and NumPy values. Being picklable is **not** enough: an accelerator array
+pickles successfully and still carries a device handle that means nothing in
+another process, and a backend generator pickles into a lock or a private
+buffer. :func:`_check_portable` therefore rejects, with the path of the offending
+value:
+
+* device buffers — anything exposing ``__cuda_array_interface__`` or ``__dlpack__``
+  and any object of an accelerator namespace (cupy, torch, jax, ...);
+* object-dtype NumPy arrays, which would smuggle arbitrary objects past the
+  check;
+* modules, classes, functions and other callables, file objects, generators and
+  iterators, locks and threads.
+
+Converting device state to a portable form is the job of the layer that owns it:
+the SDE snapshot boundary materializes its accumulators on the host
+(``qphase_sde.contracts.snapshot.portable_snapshot_payload``) and validates them
+before they ever reach a transaction. Core then re-validates, so a payload that
+skipped the conversion is refused rather than quietly committed.
+
 Public API
 ----------
 CheckpointManifest, CheckpointGeneration, CheckpointEntry, CheckpointArrayShape
@@ -89,10 +138,12 @@ CheckpointStore
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import pickle
 import shutil
+import types
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -383,12 +434,24 @@ class CheckpointManifest:
 
 @dataclass(frozen=True)
 class CheckpointCommit:
-    """Result of one consistent commit."""
+    """Result of one consistent commit.
+
+    ``reclaimed_generations`` are the generations dropped for age and
+    ``discarded_generations`` the damaged ones dropped so that they can no
+    longer occupy a retention slot; ``reclaimed_blobs`` names the blob files
+    removed after the publication. ``repaired_blobs`` names content-addressed
+    files whose bytes were damaged and were rewritten during this commit, and
+    ``base_generation`` is the verified complete generation this commit carried
+    its unchanged keys over from.
+    """
 
     generation: int
     entries: tuple[CheckpointEntry, ...]
     reclaimed_generations: tuple[int, ...] = ()
     reclaimed_blobs: tuple[str, ...] = ()
+    discarded_generations: tuple[int, ...] = ()
+    repaired_blobs: tuple[str, ...] = ()
+    base_generation: int | None = None
 
     def keys(self) -> tuple[str, ...]:
         """Keys in the committed manifest after this commit, sorted."""
@@ -484,8 +547,106 @@ def _describe_arrays(value: Any) -> tuple[CheckpointArrayShape, ...]:
     return tuple(records[path] for path in sorted(records))
 
 
+#: Modules whose objects own accelerator memory or a private device handle.
+#: Their instances are never portable, however well they pickle.
+_ACCELERATOR_MODULES: tuple[str, ...] = (
+    "cupy",
+    "torch",
+    "jax",
+    "tensorflow",
+    "numba.cuda",
+    "cuda",
+    "pycuda",
+)
+
+#: Plain Python values a checkpoint may hold at any depth.
+_PLAIN_SCALARS = (type(None), bool, int, float, complex, str, bytes, bytearray)
+
+
+def _check_portable(value: Any, path: str = "$", depth: int = 0) -> None:
+    """Reject a payload value that cannot be restored somewhere else.
+
+    The walk is bounded (``_MAX_SHAPE_DEPTH`` levels, ``_MAX_SHAPE_ENTRIES``
+    records per level) and reports the path of the offending value, so the
+    message says which key, list item or mapping entry is not portable.
+    """
+    if isinstance(value, _PLAIN_SCALARS):
+        return
+    if isinstance(value, np.generic):
+        return
+    if isinstance(value, np.ndarray):
+        if value.dtype.hasobject:
+            raise CheckpointError(
+                f"checkpoint payload value {path} is an object-dtype array "
+                f"({value.dtype}); object arrays hide arbitrary Python objects "
+                "and are not portable",
+                code=ErrorCode.CHECKPOINT,
+                hint="Store a numeric array, or serialize the objects yourself.",
+            )
+        return
+    if hasattr(value, "__cuda_array_interface__") or hasattr(value, "__dlpack__"):
+        raise CheckpointError(
+            f"checkpoint payload value {path} of type {type(value).__name__} is a "
+            "device buffer: it carries a device handle and cannot be restored in "
+            "another process",
+            code=ErrorCode.CHECKPOINT,
+            hint="Copy the value to a host numpy array before committing it; the "
+            "SDE snapshot boundary does this in "
+            "qphase_sde.contracts.snapshot.portable_snapshot_payload.",
+        )
+    module = type(value).__module__ or ""
+    if any(
+        module == name or module.startswith(name + ".") for name in _ACCELERATOR_MODULES
+    ):
+        raise CheckpointError(
+            f"checkpoint payload value {path} is a {module}.{type(value).__name__} "
+            "of an accelerator backend; such objects hold device memory or a "
+            "private device handle and are not portable",
+            code=ErrorCode.CHECKPOINT,
+            hint="Materialize backend state to host numpy values before committing it.",
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for index, item in enumerate(list(value)[:_MAX_SHAPE_ENTRIES]):
+            _check_portable(item, f"{path}[{index}]", depth + 1)
+        return
+    if isinstance(value, Mapping):
+        for key in list(value)[:_MAX_SHAPE_ENTRIES]:
+            _check_portable(value[key], f"{path}.{key}", depth + 1)
+        return
+    if isinstance(
+        value,
+        (
+            type,
+            types.ModuleType,
+            types.FunctionType,
+            types.BuiltinFunctionType,
+            types.MethodType,
+        ),
+    ):
+        raise CheckpointError(
+            f"checkpoint payload value {path} is a {type(value).__name__}, which "
+            "names code rather than data and is not portable",
+            code=ErrorCode.CHECKPOINT,
+        )
+    if callable(value) and not hasattr(value, "__dict__"):
+        raise CheckpointError(
+            f"checkpoint payload value {path} of type {type(value).__name__} is a "
+            "callable that cannot be serialized as data",
+            code=ErrorCode.CHECKPOINT,
+        )
+    if isinstance(value, (io.IOBase, types.GeneratorType)) or hasattr(
+        value, "__next__"
+    ):
+        raise CheckpointError(
+            f"checkpoint payload value {path} of type {type(value).__name__} is a "
+            "stream or iterator: it holds an open handle and is not portable",
+            code=ErrorCode.CHECKPOINT,
+        )
+
+
 def _serialize_payload(payload: Any) -> _SerializedPayload:
     """Serialize one payload into an immutable snapshot, or reject it."""
+    _check_portable(payload)
     try:
         data = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
     except Exception as exc:
@@ -496,6 +657,22 @@ def _serialize_payload(payload: Any) -> _SerializedPayload:
             "opaque backend objects.",
         ) from exc
     return _SerializedPayload(data=data, arrays=_describe_arrays(payload))
+
+
+def _blob_holds(path: Path, data: bytes, digest: str) -> bool:
+    """Whether a content-addressed blob file holds exactly ``data``.
+
+    Checked by byte length and by SHA-256 of the bytes read back, so a
+    truncated file, a same-length tampered file and an unexpected file under the
+    address are all recognised instead of being reused.
+    """
+    try:
+        if path.stat().st_size != len(data):
+            return False
+        existing = path.read_bytes()
+    except OSError:
+        return False
+    return len(existing) == len(data) and hashlib.sha256(existing).hexdigest() == digest
 
 
 class CheckpointTransaction:
@@ -687,14 +864,18 @@ class CheckpointStore:
         previous = self._read_manifest()
         latest_generation = 0 if previous is None else (previous.latest_generation or 0)
         number = latest_generation + 1
+        # The number continues the manifest; the *content* is carried over from
+        # the newest generation that verifies completely, never from a damaged
+        # record that merely happens to be the newest one.
+        base, damaged = self._recovery_base(previous)
         entries: dict[str, CheckpointEntry] = {}
-        carry = None if previous is None else previous.latest()
-        if carry is not None:
-            for entry in carry.entries:
+        if base is not None:
+            for entry in base.entries:
                 entries[entry.key] = entry
+        repaired: list[str] = []
         for key in sorted(snapshots):
             snapshot = snapshots[key]
-            digest = self._write_blob(snapshot)
+            digest = self._write_blob(snapshot, repaired=repaired)
             entries[key] = CheckpointEntry(
                 key=key,
                 sha256=digest,
@@ -707,7 +888,14 @@ class CheckpointStore:
             created_at=datetime.now(UTC).isoformat(),
             entries=tuple(entries[key] for key in sorted(entries)),
         )
-        retained = list(previous.generations if previous is not None else ())
+        # A damaged record cannot be restored and must not keep its retention
+        # slot: dropping it here is what protects the last valid generation.
+        discarded = set(damaged)
+        retained = [
+            existing
+            for existing in (previous.generations if previous is not None else ())
+            if existing.generation not in discarded
+        ]
         retained.append(generation)
         reclaimed: list[int] = []
         while len(retained) > self.retain_generations:
@@ -726,22 +914,78 @@ class CheckpointStore:
             entries=generation.entries,
             reclaimed_generations=tuple(reclaimed),
             reclaimed_blobs=reclaimed_blobs,
+            discarded_generations=tuple(sorted(discarded)),
+            repaired_blobs=tuple(sorted(repaired)),
+            base_generation=None if base is None else base.generation,
         )
 
-    def _write_blob(self, snapshot: _SerializedPayload) -> str:
-        """Persist one payload under its content address and return the digest."""
+    def _recovery_base(
+        self, manifest: CheckpointManifest | None
+    ) -> tuple[CheckpointGeneration | None, tuple[int, ...]]:
+        """Return the newest verified complete generation and the damaged ones.
+
+        A generation is verified the way a restore verifies it — every blob
+        present with its recorded size and digest, known codec, decodable
+        payload and the recorded array shapes and dtypes — so "the base a
+        commit carries over from" and "the generation a restore would accept"
+        are the same thing. Only generations *newer* than the base are reported
+        as damaged: older ones are neither inspected nor needed here, and the
+        normal fallback path of :meth:`load_latest` still handles them.
+        """
+        if manifest is None:
+            return None, ()
+        damaged: list[int] = []
+        for generation in sorted(
+            manifest.generations, key=lambda item: item.generation, reverse=True
+        ):
+            if self._verify_generation(generation):
+                return generation, tuple(damaged)
+            damaged.append(generation.generation)
+        return None, tuple(damaged)
+
+    def _verify_generation(self, generation: CheckpointGeneration) -> bool:
+        """Whether a generation would restore completely."""
+        try:
+            raw = self._read_generation_bytes(generation)
+            self._decode_generation(generation, raw)
+        except CheckpointCorruptError:
+            return False
+        return True
+
+    def _write_blob(
+        self, snapshot: _SerializedPayload, *, repaired: list[str] | None = None
+    ) -> str:
+        """Persist one payload under its content address and return the digest.
+
+        An existing file under that address is reused only after its bytes were
+        checked against the payload: a same-named file that does not hold this
+        content is damaged, and reusing it would publish a generation pointing
+        at corruption. The damaged file is repaired atomically (temporary file
+        plus ``os.replace``); if the repair cannot be written the commit fails
+        before the manifest is switched and the last valid generation stays
+        restorable.
+        """
         digest = hashlib.sha256(snapshot.data).hexdigest()
         target = self.root / _BLOB_DIRECTORY / digest[:2] / digest
         if target.exists():
+            if _blob_holds(target, snapshot.data, digest):
+                return digest
+            self._write_blob_file(target, snapshot.data)
+            if repaired is not None:
+                repaired.append(digest)
             return digest
+        self._write_blob_file(target, snapshot.data)
+        return digest
+
+    def _write_blob_file(self, target: Path, data: bytes) -> None:
+        """Write one blob file through a temporary file and an atomic rename."""
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(f"{digest}.{uuid.uuid4().hex}.tmp")
+        temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
         with temporary.open("wb") as handle:
-            handle.write(snapshot.data)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, target)
-        return digest
 
     def _reclaim_blobs(self, manifest: CheckpointManifest) -> tuple[str, ...]:
         """Delete blob files no retained generation references.

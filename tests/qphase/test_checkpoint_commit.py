@@ -556,3 +556,236 @@ def test_cancelled_job_retains_the_last_valid_generation(tmp_path: Path):
     assert snapshot is not None
     assert snapshot.generation == 1
     assert snapshot["cursor"]["step"] == 1
+
+
+# -- A1: commit after a rollback must build on the last valid generation --------
+
+
+def _commit_keys(
+    store: CheckpointStore, step: int, keys: tuple[str, ...] | None = None
+):
+    """Commit the whole work unit, or only the named keys of it."""
+    payload = _work_unit(step)
+    with store.transaction() as transaction:
+        for key in keys or tuple(payload):
+            transaction.put(key, payload[key])
+    return store.manifest()
+
+
+def _damage_blob(store: CheckpointStore, generation: int, key: str) -> str:
+    """Corrupt the blob of one key of one generation; return its digest."""
+    manifest = store.manifest()
+    assert manifest is not None
+    entry = manifest.generation(generation).entry(key)
+    assert entry is not None
+    blob = store.root / "blobs" / entry.sha256[:2] / entry.sha256
+    data = blob.read_bytes()
+    blob.write_bytes(data[:-4] + b"XXXX")
+    return entry.sha256
+
+
+def test_commit_after_rollback_carries_over_the_verified_generation(tmp_path: Path):
+    """A1: after falling back to G1, a commit publishes G3 built on G1."""
+    store = _store(tmp_path, retain_generations=2)
+    _commit_keys(store, 1)
+    _commit_keys(store, 2)
+    _damage_blob(store, 2, "cursor")
+
+    # The rollback the operator sees: the newest generation is unusable.
+    with pytest.raises(CheckpointCorruptError, match="content digest"):
+        store.load_latest(fallback=False)
+    fallen_back = store.load_latest()
+    assert fallen_back is not None
+    assert (fallen_back.generation, fallen_back.fallback_from) == (1, 2)
+
+    # A commit that only touches an unrelated key.
+    transaction = store.transaction()
+    transaction.put("reducer", {"rows": [30], "total": 30.0})
+    commit = transaction.commit()
+    assert commit is not None
+    assert commit.generation == 3
+    assert commit.base_generation == 1
+    assert commit.discarded_generations == (2,)
+    assert commit.repaired_blobs == ()
+    # The damaged record did not keep the retention slot of the valid base.
+    manifest = store.manifest()
+    assert manifest is not None
+    assert [g.generation for g in manifest.generations] == [1, 3]
+
+    for reopened in (store, _store(tmp_path, retain_generations=2)):
+        snapshot = reopened.load_latest()
+        assert snapshot is not None
+        assert snapshot.generation == 3
+        assert snapshot.fallback_from is None
+        # Every carried key comes from G1 - one complete generation - and the
+        # new key from this transaction; nothing of the damaged G2 leaks in.
+        assert snapshot["cursor"] == {"step": 1, "t": 0.5}
+        np.testing.assert_array_equal(snapshot["arrays"]["alpha"], np.full((2, 3), 1.0))
+        assert snapshot["observer"] == {"crossings": 2}
+        assert snapshot["reducer"] == {"rows": [30], "total": 30.0}
+        assert snapshot.keys() == ("arrays", "cursor", "observer", "reducer", "rng")
+
+
+def test_replaying_a_damaged_payload_repairs_its_blob(tmp_path: Path):
+    """A1: replaying the payload whose blob was damaged repairs the blob."""
+    store = _store(tmp_path, retain_generations=2)
+    _commit_keys(store, 1)
+    _commit_keys(store, 2)
+    digest = _damage_blob(store, 2, "arrays")
+
+    # The very same payload the damaged blob was written from is committed
+    # again: reusing the file because its name matches would publish the damage,
+    # so the blob is verified and repaired instead.
+    transaction = store.transaction()
+    transaction.put("arrays", _work_unit(2)["arrays"])
+    commit = transaction.commit()
+    assert commit is not None
+    assert commit.generation == 3
+    assert commit.repaired_blobs == (digest,)
+    blob = store.root / "blobs" / digest[:2] / digest
+    assert not blob.read_bytes().endswith(b"XXXX")
+
+    for reopened in (store, _store(tmp_path, retain_generations=2)):
+        snapshot = reopened.load_latest()
+        assert snapshot is not None
+        assert snapshot.generation == 3
+        assert snapshot.fallback_from is None
+        np.testing.assert_array_equal(snapshot["arrays"]["alpha"], np.full((2, 3), 2.0))
+        # The other keys still come from the verified base.
+        assert snapshot["cursor"] == {"step": 1, "t": 0.5}
+        assert snapshot["observer"] == {"crossings": 2}
+
+
+def test_interrupted_repair_keeps_the_last_valid_generation(tmp_path: Path):
+    """A1: a repair that cannot be written publishes nothing and keeps G1."""
+
+    class _InterruptedRepair(CheckpointStore):
+        def _write_blob_file(self, target, data) -> None:
+            if target.exists():
+                raise OSError("disk full while repairing a damaged blob")
+            super()._write_blob_file(target, data)
+
+    store = _InterruptedRepair(
+        tmp_path,
+        CheckpointConfig(enabled=True, keep_on_success=True, retain_generations=2),
+        dict(FINGERPRINT),
+    )
+    _commit_keys(store, 1)
+    _commit_keys(store, 2)
+    digest = _damage_blob(store, 2, "arrays")
+    before = store.manifest_path.read_text(encoding="utf-8")
+
+    transaction = store.transaction()
+    transaction.put("arrays", _work_unit(2)["arrays"])
+    with pytest.raises(OSError, match="disk full"):
+        transaction.commit()
+    transaction.abort()
+
+    # Nothing was published: the manifest is untouched and the last valid
+    # generation still restores, in this process and in a fresh one.
+    assert store.manifest_path.read_text(encoding="utf-8") == before
+    assert store.latest_generation == 2
+    for reopened in (store, _store(tmp_path, retain_generations=2)):
+        snapshot = reopened.load_latest()
+        assert snapshot is not None
+        assert (snapshot.generation, snapshot.fallback_from) == (1, 2)
+        assert snapshot["cursor"] == {"step": 1, "t": 0.5}
+        np.testing.assert_array_equal(snapshot["arrays"]["alpha"], np.full((2, 3), 1.0))
+    assert (store.root / "blobs" / digest[:2] / digest).read_bytes().endswith(b"XXXX")
+
+    # A later commit - from a fresh store over the same directory - repairs the
+    # blob and publishes a complete generation on top of the verified base.
+    reopened = _store(tmp_path, retain_generations=2)
+    follow_up = reopened.transaction()
+    follow_up.put("arrays", _work_unit(2)["arrays"])
+    commit = follow_up.commit()
+    assert commit is not None
+    assert (commit.generation, commit.base_generation) == (3, 1)
+    assert commit.repaired_blobs == (digest,)
+    final = _store(tmp_path, retain_generations=2).load_latest()
+    assert final is not None
+    assert final.generation == 3
+    assert final.fallback_from is None
+    np.testing.assert_array_equal(final["arrays"]["alpha"], np.full((2, 3), 2.0))
+    assert final["cursor"] == {"step": 1, "t": 0.5}
+
+
+def test_rollback_chain_survives_repeated_damage(tmp_path: Path):
+    """A1: two damaged records in a row still leave one complete generation."""
+    store = _store(tmp_path, retain_generations=3)
+    _commit_keys(store, 1)
+    _commit_keys(store, 2)
+    _damage_blob(store, 2, "cursor")
+    _commit_keys(store, 3)
+    _damage_blob(store, 3, "reducer")
+
+    # Both newer generations are unusable now.
+    snapshot = store.load_latest()
+    assert snapshot is not None
+    assert (snapshot.generation, snapshot.fallback_from) == (1, 3)
+
+    transaction = store.transaction()
+    transaction.put("reducer", {"rows": [99], "total": 99.0})
+    commit = transaction.commit()
+    assert commit is not None
+    assert commit.generation == 4
+    assert commit.base_generation == 1
+    assert commit.discarded_generations == (3,)
+    final = _store(tmp_path, retain_generations=3).load_latest()
+    assert final is not None
+    assert final.generation == 4
+    assert final.fallback_from is None
+    assert final["reducer"] == {"rows": [99], "total": 99.0}
+    assert final["cursor"] == {"step": 1, "t": 0.5}
+
+
+# -- C3: a payload must be portable, not merely picklable ----------------------
+
+
+def test_device_buffers_and_code_objects_are_rejected(tmp_path: Path):
+    """C3: pickling succeeding is not enough; device handles are refused."""
+    store = _store(tmp_path)
+    transaction = store.transaction()
+
+    class _DeviceBuffer:
+        """Duck-typed stand-in for a cupy/torch device array."""
+
+        __cuda_array_interface__: dict[str, object] = {}
+
+        def __reduce__(self):  # a device buffer that would pickle fine
+            return (_DeviceBuffer, ())
+
+    with pytest.raises(CheckpointError, match="device buffer"):
+        transaction.put("state", {"accumulator": _DeviceBuffer()})
+    with pytest.raises(CheckpointError, match="object-dtype array"):
+        transaction.put("state", {"mask": np.array([{"a": 1}], dtype=object)})
+    with pytest.raises(CheckpointError, match="names code"):
+        transaction.put("state", {"hook": lambda: None})
+    with pytest.raises(CheckpointError, match="names code"):
+        transaction.put("state", {"module": json})
+    with pytest.raises(CheckpointError, match="stream or iterator"):
+        transaction.put("state", {"cursor": iter([1, 2])})
+    # The path of the offending value is part of the message.
+    with pytest.raises(CheckpointError, match=r"\$\.sim\.state\[0\]"):
+        transaction.put("state", {"sim": {"state": [_DeviceBuffer()]}})
+    # Nothing was staged by a refused put.
+    assert transaction.keys == ()
+    assert store.latest_generation is None
+
+    # The plain-Python/NumPy payload of the same shape is accepted.
+    transaction.put("state", {"sim": {"state": [np.zeros(3)]}})
+    assert transaction.keys == ("state",)
+    transaction.commit()
+    snapshot = store.load_latest()
+    assert snapshot is not None
+    np.testing.assert_array_equal(snapshot["state"]["sim"]["state"][0], np.zeros(3))
+
+
+def test_a_real_cupy_array_cannot_be_committed(tmp_path: Path):
+    """C3: the GPU array itself, not only the stand-in, is refused."""
+    cp = pytest.importorskip("cupy")
+    store = _store(tmp_path)
+    transaction = store.transaction()
+    with pytest.raises(CheckpointError, match="device buffer"):
+        transaction.put("state", {"accumulator": cp.zeros(4)})
+    assert store.latest_generation is None
