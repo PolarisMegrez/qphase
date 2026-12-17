@@ -50,7 +50,7 @@ jobs:
       t1: 55242.88
       dt: 0.04
       n_traj: 512
-      seed: 26121713
+      seed: 26121715
       ic:
       - - 32.5964406+0.0j
         - 7.82417847-3.70743770j
@@ -63,6 +63,7 @@ jobs:
       trajectory_batching: required
       trajectory_batch_size: 128
       rng_group_size: 128
+      time_streaming: required
   backend:
     cupy:
       float_dtype: float64

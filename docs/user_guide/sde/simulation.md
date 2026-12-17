@@ -204,6 +204,142 @@ stream strategy are recorded in result metadata under `execution_plan`, together
 with the time dimension (`time_plan`), the per-node execution phases
 (`node_plans`) and the device/host memory decomposition (`budget`).
 
+## CPU Time-Streaming Example
+
+A small CPU workflow with `time_streaming: required`, no published trajectory
+and a segmented moment reduction. It is valid on any machine with the NumPy
+backend; `--plan` checks the logical workflow without running it:
+
+```yaml
+schema: qphase.workflow/2
+id: stream_cpu_example
+title: CPU time-streaming example
+collection: examples
+jobs:
+  - name: stream_cpu
+    save: true
+    engine:
+      sde:
+        t0: 0.0
+        t1: 1.0
+        dt: 0.01
+        n_traj: 8
+        seed: 7
+        ic: [["1.0+0.0j", "0.0+0.0j", "0.0+0.0j"]]
+        analysis_stride: 1
+        record_modes: [0, 1, 2]
+        trajectory_output: null
+        trajectory_batching: required
+        trajectory_batch_size: 4
+        rng_group_size: 4
+        time_streaming: required
+    backend:
+      numpy: {float_dtype: float64}
+    integrator:
+      cayley_maruyama: {fused: auto, chunk_steps: 16, max_modes: 16}
+    model:
+      kerr_3mode:
+        omega_a: 0.0
+        omega_b: 0.2
+        omega_c: -0.2
+        chi: 0.001
+        gamma_a: 1.0
+        gamma_b: 0.5
+        gamma_c: 1.0
+        g_ab: 0.1
+        g_ac: 0.05
+    analyser:
+      moment_statistics:
+        modes: [0, 1, 2]
+        time_blocks: 2
+        min_block_samples: 8
+        time_chunk_samples: 32
+```
+
+```bash
+qphase run stream_cpu_example --plan
+qphase run stream_cpu_example
+```
+
+Check the published product through the public reader rather than by counting
+lines or inferring the grid: the observation window has 100 integration steps
+and 101 full states, the plan reports a bounded chunked working set
+(`budget.bounded_working_bytes` far below `budget.materialized_record_bytes`),
+and the product metadata names the sampling grid and segments:
+
+```python
+import numpy as np
+from qphase.data import load_products
+
+products = load_products(session_dir / "stream_cpu")
+moments = products["moment_statistics"]
+assert int(np.asarray(moments.handle("n_samples").materialize())) == 101
+assert np.isclose(float(np.asarray(moments.handle("dt").materialize())), 0.01)
+assert float(np.asarray(moments.handle("t0").materialize())) == 0.0
+assert moments.attributes["moment_family"]["family_id"] == "sde-occupation-moments"
+assert "trajectories" not in products
+```
+
+## Multitime Expression Example
+
+This example defines four real channels from two complex amplitudes. At each
+anchor `n`, it takes the real and imaginary parts of
+`conj(alpha_1[n]) * alpha_0[n]` and
+`conj(alpha_1[n]) * (alpha_0[n+1] - alpha_0[n])`. The second product uses
+the forward difference of mode 0 and evaluates mode 1 at the left endpoint.
+
+```yaml
+analyser:
+  trajectory_statistics:
+    time_blocks: 4
+    observables:
+      left_0_real:
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 0}
+          part: real
+          scale: 1.0
+      delta_0_real:
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 1}
+          part: real
+          scale: 1.0
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 0}
+          part: real
+          scale: -1.0
+      left_0_imag:
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 0}
+          part: imag
+          scale: 1.0
+      delta_0_imag:
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 1}
+          part: imag
+          scale: 1.0
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 0}
+          part: imag
+          scale: -1.0
+```
+
+Alternatively, pass the same expressions to `multitime_observable` and feed
+its output to `trajectory_statistics: {channels: [...]}`. Both forms use the
+same anchors.
+
+For `S` sampled states per trajectory, the maximum lag of one leaves `S - 1`
+anchors for all four channels. At each scan point, `per_trajectory_sum` has
+shape `(n_trajectories, 4)` with columns ordered by `channel_names`.
+The block counts satisfy `sum(block_count) == n_samples == S - 1`. The sample
+interval is `dt_integration * analysis_stride`. In the same job,
+`moment_statistics` operating directly on the states still counts all `S` samples.
+
 ## Online Observers
 
 Observers are plugins that inspect the live state without mutating it or

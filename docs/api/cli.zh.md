@@ -99,6 +99,13 @@ qphase run WORKFLOW [OPTIONS]
 成功执行会在 Project Session 根目录下创建一个 Session 并打印其路径。CLI 正常
 输出保持简洁，完整诊断写入 Session 日志。
 
+`--plan` 是逻辑计划：校验 Workflow、Job、扫描形状、依赖边和所选插件配置，不会
+启动 engine，也不会创建 Session。它不是设备/主存证明。SDE 包的只规划 JSON 入口
+（`qphase_sde.planning.plan_json`）才是资源报告入口（tile/batch/time 决策、预算
+分项、恢复等级与写入能力），同样不会调用积分器或抽随机数。正式候选工作流与普通
+Workflow 使用同一 schema，例如 `time_streaming: required`、`trajectory_output:
+null` 与 `checkpoint: {level: batch}`。
+
 ## 插件
 
 ```bash

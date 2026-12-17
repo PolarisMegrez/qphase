@@ -49,6 +49,7 @@ jobs:
       max_state_norm: 600.0
       state_check_interval_steps: 2048
       rng_group_size: 16
+      time_streaming: 'off'
   backend:
     cupy:
       float_dtype: float64

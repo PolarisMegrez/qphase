@@ -213,6 +213,136 @@ Allan 方差、无重叠 block 统计与频谱、平稳性判据，以及可选�
 reducer；下游图节点在归约完成后只执行一次。若已发布的 ragged 产品必须跨多个 scan tile
 组合，planner 会在积分开始前拒绝该任务。
 
+## 纯 CPU 时间流式示例
+
+下面的小型 CPU 工作流使用 `time_streaming: required`、不发布轨迹，并做分段矩归约。
+它在任何有 NumPy 后端的机器上有效；`--plan` 只检查逻辑工作流而不执行：
+
+```yaml
+schema: qphase.workflow/2
+id: stream_cpu_example
+title: CPU time-streaming example
+collection: examples
+jobs:
+  - name: stream_cpu
+    save: true
+    engine:
+      sde:
+        t0: 0.0
+        t1: 1.0
+        dt: 0.01
+        n_traj: 8
+        seed: 7
+        ic: [["1.0+0.0j", "0.0+0.0j", "0.0+0.0j"]]
+        analysis_stride: 1
+        record_modes: [0, 1, 2]
+        trajectory_output: null
+        trajectory_batching: required
+        trajectory_batch_size: 4
+        rng_group_size: 4
+        time_streaming: required
+    backend:
+      numpy: {float_dtype: float64}
+    integrator:
+      cayley_maruyama: {fused: auto, chunk_steps: 16, max_modes: 16}
+    model:
+      kerr_3mode:
+        omega_a: 0.0
+        omega_b: 0.2
+        omega_c: -0.2
+        chi: 0.001
+        gamma_a: 1.0
+        gamma_b: 0.5
+        gamma_c: 1.0
+        g_ab: 0.1
+        g_ac: 0.05
+    analyser:
+      moment_statistics:
+        modes: [0, 1, 2]
+        time_blocks: 2
+        min_block_samples: 8
+        time_chunk_samples: 32
+```
+
+```bash
+qphase run stream_cpu_example --plan
+qphase run stream_cpu_example
+```
+
+请通过公开读取层核对产品，而不是按行数猜测网格：观测窗口有 100 个积分步、
+101 个全状态；计划里的有界工作集（`budget.bounded_working_bytes`）远小于
+`budget.materialized_record_bytes`；产品 metadata 写明采样网格与分段：
+
+```python
+import numpy as np
+from qphase.data import load_products
+
+products = load_products(session_dir / "stream_cpu")
+moments = products["moment_statistics"]
+assert int(np.asarray(moments.handle("n_samples").materialize())) == 101
+assert np.isclose(float(np.asarray(moments.handle("dt").materialize())), 0.01)
+assert float(np.asarray(moments.handle("t0").materialize())) == 0.0
+assert moments.attributes["moment_family"]["family_id"] == "sde-occupation-moments"
+assert "trajectories" not in products
+```
+
+## 多时刻表达式示例
+
+下面的示例从两个复振幅构造四个实通道。对每个锚点 `n`，分别取
+`conj(alpha_1[n]) * alpha_0[n]` 与
+`conj(alpha_1[n]) * (alpha_0[n+1] - alpha_0[n])` 的实部和虚部。
+第二个乘积使用模式 0 的前向差分，模式 1 的振幅始终取自左端点。
+
+```yaml
+analyser:
+  trajectory_statistics:
+    time_blocks: 4
+    observables:
+      left_0_real:
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 0}
+          part: real
+          scale: 1.0
+      delta_0_real:
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 1}
+          part: real
+          scale: 1.0
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 0}
+          part: real
+          scale: -1.0
+      left_0_imag:
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 0}
+          part: imag
+          scale: 1.0
+      delta_0_imag:
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 1}
+          part: imag
+          scale: 1.0
+        - factors:
+            - {mode: 1, conjugate: true}
+            - {mode: 0, lag: 0}
+          part: imag
+          scale: -1.0
+```
+
+也可以将相同的表达式传给 `multitime_observable`，再用
+`trajectory_statistics: {channels: [...]}` 统计其输出。两种写法使用相同的锚点。
+
+每条轨迹有 `S` 个采样状态时，最大滞后为 1，因此四个通道都使用 `S - 1` 个锚点。
+每个扫描点的 `per_trajectory_sum` 形状为 `(n_trajectories, 4)`，
+列顺序见 `channel_names`。各段计数满足 `sum(block_count) == n_samples == S - 1`。
+采样间隔为 `dt_integration * analysis_stride`。同一任务中直接统计状态的
+`moment_statistics` 仍使用全部 `S` 个采样状态。
+
 ## Kernelized Terms（CuPy 核函数）
 
 部分内置模型为 CuPy 后端提供了可选的**融合漂移+扩散核函数**。当核函数可用且任务使用 `backend: cupy` 时，积分器会优先使用核函数路径，而不是分别调用 Python 的 `drift` 和 `diffusion` 方法。这样可以消除 Python 层调度开销，并将两项计算融合到一次 CUDA 启动中。

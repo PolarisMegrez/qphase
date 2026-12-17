@@ -107,6 +107,16 @@ A successful run creates one Session under the Project Session root and prints
 its path. Normal CLI output remains concise; complete diagnostics belong to the
 Session log.
 
+`--plan` is the logical plan: it validates the Workflow, its Jobs, scan shapes,
+dependency edges and the selected plugin configuration, and never starts an
+engine or creates a Session. It is not a device/host memory proof. The SDE
+package's plan-only JSON entry (`qphase_sde.planning.plan_json`) is the entry
+for the resource report (tile/batch/time decisions, budget stages, checkpoint
+level and writer capability) and never calls an integrator or draws random
+numbers either. A production workflow uses the same schema as any other
+Workflow, for example `time_streaming: required`, `trajectory_output: null` and
+`checkpoint: {level: batch}`.
+
 ## Plugins
 
 ```bash

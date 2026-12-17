@@ -137,6 +137,37 @@ advances (the trajectory record, or a chunk-local transform output) needs an
 incremental writer, and a chunk-local transform that feeds no successor would
 be dropped silently. The materialized reference path is never refused.
 
+### Capabilities, limits and memory magnitudes
+
+| Consumer or feature | Time streaming | Behaviour when it is not available |
+| :-- | :-- | :-- |
+| `moment_statistics`, `trajectory_statistics`, `quadratic_moments`, `coherence_matrix`, `coherence_carrier`, `multitime_observable`, `observable_transform` | Supported | Can be planned and executed chunk by chunk, including a single scan point and a single trajectory batch. |
+| `psd`, `allan_variance`, `trajectory_diagnostics` and other analysers that need the complete time axis (including raw field input) | Not supported | A located `no_time_streaming` / `materialized_time_axis` blocker; `required` fails at planning time, `auto` falls back for the whole graph. |
+| Publishing `trajectories` or an intermediate transform output while advancing | Refused in V1 | `missing_incremental_writer`: the shipped `npz/3` provider declares `incremental_write = false`. Keep `trajectory_output: null` and publish the bounded statistics. |
+| Observers | Only when the observer declares a bounded state and payload (`FirstPassageObserver`) | `unbounded_observer_state` blocks `required`; an observer that can stop a batch early blocks segmented reductions (`unknown_length_with_early_stop`). |
+| Adaptive stepping | Refused | `adaptive_stepping`; V1 never silently converts it to a fixed grid. |
+| `mode: analyze` | Refused for `required` | The upstream record already exists; no time-chunked path over file input exists in V1. |
+
+The two memory orders of magnitude are reported separately and are never
+added: for a physical trajectory batch `B`, chunk capacity `U`, recorded complex
+modes `D`, complete effective sample count `N` and full-state count `S`, the
+streamed working set is `O(B · U · D)` (plus `O(B · chunk_steps · noise_dim)`
+noise, `O(B · A)` chunk channels and the declared cross-chunk consumer state)
+and is independent of `N`; the materialized reference path is `O(B · N · D)`.
+The plan reports `budget.bounded_working_bytes` and
+`budget.materialized_record_bytes` side by side with `estimated = true`; they
+are planning estimates, not a measured runtime peak. No vector, coordinate
+array or Python list of length `O(N)` is created while planning or streaming.
+
+Exact RNG-state restore and batch replay are different contracts. NumPy
+reports `recoverability = exact`: `checkpoint.level: time` can export and
+restore the complete generator position, so a restart continues at the safe
+integration boundary. CuPy reports `replay_only`: no portable arbitrary-time
+RNG state exists, so the planner refuses `time` and `batch` is the supported
+long-job recovery — a restart replays the interrupted trajectory batch from its
+committed boundary with the same random stream. Both contracts refuse a changed
+scientific configuration or execution layout instead of silently reseeding.
+
 ## Checkpoint and resume
 
 `engine.sde.checkpoint` states only what resume level the job *requires*.

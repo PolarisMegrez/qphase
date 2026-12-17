@@ -219,6 +219,18 @@ class MyAnalyser(Analyser):
                                               # finalize/checkpoint/restore
 ```
 
+The consumer protocol returned by `time_consumer()` supplies the methods the
+runtime calls in order: `capabilities()` (`TimeConsumerCapabilities`),
+`resolve_capabilities(schema)` (the final declaration for the real input
+stream), `prepare(schema, plan, backend)` (independent state per node and scan
+point), `consume(chunk, state, context)` (fold a borrowed view; return a
+`TimeChunk` for a transform or `None` for a reduction), `finalize(state, end)`
+(the typed products of the complete ensemble), `checkpoint(state)` /
+`restore(snapshot, plan, backend)` (the portable complete cross-chunk state when
+`supports_restore=True`), and optional `close(state)` for resource cleanup. Use
+the supplied context cancellation hook at chunk boundaries; never keep a
+reference to a chunk array.
+
 Optional hooks: `resolve_time_streaming(schema)` and the consumer's
 `resolve_capabilities(schema)` resolve the *final* declaration against the
 actual input stream (channel count, dtype, sample count) and are checked again
@@ -286,7 +298,14 @@ Every new time analyser must cover at least:
 6. a declaration/implementation mismatch being refused, and an early stop being
    accepted (a length-independent consumer) or refused (a segmented one);
 7. a planning-only run of a very long record showing that the node's workspace
-   does not grow with the number of steps.
+   does not grow with the number of steps;
+8. a `checkpoint`/`restore` round trip at chunk boundaries for every consumer
+   claiming `supports_restore=True`, reproducing the uninterrupted state and
+   products exactly;
+9. for a transform plus reduction, both graph paths (transform then `channels`,
+   versus the direct `observables` reduction) agree on the shared anchor grid,
+   channel labels, units and numbers, and any application-layer compact readout
+   is cross-checked against an independent raw-record computation.
 
 ### Analyser Instance Labels
 

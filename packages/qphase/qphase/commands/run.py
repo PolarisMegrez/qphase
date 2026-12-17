@@ -35,7 +35,15 @@ def run_command(
     log_json: bool = typer.Option(False, help="Write file logs as JSON"),
     suppress_warnings: bool = typer.Option(False),
     dry_run: bool = typer.Option(False, "--dry-run"),
-    show_plan: bool = typer.Option(False, "--plan"),
+    show_plan: bool = typer.Option(
+        False,
+        "--plan",
+        help=(
+            "Validate and display the logical Jobs, scan summaries and edges "
+            "without creating a Session. This is the logical plan only; "
+            "SDE memory/device proofs use the plan-only JSON entry instead."
+        ),
+    ),
     resume_from: Path | None = _RESUME_FROM_OPTION,
     tag: list[str] = _TAG_OPTION,
     json_output: bool = typer.Option(False, "--json"),

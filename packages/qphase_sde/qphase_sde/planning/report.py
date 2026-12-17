@@ -39,6 +39,7 @@ def build_plan_report(
     product_graph: Any | None = None,
     job: str | None = None,
     storage_provider: Any = DEFAULT_STORAGE_PROVIDER,
+    checkpoint: Any | None = None,
 ) -> dict[str, Any]:
     """Return the plan-only JSON report of one SDE job.
 
@@ -60,6 +61,7 @@ def build_plan_report(
         product_graph=product_graph,
         job=job,
         storage_provider=storage_provider,
+        checkpoint=checkpoint,
     )
     return _report_payload(
         plan,
@@ -88,6 +90,7 @@ def plan_json(
     product_graph: Any | None = None,
     job: str | None = None,
     storage_provider: Any = DEFAULT_STORAGE_PROVIDER,
+    checkpoint: Any | None = None,
     indent: int | None = 2,
 ) -> str:
     """Serialize the plan-only report of one SDE job into JSON."""
@@ -104,6 +107,7 @@ def plan_json(
         product_graph=product_graph,
         job=job,
         storage_provider=storage_provider,
+        checkpoint=checkpoint,
     )
     return json.dumps(report, indent=indent, sort_keys=True, allow_nan=False)
 

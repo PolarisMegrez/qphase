@@ -116,6 +116,32 @@ PyYAML 会把裸写的 `off` 解析为布尔 `False`，因此枚举会拒绝布�
 记录，或块内变换的输出）需要增量 writer，而没有后继读取的块内变换会被静默丢弃。
 物化参照路径永远不会被拒绝。
 
+### 能力表、限制与内存量纲
+
+| 消费者或功能 | 时间流式 | 不可用时的行为 |
+| :-- | :-- | :-- |
+| `moment_statistics`、`trajectory_statistics`、`quadratic_moments`、`coherence_matrix`、`coherence_carrier`、`multitime_observable`、`observable_transform` | 支持 | 可逐块规划与执行，包括单扫描点、单轨迹批次。 |
+| `psd`、`allan_variance`、`trajectory_diagnostics` 以及需要完整时间轴（含原始场输入）的其他分析器 | 不支持 | 给出定位明确的 `no_time_streaming` / `materialized_time_axis` 阻断；`required` 在规划期失败，`auto` 对整图回退。 |
+| 推进过程中发布 `trajectories` 或块内变换输出 | V1 拒绝 | `missing_incremental_writer`：内置 `npz/3` 声明 `incremental_write = false`。保持 `trajectory_output: null`，只发布有界统计。 |
+| observer | 仅当声明有界状态与载荷（`FirstPassageObserver`） | `unbounded_observer_state` 阻断 `required`；可能提前停止批次的 observer 会阻断依赖分段的归约（`unknown_length_with_early_stop`）。 |
+| 自适应步长 | 拒绝 | `adaptive_stepping`；V1 不会静默改成固定网格。 |
+| `mode: analyze` | `required` 拒绝 | 上游记录已存在，V1 没有对文件输入的时间分块路径。 |
+
+两套内存量纲分开报告、绝不相加：设物理轨迹批次 `B`、块容量 `U`、已记录复模式数
+`D`、完整有效样本数 `N`、全状态样本数 `S`，流式工作集为 `O(B · U · D)`（另加
+`O(B · chunk_steps · noise_dim)` 噪声、`O(B · A)` 块内通道与声明的跨块消费者状态），
+与 `N` 无关；物化参照路径为 `O(B · N · D)`。计划同时给出
+`budget.bounded_working_bytes` 与 `budget.materialized_record_bytes`，并标明
+`estimated = true`：它们是规划估算，不是运行期实测峰值。规划与流式执行都不会构造
+长度 `O(N)` 的向量、坐标数组或 Python 列表。
+
+精确 RNG 状态恢复与批次重放是两种不同契约。NumPy 报告
+`recoverability = exact`：`checkpoint.level: time` 可导出并恢复完整生成器位置，
+重启后从安全积分边界续算。CuPy 报告 `replay_only`：没有可移植的任意时刻 RNG 状态，
+因此规划期拒绝 `time`，`batch` 是其支持的长任务恢复方式——重启后从已提交边界用同一
+随机流重放被中断的轨迹批次。两种契约在科学配置或执行布局改变时都会拒绝，而不会
+悄悄重新播种。
+
 ## 检查点与恢复
 
 `engine.sde.checkpoint` 只说明这个作业**要求**什么恢复等级；是否真的写检查点、

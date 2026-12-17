@@ -62,6 +62,7 @@ jobs:
       trajectory_batching: required
       trajectory_batch_size: 64
       rng_group_size: 64
+      time_streaming: required
   backend:
     cupy:
       float_dtype: float64

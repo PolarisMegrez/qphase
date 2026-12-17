@@ -47,6 +47,7 @@ jobs:
         stride: 1
       trajectory_batching: 'off'
       rng_group_size: 16
+      time_streaming: 'off'
   backend:
     cupy:
       float_dtype: float64

@@ -215,6 +215,15 @@ class MyAnalyser(Analyser):
                                               # finalize/checkpoint/restore
 ```
 
+`time_consumer()` 返回的消费者协议提供运行时按序调用的方法：`capabilities()`
+（`TimeConsumerCapabilities`）、`resolve_capabilities(schema)`（针对真实输入流的
+最终声明）、`prepare(schema, plan, backend)`（每个节点每个扫描点的独立状态）、
+`consume(chunk, state, context)`（折叠借用视图；变换返回 `TimeChunk`，归约返回
+`None`）、`finalize(state, end)`（完整系综的 typed 产品）、`checkpoint(state)` /
+`restore(snapshot, plan, backend)`（声明 `supports_restore=True` 时完整可移植的
+跨块状态）以及可选的 `close(state)` 资源释放。在块边界使用传入的 context 取消钩子；
+不得保留块数组引用。
+
 可选钩子：`resolve_time_streaming(schema)` 与消费者的 `resolve_capabilities(schema)`
 按真实输入流（通道数、dtype、样本数）解析**最终**声明，并在最终层再次互检。
 
@@ -264,7 +273,12 @@ class MyAnalyser(Analyser):
 5. 大偏置叠加小波动，并记录实际达到的精度；
 6. 声明与实现不一致会被拒绝，以及早停被接受（长度无关的消费者）或被拒绝
    （依赖分段的消费者）；
-7. 超长记录的**仅规划**运行，证明该节点的工作区不随总步数增长。
+7. 超长记录的**仅规划**运行，证明该节点的工作区不随总步数增长；
+8. 每个声明 `supports_restore=True` 的消费者在块边界做 `checkpoint`/`restore`
+   往返，逐值复现不中断运行的状态与产品；
+9. 对变换加归约，两条图路径（变换后 `channels` 归约与直接 `observables` 归约）
+   必须共享锚点网格、通道标签、单位与数值一致，且应用层紧凑产品读出要与独立的
+   原始记录复算对照。
 
 ### Analyser 实例标签
 
