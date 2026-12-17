@@ -115,7 +115,7 @@ selected orientation (sampled-scalar spectra are one-sided and unsigned, so no
 sign convention applies there):
 
 ```text
-omega_fft = np.fft.fftfreq(n_saved, dt * save_stride) * 2 * pi
+omega_fft = np.fft.fftfreq(n_saved, dt * analysis_stride) * 2 * pi
 phase_decreasing: omega = -omega_fft, reordered increasingly
 phase_increasing: omega = +omega_fft, reordered increasingly
 ```
@@ -138,8 +138,8 @@ and `fft` as an alias of `phase_increasing`. These are config-only aliases:
 serialized configuration and result metadata always use the canonical names.
 Here `physical` means the QPhase default, not a claim of a universal convention.
 
-For a narrow peak, choose `save_stride` so the Nyquist frequency is well above the peak.
-For angular-frequency conventions, `omega_Nyquist = pi / (dt * save_stride)`.
+For a narrow peak, choose `analysis_stride` so the Nyquist frequency is well above the peak.
+For angular-frequency conventions, `omega_Nyquist = pi / (dt * analysis_stride)`.
 Increasing `t1` improves resolution `2*pi/t1` but does not increase this bandwidth.
 Set `expected_freq_max` to turn an otherwise silent aliasing error into an explicit
 configuration failure.
@@ -172,7 +172,7 @@ candidate table. PSD never embeds peak fields in its metadata.
 
 Estimates the carrier of a fixed experimental readout from its short-delay
 first-order coherence. It runs with the simulation, supports trajectory
-batching, and does not save trajectories when `keep_traj: false`:
+batching, and does not save trajectories when `trajectory_output: null`:
 
 ```yaml
 analyser:
@@ -442,7 +442,7 @@ uses a leave-one-trajectory-out jackknife and reports `purity_sem` and
 Contiguous `time_blocks` report matrices, purities, traces, and drift distances
 for stationarity diagnostics. They are explicitly not treated as independent
 samples. The analyser supports trajectory batching and can be used with
-`keep_traj: false`; only compact matrix statistics are retained.
+`trajectory_output: null`; only compact matrix statistics are retained.
 `time_chunk_samples` bounds the backend workspace; the analyser does not
 materialize a second full trajectory when selecting modes.
 
@@ -525,7 +525,7 @@ jackknife.
 
 The analyser supports trajectory batching and recomputes cumulants only after
 all batches have been merged. Its backend workspace is bounded by
-`time_chunk_samples`, so it can be used with `keep_traj: false` without
+`time_chunk_samples`, so it can be used with `trajectory_output: null` without
 materializing a quadratic-observable time series. Time blocks diagnose drift
 and are not treated as independent samples. No phase-space ordering correction
 is applied.
@@ -576,7 +576,7 @@ The payload contains `mode_results[mode]` with:
     variance, per-trajectory values, ensemble mean, and cross-trajectory SEM.
 
 All configured durations are physical times and must align with the saved
-sample interval `dt * save_stride`. Auto-selected Allan averaging times are
+sample interval `dt * analysis_stride`. Auto-selected Allan averaging times are
 logarithmically spaced integer sample counts. The SEM treats trajectories as
 the independent units; overlapping time windows do not inflate the sample
 count.
@@ -595,7 +595,7 @@ reduced diagnostic jobs; streaming accumulation is reserved for a later phase.
 Computes focused angular-frequency Allan statistics when coherence and the
 other trajectory diagnostics are not needed. Unlike `trajectory_diagnostics`,
 this analyser supports trajectory batching and can be used with
-`keep_traj: false`:
+`trajectory_output: null`:
 
 ```yaml
 analyser:

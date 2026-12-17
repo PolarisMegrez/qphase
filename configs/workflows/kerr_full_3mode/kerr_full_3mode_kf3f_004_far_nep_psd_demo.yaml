@@ -26,7 +26,7 @@ tags:
 #   t0 50000 -> 5000   (no critical slowing down: tau_c = O(1))
 #   T  5e5   -> 2e5    (resolution 3.1e-5 ~ FWHM/200; T=2e4 would already
 #                       suffice at ~20 bins/FWHM, 2e5 is conservative)
-#   all other SDE settings unchanged (dt=0.01, save_stride=32, n_traj=512).
+#   all other SDE settings unchanged (dt=0.01, analysis_stride=32, n_traj=512).
 #
 # Risk note: omega_b > 0.6 lies beyond the validated publication scan
 # (<= 0.6). Run a CAM continuation first to confirm the stable branch
@@ -59,9 +59,9 @@ jobs:
         - "85.42230014787226-32.32977534832201j"
         - "133.6966822675078+0.0j"
       adaptive: false
-      save_stride: 32
+      analysis_stride: 32
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 256
       max_state_norm: 600.0

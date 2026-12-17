@@ -69,9 +69,9 @@ jobs:
       adaptive: false
       # The outer-negative CAM branch reaches |omega|=10.40. sample_dt=0.24
       # gives angular Nyquist 13.09 and prevents aliasing at that endpoint.
-      save_stride: 24
+      analysis_stride: 24
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       # 192/24 equals the successful long-31 working-set ratio 256/32.
       trajectory_batch_size: 192

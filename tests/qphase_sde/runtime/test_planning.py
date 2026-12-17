@@ -206,7 +206,7 @@ def test_batch_local_declared_workspace_must_fit_budget(
         trajectory_batching="required",
         trajectory_batch_size=4,
         rng_group_size=4,
-        keep_traj=False,
+        trajectory_output=None,
     )
 
     with pytest.raises(SDEMemoryPlanningError, match="working-set budget"):
@@ -240,7 +240,7 @@ def test_multi_point_reducer_state_forces_scan_tiling_or_rejection():
         trajectory_batching="required",
         trajectory_batch_size=4,
         rng_group_size=4,
-        keep_traj=False,
+        trajectory_output=None,
     )
 
     with pytest.raises(SDEMemoryPlanningError, match="scan tiling is required"):
@@ -277,7 +277,7 @@ def test_per_point_analyser_memory_scales_monotonically_with_tile_size():
         trajectory_batching="required",
         trajectory_batch_size=4,
         rng_group_size=4,
-        keep_traj=False,
+        trajectory_output=None,
     )
 
     small = build_execution_plan(
@@ -334,7 +334,7 @@ def test_auto_batch_matches_largest_explicit_batch_for_each_memory_location(loca
         dt=0.01,
         n_traj=256,
         rng_group_size=64,
-        keep_traj=False,
+        trajectory_output=None,
     )
     resources = SimpleNamespace(
         gpu_memory_fraction=0.75,
@@ -431,7 +431,7 @@ def test_production_reducer_retained_host_state_limits_scan_tile(name):
         trajectory_batching="required",
         trajectory_batch_size=64,
         rng_group_size=64,
-        keep_traj=False,
+        trajectory_output=None,
     )
 
     plan = build_execution_plan(
@@ -494,7 +494,7 @@ def test_finalize_peak_has_exact_single_tile_host_budget_boundary(name):
         trajectory_batching="required",
         trajectory_batch_size=batch_size,
         rng_group_size=batch_size,
-        keep_traj=False,
+        trajectory_output=None,
     )
     common = dict(
         config=config,
@@ -546,7 +546,7 @@ def test_single_batch_plan_counts_production_retained_memory(name):
         dt=0.01,
         n_traj=n_traj,
         trajectory_batching="off",
-        keep_traj=False,
+        trajectory_output=None,
     )
     plan = build_execution_plan(
         config=config,
@@ -589,7 +589,7 @@ def test_single_batch_quadratic_finalize_rejects_insufficient_host_budget():
         dt=0.01,
         n_traj=n_traj,
         trajectory_batching="off",
-        keep_traj=False,
+        trajectory_output=None,
     )
 
     with pytest.raises(SDEMemoryPlanningError, match="working-set budget"):
@@ -652,7 +652,7 @@ def test_batch_local_multi_output_reducer_is_rejected():
                 trajectory_batching="required",
                 trajectory_batch_size=4,
                 rng_group_size=4,
-                keep_traj=False,
+                trajectory_output=None,
             ),
             grid=None,
             model=FakeModel(),
@@ -670,7 +670,7 @@ def test_planner_rejects_invalid_psd_bandwidth_before_allocation():
         t1=10.0,
         dt=0.08,
         n_traj=1,
-        save_stride=1000,
+        analysis_stride=1000,
         record_modes=[0],
     )
     psd = SimpleNamespace(
@@ -680,7 +680,7 @@ def test_planner_rejects_invalid_psd_bandwidth_before_allocation():
         ),
     )
 
-    with pytest.raises(ValueError, match="save_stride <= 115"):
+    with pytest.raises(ValueError, match="analysis_stride <= 115"):
         build_execution_plan(
             config=config,
             grid=_grid(2),
@@ -699,9 +699,9 @@ def test_planner_tiles_production_shape_from_resource_object():
         t1=400000.0,
         dt=0.08,
         n_traj=1000,
-        save_stride=100,
+        analysis_stride=100,
         record_modes=[0],
-        keep_traj=False,
+        trajectory_output=None,
     )
     psd = SimpleNamespace(
         config=SimpleNamespace(
@@ -739,9 +739,9 @@ def test_planner_batches_trajectories_when_one_point_exceeds_host_budget():
         t1=100.0,
         dt=0.01,
         n_traj=1000,
-        save_stride=1,
+        analysis_stride=1,
         record_modes=[0],
-        keep_traj=False,
+        trajectory_output=None,
     )
     psd = SimpleNamespace(
         name="psd",
@@ -781,9 +781,9 @@ def test_planner_rejects_budget_below_one_logical_rng_group():
         t1=100.0,
         dt=0.01,
         n_traj=1000,
-        save_stride=1,
+        analysis_stride=1,
         record_modes=[0],
-        keep_traj=False,
+        trajectory_output=None,
     )
     psd = SimpleNamespace(
         name="psd",
@@ -811,7 +811,7 @@ def test_planner_rejects_requested_batch_misaligned_with_rng_group():
         n_traj=256,
         trajectory_batching="required",
         trajectory_batch_size=48,
-        keep_traj=False,
+        trajectory_output=None,
     )
     psd = SimpleNamespace(
         name="psd",
@@ -867,8 +867,8 @@ def test_typed_planner_rejects_non_tileable_products_before_running():
         t1=100.0,
         dt=0.01,
         n_traj=1,
-        save_stride=1,
-        keep_traj=False,
+        analysis_stride=1,
+        trajectory_output=None,
     )
     typed_ragged = SimpleNamespace(
         name="typed_ragged",
@@ -896,7 +896,8 @@ def test_planner_uses_dynamic_host_memory_when_limit_is_unset():
         t1=1.0,
         dt=0.01,
         n_traj=2,
-        save_stride=10,
+        analysis_stride=10,
+        trajectory_output={"stride": 10},
     )
     resources = SimpleNamespace(
         memory_limit_mib=None,
@@ -927,7 +928,8 @@ def test_planner_counts_warmup_as_work_but_not_as_saved_samples():
         t1=10.0,
         dt=0.1,
         n_traj=2,
-        save_stride=5,
+        analysis_stride=5,
+        trajectory_output={"stride": 5},
     )
 
     plan = build_execution_plan(
@@ -976,9 +978,9 @@ def _workspace_plan(estimator, backend):
         t1=100.0,
         dt=0.01,
         n_traj=8,
-        save_stride=10,
+        analysis_stride=10,
         record_modes=[0],
-        keep_traj=False,
+        trajectory_output=None,
     )
     resources = (
         SimpleNamespace(gpu_memory_fraction=0.75)
@@ -1046,9 +1048,9 @@ def test_planner_workspace_without_estimator_metadata_is_unchanged():
         t1=100.0,
         dt=0.01,
         n_traj=8,
-        save_stride=10,
+        analysis_stride=10,
         record_modes=[0],
-        keep_traj=False,
+        trajectory_output=None,
     )
     plan = build_execution_plan(
         config=config,
@@ -1060,7 +1062,7 @@ def test_planner_workspace_without_estimator_metadata_is_unchanged():
         resources=SimpleNamespace(memory_limit_mib=4096),
     )
 
-    n_time = plan.steps // config.save_stride + 1
+    n_time = plan.steps // config.analysis_stride + 1
     trajectory_bytes = 8 * n_time * 16
     assert plan.memory.analyzer_workspace_bytes == 2 * trajectory_bytes
 
@@ -1071,9 +1073,9 @@ def test_planner_accounts_for_host_diagnostics_on_cupy():
         t1=100.0,
         dt=0.01,
         n_traj=8,
-        save_stride=10,
+        analysis_stride=10,
         record_modes=[0, 1],
-        keep_traj=False,
+        trajectory_output=None,
     )
     diagnostics = TrajectoryDiagnostics(modes=[0, 1])
     resources = SimpleNamespace(
@@ -1265,9 +1267,9 @@ def test_required_batching_falls_back_to_one_full_rng_group(n_traj):
         t1=10.0,
         dt=0.01,
         n_traj=n_traj,
-        save_stride=10,
+        analysis_stride=10,
         record_modes=[0],
-        keep_traj=False,
+        trajectory_output=None,
         trajectory_batching="required",
     )
 
@@ -1294,9 +1296,9 @@ def test_required_batching_rejects_single_group_ensemble(n_traj):
         t1=10.0,
         dt=0.01,
         n_traj=n_traj,
-        save_stride=10,
+        analysis_stride=10,
         record_modes=[0],
-        keep_traj=False,
+        trajectory_output=None,
         trajectory_batching="required",
     )
 
@@ -1324,9 +1326,9 @@ def _adaptive_config(**overrides):
         "t1": 10.0,
         "dt": 0.01,
         "n_traj": 128,
-        "save_stride": 10,
+        "analysis_stride": 10,
         "record_modes": [0],
-        "keep_traj": False,
+        "trajectory_output": None,
         "adaptive": True,
     }
     base.update(overrides)
@@ -1362,7 +1364,7 @@ def test_planner_rejects_adaptive_when_budget_forces_batching():
     config = _adaptive_config(
         n_traj=1000,
         t1=100.0,
-        save_stride=1,
+        analysis_stride=1,
     )
     with pytest.raises(SDEMemoryPlanningError, match="adaptive stepping"):
         _adaptive_plan(
@@ -1377,7 +1379,7 @@ def test_planner_rejects_adaptive_when_budget_forces_scan_tiling():
         n_traj=1000,
         t1=400000.0,
         dt=0.08,
-        save_stride=100,
+        analysis_stride=100,
         trajectory_batching="off",
     )
     with pytest.raises(SDEMemoryPlanningError, match="adaptive stepping"):
@@ -1473,7 +1475,7 @@ def test_observable_transform_batch_output_fits_only_when_batched():
                 trajectory_batching=batching,
                 trajectory_batch_size=batch_size,
                 rng_group_size=1,
-                keep_traj=False,
+                trajectory_output=None,
             ),
             grid=None,
             model=FakeModel(),

@@ -37,7 +37,7 @@ qphase gui
 替换尚未开始的 Job；QPhase 会重新校验 Job 图和插件配置，并记录修订事件。
 
 因此，长时间 `SDE -> analysis` Workflow 可以在 SDE 完成后、分析开始前修改下游
-Job。但这不能恢复上游已经丢弃的数据，例如 `keep_traj: false` 后无法追加依赖原始
+Job。但这不能恢复上游已经丢弃的数据，例如 `trajectory_output: null` 后无法追加依赖原始
 轨迹的 analyser。
 
 ## Workflow 与 Session

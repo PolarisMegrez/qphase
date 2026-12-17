@@ -27,9 +27,9 @@ jobs:
         - -3.363739683033011-0.3938218310277979j
         - -1.611490803459231+0.8754396750099066j
       adaptive: false
-      save_stride: 10
+      analysis_stride: 10
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: auto
       max_state_norm: 119.57177631836001
       state_check_interval_steps: 1024
@@ -80,7 +80,7 @@ jobs:
     sde:
       <<: *engine
       dt: 0.05
-      save_stride: 8
+      analysis_stride: 8
   backend: *backend
   integrator: *integrator
   model: *model
@@ -98,7 +98,7 @@ jobs:
       <<: *engine
       t0: 9999.96
       dt: 0.06
-      save_stride: 7
+      analysis_stride: 7
   backend: *backend
   integrator: *integrator
   model: *model
@@ -115,7 +115,7 @@ jobs:
     sde:
       <<: *engine
       dt: 0.08
-      save_stride: 5
+      analysis_stride: 5
   backend: *backend
   integrator: *integrator
   model: *model

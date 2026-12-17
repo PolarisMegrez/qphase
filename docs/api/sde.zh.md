@@ -25,8 +25,8 @@ nav_order: 2
 *   `n_traj` (`int`)：轨迹数量。
 *   `seed` (`int | None`)：随机种子。
 *   `ic` (`Any | None`)：初始条件。
-*   `save_stride` (`int`)：每 N 步保存一次。
-*   `keep_traj` (`bool | None`)：分析后是否保留原始轨迹。
+*   `analysis_stride` (`int`)：每 N 步分析一次。
+*   `trajectory_output` (`dict | None`)：是否发布轨迹产品。
 
 **方法：**
 

@@ -193,7 +193,7 @@ def test_scalar_allan_plan_counts_host_workspace_and_no_device_workspace():
         dt=0.1,
         n_traj=n_traj,
         trajectory_batching="off",
-        keep_traj=False,
+        trajectory_output=None,
     )
     plan = build_execution_plan(
         config=config,
@@ -222,9 +222,9 @@ def test_scalar_allan_host_budget_forces_trajectory_batches():
         t1=100.0,
         dt=0.01,
         n_traj=1000,
-        save_stride=1,
+        analysis_stride=1,
         record_modes=[0],
-        keep_traj=False,
+        trajectory_output=None,
     )
     plan = build_execution_plan(
         config=config,
@@ -252,7 +252,7 @@ def test_phase_allan_still_uses_device_workspace_under_cupy():
         dt=0.1,
         n_traj=n_traj,
         trajectory_batching="off",
-        keep_traj=False,
+        trajectory_output=None,
     )
     plan = build_execution_plan(
         config=config,

@@ -29,7 +29,7 @@ jobs:
 
     # Adaptive
       adaptive: false
-      save_stride: 2
+      analysis_stride: 2
 
   analyser:
     psd:

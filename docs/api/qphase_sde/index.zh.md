@@ -21,7 +21,7 @@ nav_order: 2
 
 ## 目录
 
-*   [引擎](./engine.zh.md) — `EngineConfig`、`SDEDataBundle`、`save_stride` 与分析模式。
+*   [引擎](./engine.zh.md) — `EngineConfig`、`SDEDataBundle`、`analysis_stride` 与分析模式。
 *   [积分器](./integrators.zh.md) — `Integrator` 协议与 `GenericSRK`。
 *   [模型](./models.zh.md) — 内置模型与 `SDEModel` 协议。
 *   [分析器](./analyzers.zh.md) — PSD、分布与 Lorentz 拟合分析器。

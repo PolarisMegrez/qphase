@@ -82,7 +82,15 @@ def test_engine_run():
     """Test engine run execution."""
     # Provide initial condition (n_traj, n_modes) = (2, 1)
     ic = np.zeros((2, 1))
-    config = EngineConfig(dt=0.01, t0=0.0, t1=0.05, n_traj=2, seed=None, ic=ic)
+    config = EngineConfig(
+        dt=0.01,
+        t0=0.0,
+        t1=0.05,
+        n_traj=2,
+        seed=None,
+        ic=ic,
+        trajectory_output={"stride": 1},
+    )
 
     backend = NumpyBackend()
     integrator = EulerMaruyama()
@@ -136,6 +144,7 @@ def test_engine_reuses_step_noise_buffer():
             n_traj=2,
             seed=11,
             ic=[[0.0]],
+            trajectory_output={"stride": 1},
         ),
         plugins={
             "backend": backend,
@@ -231,7 +240,8 @@ def test_engine_integrates_warmup_but_only_returns_observation_window():
         n_traj=1,
         seed=7,
         ic=[[0.0]],
-        save_stride=3,
+        analysis_stride=3,
+        trajectory_output={"stride": 3},
     )
     engine = Engine(
         config=config,
@@ -262,7 +272,8 @@ def test_engine_non_chunk_path_samples_from_observation_start():
         n_traj=1,
         seed=7,
         ic=[[0.0]],
-        save_stride=3,
+        analysis_stride=3,
+        trajectory_output={"stride": 3},
     )
     engine = Engine(
         config=config,
@@ -347,17 +358,22 @@ def test_engine_records_selected_modes_in_state_dtype():
 
 @pytest.mark.parametrize("record_modes", [[0, 0], [2], [-1]])
 def test_engine_rejects_invalid_record_modes(record_modes):
-    config = EngineConfig(
-        dt=0.1,
-        t0=0.0,
-        t1=0.1,
-        n_traj=1,
-        ic=[[0.0, 0.0]],
-        record_modes=record_modes,
-    )
-    engine = Engine(config=config, plugins={"backend": NumpyBackend()})
+    """Invalid record_modes fail before the first integration step.
 
-    with pytest.raises(ValueError, match="record_modes"):
+    Duplicates are rejected at the configuration boundary, out-of-range
+    modes against the model's mode count when the run layout is built.
+    """
+
+    def build_and_run():
+        config = EngineConfig(
+            dt=0.1,
+            t0=0.0,
+            t1=0.1,
+            n_traj=1,
+            ic=[[0.0, 0.0]],
+            record_modes=record_modes,
+        )
+        engine = Engine(config=config, plugins={"backend": NumpyBackend()})
         engine.run_sde(
             model=TwoModeModel(),
             ic=[[0.0, 0.0]],
@@ -366,6 +382,9 @@ def test_engine_rejects_invalid_record_modes(record_modes):
             solver=EulerMaruyama(),
             seed=9,
         )
+
+    with pytest.raises(ValueError, match="record_modes"):
+        build_and_run()
 
 
 def test_engine_adaptive_stepping_supports_grouped_rng():
@@ -386,6 +405,7 @@ def test_engine_adaptive_stepping_supports_grouped_rng():
             seed=11,
             ic=np.ones((128, 1)),
             adaptive=True,
+            trajectory_output={"stride": 1},
             **overrides,
         )
         engine = Engine(

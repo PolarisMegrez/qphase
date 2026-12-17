@@ -46,7 +46,7 @@ the revision.
 This supports a long `SDE -> analysis` Workflow: after SDE completes but before
 analysis starts, the pending analysis Job can be corrected. It cannot restore
 data that the upstream Job discarded. For example, an analyser requiring raw
-trajectories cannot be appended after `keep_traj: false` has dropped them.
+trajectories cannot be appended after `trajectory_output: null` has dropped them.
 
 ## Workflows And Sessions
 

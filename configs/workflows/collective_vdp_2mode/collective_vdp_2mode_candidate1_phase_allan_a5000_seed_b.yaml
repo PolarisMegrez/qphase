@@ -55,9 +55,9 @@ jobs:
       - - "161.25963169+0.0j"
         - "-50.5018721-169.03470011j"
       adaptive: false
-      save_stride: 20
+      analysis_stride: 20
       record_modes: [0, 1]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 64
       max_state_norm: 600.0

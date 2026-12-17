@@ -68,9 +68,9 @@ jobs:
         - "133.6966822675078+0.0j"
       adaptive: false
       # sample_dt=0.32 gives angular Nyquist 9.817.
-      save_stride: 32
+      analysis_stride: 32
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 256
       max_state_norm: 600.0

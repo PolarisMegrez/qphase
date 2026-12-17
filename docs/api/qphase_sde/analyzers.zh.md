@@ -104,7 +104,7 @@ Estimator 首先执行 NumPy/CuPy 标准前向 DFT。对于 `complex_field` 测�
 随后按所选 orientation 重排（sampled-scalar 谱为单边且无符号，不涉及符号约定）：
 
 ```text
-omega_fft = np.fft.fftfreq(n_saved, dt * save_stride) * 2 * pi
+omega_fft = np.fft.fftfreq(n_saved, dt * analysis_stride) * 2 * pi
 phase_decreasing: omega = -omega_fft，并按升序重排
 phase_increasing: omega = +omega_fft，并按升序重排
 ```
@@ -123,8 +123,8 @@ QPhase 默认采用 `phase_decreasing`。对于
 `phase_increasing`。它们只用于输入；序列化配置和结果元数据始终使用正式名称。
 此处 `physical` 仅表示 QPhase 默认约定，并不表示跨领域唯一的物理约定。
 
-对于窄峰，应选择 `save_stride` 使 Nyquist 频率远高于峰值。
-对于角频率约定，`omega_Nyquist = pi / (dt * save_stride)`。增大 `t1` 只能改善
+对于窄峰，应选择 `analysis_stride` 使 Nyquist 频率远高于峰值。
+对于角频率约定，`omega_Nyquist = pi / (dt * analysis_stride)`。增大 `t1` 只能改善
 分辨率 `2*pi/t1`，不会扩大该带宽。设置 `expected_freq_max` 可以把原本静默的
 混叠错误转化为明确的配置失败。
 
@@ -154,7 +154,7 @@ PSD 不在 metadata 中嵌入 peak 字段。
 ## `coherence_carrier`
 
 从固定实验读出通道的短延迟一阶相干函数估计载频。插件随模拟运行，支持
-trajectory batching；设置 `keep_traj: false` 时不会向磁盘保存轨迹：
+trajectory batching；设置 `trajectory_output: null` 时不会向磁盘保存轨迹：
 
 ```yaml
 analyser:
@@ -377,7 +377,7 @@ analyser:
 
 连续 `time_blocks` 用于报告矩阵、纯度、迹和漂移距离，以检查稳态收敛；
 插件不会把相关时间块当作独立样本。该 analyser 支持 trajectory batching，
-可以与 `keep_traj: false` 配合，只保留紧凑矩阵统计量。`time_chunk_samples`
+可以与 `trajectory_output: null` 配合，只保留紧凑矩阵统计量。`time_chunk_samples`
 限制后端 workspace，选择模式时不会再物化第二份完整轨迹。
 
 插件不自动实施相空间 ordering 修正。对于 Wigner 轨迹，输出遵循当前模型和
@@ -451,7 +451,7 @@ analyser:
 为样本；累积量不确定度使用逐轨迹 leave-one-out jackknife。
 
 插件支持 trajectory batching，并在全部批次合并后重新计算非线性累积量。
-后端工作区受 `time_chunk_samples` 限制，因此可与 `keep_traj: false` 配合，
+后端工作区受 `time_chunk_samples` 限制，因此可与 `trajectory_output: null` 配合，
 不会物化完整二次型时序。时间块只用于平稳性诊断，不视为独立样本；插件也不
 自动进行相空间排序修正。
 
@@ -494,7 +494,7 @@ analyser:
 *   `coherence`：随延迟变化的复数 `g1`、归一化 `g1` 与跨轨迹 SEM 模长。
 *   `allan`：基于重叠相位二阶差分的角频率 Allan 方差、逐轨迹结果、系综均值与跨轨迹 SEM。
 
-所有配置时长都是物理时间，必须与保存后的采样间隔 `dt * save_stride` 对齐。自动 Allan
+所有配置时长都是物理时间，必须与保存后的采样间隔 `dt * analysis_stride` 对齐。自动 Allan
 时标使用对数分布的整数采样点。SEM 只把不同轨迹作为独立统计单元，不会把重叠时间窗
 计作额外独立样本。
 
@@ -507,7 +507,7 @@ analyser:
 ## `allan_variance`
 
 当不需要 coherence 等完整轨迹诊断时，本 analyser 专门计算角频率 Allan 统计量。它与
-`trajectory_diagnostics` 不同，支持 trajectory batching，可与 `keep_traj: false` 配合：
+`trajectory_diagnostics` 不同，支持 trajectory batching，可与 `trajectory_output: null` 配合：
 
 ```yaml
 analyser:

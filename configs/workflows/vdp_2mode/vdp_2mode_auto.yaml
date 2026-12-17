@@ -17,8 +17,8 @@ jobs:
       ic:
       - ["800.0+0.0j", "0.0-800.0j"]
       adaptive: false
-      save_stride: 20
-      keep_traj: false
+      analysis_stride: 20
+      trajectory_output: null
   backend:
     numpy:
       float_dtype: float64

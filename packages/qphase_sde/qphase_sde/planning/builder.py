@@ -35,6 +35,7 @@ from .plans import (
     _AnalyserWorkspace,
     resolve_time_grid,
 )
+from .time_grid import mode_columns, recorded_modes
 
 
 def _observer_check_interval(observers: dict[str, Any] | None) -> int | None:
@@ -85,11 +86,40 @@ def build_execution_plan(
     if n_traj < 1:
         raise ValueError("n_traj must be positive")
 
+    analysis_stride = int(config.analysis_stride)
     record_modes = config.record_modes
-    n_record_modes = (
-        len(record_modes) if record_modes is not None else int(model.n_modes)
+    stored_modes = recorded_modes(record_modes, int(model.n_modes))
+    n_record_modes = len(stored_modes)
+    output = config.trajectory_output
+    trajectory_stride = None if output is None else int(output.stride)
+    trajectory_samples = (
+        None
+        if trajectory_stride is None
+        else time_grid.sample_count(trajectory_stride)
     )
-    saved_samples = time_grid.saved_samples(int(config.save_stride))
+    if output is not None:
+        # Column selection is configuration validation: a published trajectory
+        # selects physical channels out of the recorded buffer.
+        mode_columns(stored_modes, output.modes)
+    saved_samples = time_grid.sample_count(analysis_stride)
+    streaming_requested = str(getattr(config, "time_streaming", "auto"))
+    if streaming_requested not in {"off", "auto", "required"}:
+        raise ValueError(
+            f"time_streaming must be 'off', 'auto' or 'required', got "
+            f"{streaming_requested!r}"
+        )
+    streaming_blockers: tuple[str, ...] = ()
+    if streaming_requested != "off":
+        streaming_blockers = (
+            "this build executes the materialized path only: the time-chunked "
+            "runtime (planning of time consumers and chunk delivery) is not "
+            "implemented yet",
+        )
+    if streaming_requested == "required":
+        raise SDEMemoryPlanningError(
+            "time_streaming='required' cannot be satisfied: "
+            f"{streaming_blockers[0]}. Use time_streaming='auto' or 'off'."
+        )
     real_dtype, real_itemsize = _real_dtype(backend)
     complex_itemsize = real_itemsize * 2
     chunk_steps = max(
@@ -152,7 +182,14 @@ def build_execution_plan(
     device_budget = budget if backend_name == "cupy" else None
     device_reserve = reserve if backend_name == "cupy" else 0
     analysis_enabled = bool(analysers)
-    should_keep = config.keep_traj is True or not analysis_enabled
+    # ``trajectory_output`` is the single switch that publishes trajectories.
+    should_keep = output is not None
+    if not analysis_enabled and not should_keep and not observers:
+        raise ValueError(
+            "the SDE job produces nothing: it configures no analyser, no "
+            "observer and no trajectory output. Add an analyser or set "
+            "trajectory_output: {stride: <integration steps>}."
+        )
     if product_graph is not None:
         incremental = bool(batch_local and batch_frontier)
     else:
@@ -294,8 +331,9 @@ def build_execution_plan(
         typed_batch_scope(product_graph, analysers, validate=True)
     if trajectory_batch < n_traj and (not incremental or should_keep):
         raise SDEMemoryPlanningError(
-            "trajectory batching requires keep_traj=false and every analyser "
-            "that directly consumes trajectories to provide a typed reducer"
+            "trajectory batching requires trajectory_output: null and every "
+            "analyser that directly consumes trajectories to provide a typed "
+            "reducer"
         )
 
     if trajectory_batch < n_traj:
@@ -377,9 +415,9 @@ def build_execution_plan(
                 "The SDE result requires materializing the complete scan trajectory "
                 f"({required / _MIB:.1f} MiB estimated) but the {limiting_kind} "
                 f"budget is {limiting_budget / _MIB:.1f} MiB. Configure an "
-                "analyser with "
-                "keep_traj=false so qphase_sde can process scan tiles, reduce the "
-                "trajectory size, or increase the resource limit."
+                "analyser with trajectory_output: null so qphase_sde can process "
+                "scan tiles, reduce the trajectory size, or increase the "
+                "resource limit."
             )
     tile_size = int(max(1, tile_size))
     tile_count = math.ceil(scan_size / tile_size)
@@ -522,8 +560,9 @@ def build_execution_plan(
         raise SDEMemoryPlanningError(
             "The SDE analyser/retained trajectory requires "
             f"{host_peak / _MIB:.1f} MiB of host memory but the host budget is "
-            f"{host_budget / _MIB:.1f} MiB. Reduce the saved trajectory, disable "
-            "keep_traj, or use analysers that support trajectory batching."
+            f"{host_budget / _MIB:.1f} MiB. Reduce the saved trajectory, set "
+            "trajectory_output: null, or use analysers that support "
+            "trajectory batching."
         )
     memory = SDEMemoryEstimate(
         trajectory_bytes_per_point=trajectory_per_point,
@@ -553,6 +592,7 @@ def build_execution_plan(
         warmup_steps=time_grid.warmup_steps,
         observation_steps=time_grid.observation_steps,
         saved_samples=saved_samples,
+        analysis_stride=analysis_stride,
         scan_tile_size=tile_size,
         tile_count=tile_count,
         chunk_steps=chunk_steps,
@@ -576,6 +616,11 @@ def build_execution_plan(
         observer_check_interval_steps=observer_check_interval_steps,
         effective_chunk_steps=effective_chunk_steps,
         deferred_analysers=deferred_analysers,
+        trajectory_stride=trajectory_stride,
+        trajectory_samples=trajectory_samples,
+        time_streaming_requested=streaming_requested,
+        time_streaming_resolved="materialized",
+        streaming_blockers=streaming_blockers,
     )
 
 def typed_scan_scope(

@@ -22,9 +22,13 @@ SDE 引擎（`qphase_sde.engine.Engine`）负责协调积分循环、数据存�
 | `n_traj` | `int` | 系综轨迹数。 |
 | `seed` | `int \| None` | 随机种子，用于可复现。 |
 | `ic` | `Any \| None` | 初始条件。 |
-| `save_stride` | `int` | 每 `N` 个积分步保存一次，见下文。 |
-| `keep_traj` | `bool \| None` | 分析后是否保留原始轨迹。 |
+| `analysis_stride` | `int` | 根分析信号每 `N` 个积分步保存一次，不控制轨迹输出。 |
+| `trajectory_output` | `{stride: int, modes: list[int]} \| None` | 发布的轨迹产品；`null` 表示不输出轨迹。 |
+| `time_streaming` | `"off" \| "auto" \| "required"` | 时间流式策略；YAML 中必须加引号。 |
 | `record_modes` | `list[int] \| None` | 要记录的物理模式；`None` 表示全部模式。 |
+
+`keep_traj` 与 `save_stride` 已移除：schema 会拒绝它们并给出新写法。轨迹输出是否
+存在及其间隔只由 `trajectory_output` 决定。
 
 ## 预热与观测窗口
 
@@ -35,19 +39,31 @@ SDE 引擎（`qphase_sde.engine.Engine`）负责协调积分循环、数据存�
 预热会增加计算量，但不增加保存轨迹所需内存。非零 `t0` 可排除初态向稳态弛豫对 PSD
 和时间域统计的污染，但不会消除稳态下持续存在的软模涨落。
 
-## `save_stride` 与内存控制
+## `analysis_stride` 与内存控制
 
-`save_stride` 允许积分器使用保证稳定的小 `dt`，但只保存（并用于 FFT）每 `N` 个样本。保存后的轨迹有效采样间隔为 `dt * save_stride`，这会收窄 PSD 的 Nyquist 频率，但**不改变**真正的频率分辨率：
+`analysis_stride` 允许积分器使用保证稳定的小 `dt`，但只分析（并用于 FFT）每 `N` 个样本。分析信号的有效采样间隔为 `dt * analysis_stride`，这会收窄 PSD 的 Nyquist 频率，但**不改变**真正的频率分辨率：
 
 ```text
-df = 1 / (t1 - t0)                             # 频率分辨率（不变）
-f_Nyquist = pi / (dt * save_stride)            # Nyquist 频率（降低）
+df = 1 / (t1 - t0)                                # 频率分辨率（不变）
+f_Nyquist = pi / (dt * analysis_stride)           # Nyquist 频率（降低）
 ```
 
-存储轨迹的粗略内存估算：
+记录信号的粗略内存估算：
 
 ```text
-内存 ~ n_traj * ((t1 - t0) / (dt * save_stride)) * n_modes * 单个元素字节数
+内存 ~ n_traj * ((t1 - t0) / (dt * analysis_stride)) * n_modes * 单个元素字节数
+```
+
+轨迹输出单独配置。`trajectory_output: null` 不发布 `trajectories` 产品；
+`{stride: N, modes: [...]}` 保存所选物理模式的每 `N` 个积分步，且 `stride` 必须是
+`analysis_stride` 的整数倍：
+
+```yaml
+engine:
+  sde:
+    analysis_stride: 1
+    record_modes: [0, 1, 2]
+    trajectory_output: {stride: 32, modes: [1]}
 ```
 
 `record_modes` 只减少保存的数据，不改变实际参与积分的状态。轨迹通过
@@ -65,7 +81,7 @@ analyser:
 轨迹数组沿用状态 dtype，因此 `complex64` CuPy 仿真不会在保存时被提升为
 `complex128`。
 
-对于窄的低频峰，选择 `save_stride` 时应使 `f_Nyquist` 远高于感兴趣的最高频率，以避免混叠。例如 `dt=0.1`、峰位在 `0.1` rad/s 附近时，`save_stride=50` 给出 `f_Nyquist ~ 0.63` rad/s，已经足够。
+对于窄的低频峰，选择 `analysis_stride` 时应使 `f_Nyquist` 远高于感兴趣的最高频率，以避免混叠。例如 `dt=0.1`、峰位在 `0.1` rad/s 附近时，`analysis_stride=50` 给出 `f_Nyquist ~ 0.63` rad/s，已经足够。
 
 ```yaml
 engine:
@@ -73,9 +89,23 @@ engine:
     t0: 0.0
     t1: 10000.0
     dt: 0.1
-    save_stride: 50
+    analysis_stride: 50
+    trajectory_output: null
     n_traj: 100
 ```
+
+## `time_streaming`
+
+| 取值 | 行为 |
+| :-- | :-- |
+| `"off"` | 走物化参照路径。 |
+| `"auto"` | 优先流式计划；不适用且预算允许时回退，并在执行计划中记录原因。 |
+| `"required"` | 只接受时间有界的内存计划。 |
+
+PyYAML 会把裸写的 `off` 解析为布尔 `False`，因此枚举会拒绝布尔值并提示写成
+`time_streaming: "off"`。当前版本把请求的策略记录在执行计划里
+（`time_streaming_requested`、`time_streaming_resolved`、`streaming_blockers`），
+并在 `required` 时明确拒绝，因为时间分块运行时尚未实现。
 
 ## `mode: analyze`
 

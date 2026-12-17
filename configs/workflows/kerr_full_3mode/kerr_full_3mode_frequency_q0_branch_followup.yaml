@@ -20,9 +20,9 @@ jobs:
         - "93.83413298097297-25.999294742357446j"
         - "130.0822509977244+0.0j"
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 4
       rng_group_size: 4
@@ -99,9 +99,9 @@ jobs:
         - "183.59100102613556-44.70087246356201j"
         - "244.44998403764478+0.0j"
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 4
       rng_group_size: 4
@@ -153,9 +153,9 @@ jobs:
         - "80.64187375652351-31.4408448672981j"
         - "215.2699159557334+0.0j"
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 4
       rng_group_size: 4

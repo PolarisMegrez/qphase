@@ -65,9 +65,9 @@ jobs:
         - "7.82417847-3.70743770j"
         - "-14.27722901-2.01412483j"
       adaptive: false
-      save_stride: 20
+      analysis_stride: 20
       record_modes: [0]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 384
   backend:

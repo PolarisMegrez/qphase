@@ -24,9 +24,9 @@ jobs:
       ic:
       - ["700.0+0.0j", "0.0+700.0j"]
       adaptive: false
-      save_stride: 1
+      analysis_stride: 1
       record_modes: [0]
-      keep_traj: false
+      trajectory_output: null
 
   backend:
     cupy:

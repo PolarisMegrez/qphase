@@ -12,11 +12,12 @@ Public API
 """
 
 import logging
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any, ClassVar, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from qphase.backend.base import BackendBase
 from qphase.backend.xputil import convert_to_numpy
 from qphase.core.dataset import DatasetResultProtocol
@@ -31,7 +32,12 @@ from qphase_sde.planning import (
     resolve_time_grid,
 )
 from qphase_sde.products import add_scan_parameter_coordinates
-from qphase_sde.result import SDEDataBundle, fingerprint_text, trajectory_product
+from qphase_sde.result import (
+    SDEDataBundle,
+    fingerprint_text,
+    trajectory_output_product,
+    trajectory_product,
+)
 from qphase_sde.runtime import simulation_loop
 from qphase_sde.runtime.rng import _fused_rng_groups
 from qphase_sde.runtime.typed_execution import (
@@ -42,9 +48,99 @@ from qphase_sde.runtime.typed_execution import (
 )
 from qphase_sde.state import TrajectorySet
 
-__all__ = ["Engine", "EngineConfig"]
+__all__ = ["Engine", "EngineConfig", "TrajectoryOutputConfig"]
 
 log = logging.getLogger(__name__)
+
+#: Keys the job runner injects when it constructs the engine: the engine
+#: identity, the job output directory and the resolved plugin instances.
+#: They are wiring, never user configuration, so the schema accepts and
+#: drops them instead of reporting them as unknown fields.
+_FRAMEWORK_INJECTED_KEYS = frozenset(
+    {"name", "output_dir", "plugins", "product_graph"}
+)
+
+
+def _positive_step_count(value: Any, field: str) -> int:
+    """Validate a sampling stride counted in integration steps."""
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{field} must be a positive integer number of integration steps, "
+            f"got the boolean {value!r}"
+        )
+    if isinstance(value, float):
+        raise ValueError(
+            f"{field} must be a positive integer number of integration steps, "
+            f"got the float {value!r}"
+        )
+    if not isinstance(value, int):
+        raise ValueError(
+            f"{field} must be a positive integer number of integration steps, "
+            f"got {value!r}"
+        )
+    if value < 1:
+        raise ValueError(
+            f"{field} must be a positive integer number of integration steps, "
+            f"got {value}"
+        )
+    return value
+
+
+class TrajectoryOutputConfig(BaseModel):
+    """Request for a published trajectory product.
+
+    Its presence is what publishes ``trajectories``; ``null`` publishes
+    none. ``stride`` is required and counted in integration steps; ``modes``
+    selects physical channels independently of the analysis modes and
+    defaults to them.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    stride: int = Field(
+        ...,
+        description="Keep every N-th integration step in the published trajectory",
+    )
+    modes: list[int] | None = Field(
+        None,
+        min_length=1,
+        description="Physical mode indices to publish; None publishes every "
+        "recorded mode",
+    )
+
+    @field_validator("stride", mode="before")
+    @classmethod
+    def _check_stride(cls, value: Any) -> int:
+        return _positive_step_count(value, "trajectory_output.stride")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_removed_syntax(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "save_stride" in data:
+            raise ValueError(
+                "trajectory_output.save_stride was removed; write "
+                "trajectory_output: {stride: <integration steps>}"
+            )
+        return data
+
+    @field_validator("modes", mode="before")
+    @classmethod
+    def _check_modes(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        modes = list(value) if isinstance(value, (list, tuple)) else value
+        if isinstance(modes, list) and any(
+            isinstance(mode, bool) or not isinstance(mode, int) for mode in modes
+        ):
+            raise ValueError(
+                "trajectory_output.modes must be physical mode indices, got "
+                f"{modes}"
+            )
+        if isinstance(modes, list) and len(set(modes)) != len(modes):
+            raise ValueError(
+                f"trajectory_output.modes must not contain duplicates: {modes}"
+            )
+        return modes
 
 
 class EngineConfig(BaseModel):
@@ -54,10 +150,55 @@ class EngineConfig(BaseModel):
     1. Time Domain: t0, t1, dt
     2. Ensemble: n_traj, seed, ic
     3. Adaptive Stepping: adaptive, atol, rtol, min_dt, max_dt
-    4. Output Control: save_stride
+    4. Sampling: analysis_stride
+    5. Execution Policy: time_streaming
+    6. Output Control: trajectory_output, record_modes
     """
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_removed_fields(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        removed = sorted(
+            key for key in ("keep_traj", "save_stride") if key in data
+        )
+        if removed:
+            hints = []
+            if "keep_traj" in removed:
+                hints.append(
+                    "replace keep_traj: true with trajectory_output: "
+                    "{stride: <integration steps>} and keep_traj: false/null "
+                    "with trajectory_output: null"
+                )
+            if "save_stride" in removed:
+                hints.append(
+                    "replace save_stride: N with analysis_stride: N for the "
+                    "analysis sampling and trajectory_output: {stride: N} for "
+                    "a published trajectory"
+                )
+            raise ValueError(
+                f"engine.sde fields {removed} were removed; " + "; ".join(hints)
+            )
+        unknown = sorted(
+            set(data) - set(cls.model_fields) - _FRAMEWORK_INJECTED_KEYS
+        )
+        if unknown:
+            raise ValueError(
+                f"unknown engine.sde field(s) {unknown}; known fields are "
+                f"{sorted(cls.model_fields)}"
+            )
+        if "name" in data and data["name"] != "sde":
+            raise ValueError(
+                f"engine.sde accepts no name field, got {data['name']!r}"
+            )
+        return {
+            key: value
+            for key, value in data.items()
+            if key not in _FRAMEWORK_INJECTED_KEYS
+        }
 
     # --- Time Domain ---
     t0: float = Field(
@@ -148,19 +289,35 @@ class EngineConfig(BaseModel):
         json_schema_extra={"scanable": False},
     )
 
-    # --- Output Control ---
-    save_stride: int = Field(
+    # --- Sampling ---
+    analysis_stride: int = Field(
         1,
-        ge=1,  # Must be at least 1
-        description="Save every N-th step to the result trajectory",
+        description=(
+            "Keep every N-th integration step of the root analysis signal. "
+            "Counted in integration steps; it does not control trajectory output."
+        ),
         json_schema_extra={"scanable": False},
     )
 
-    keep_traj: bool | None = Field(
+    # --- Execution Policy ---
+    time_streaming: Literal["off", "auto", "required"] = Field(
+        "auto",
+        description=(
+            "Time-streaming policy. 'off' runs the materialized reference "
+            "path; 'required' only accepts a time-bounded streaming plan; "
+            "'auto' prefers streaming and may fall back within budget. Quote "
+            "the value in YAML: a bare off is parsed as boolean False."
+        ),
+        json_schema_extra={"scanable": False},
+    )
+
+    # --- Output Control ---
+    trajectory_output: TrajectoryOutputConfig | None = Field(
         None,
         description=(
-            "Force keeping trajectory data. None=Auto (drop if analyzed), "
-            "True=Keep, False=Drop"
+            "Published trajectory product: null publishes none, "
+            "{stride: N, modes: [...]} publishes every N-th integration step "
+            "of the selected physical modes (default: the recorded modes)"
         ),
         json_schema_extra={"scanable": False},
     )
@@ -200,6 +357,80 @@ class EngineConfig(BaseModel):
         ),
         json_schema_extra={"scanable": False},
     )
+
+    @field_validator("analysis_stride", mode="before")
+    @classmethod
+    def _check_analysis_stride(cls, value: Any) -> int:
+        return _positive_step_count(value, "analysis_stride")
+
+    @field_validator("time_streaming", mode="before")
+    @classmethod
+    def _check_time_streaming(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                "time_streaming must be 'off', 'auto' or 'required'; PyYAML "
+                "parses a bare off/on as a boolean, so quote it: "
+                'time_streaming: "off"'
+            )
+        if value not in ("off", "auto", "required"):
+            raise ValueError(
+                "time_streaming must be 'off', 'auto' or 'required', got "
+                f"{value!r}"
+            )
+        return value
+
+    @field_validator("record_modes", mode="before")
+    @classmethod
+    def _check_record_modes(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        modes = list(value) if isinstance(value, (list, tuple)) else value
+        if isinstance(modes, list):
+            if not modes:
+                raise ValueError("record_modes must not be empty; omit it to "
+                                 "record every mode")
+            if any(
+                isinstance(mode, bool) or not isinstance(mode, int)
+                for mode in modes
+            ):
+                raise ValueError(
+                    f"record_modes must be physical mode indices, got {modes}"
+                )
+            if len(set(modes)) != len(modes):
+                raise ValueError(
+                    f"record_modes must not contain duplicates: {modes}"
+                )
+        return modes
+
+    @model_validator(mode="after")
+    def _check_output_against_analysis(self) -> "EngineConfig":
+        if self.mode == "analyze" and self.trajectory_output is not None:
+            raise ValueError(
+                "trajectory_output is a simulate-only field: an analyze job "
+                "consumes the upstream coordinates and integrates nothing"
+            )
+        output = self.trajectory_output
+        if output is None:
+            return self
+        if output.stride % self.analysis_stride:
+            raise ValueError(
+                f"trajectory_output.stride={output.stride} must be an integer "
+                f"multiple of analysis_stride={self.analysis_stride}: the "
+                "recorded state buffer is written at the analysis sampling and "
+                "a coarser trajectory grid subsamples it. Finer trajectory "
+                "sampling than the analysis grid needs the time-chunk "
+                "sampling union, which this build does not implement."
+            )
+        if self.record_modes is not None and output.modes is not None:
+            missing = [
+                mode for mode in output.modes if mode not in self.record_modes
+            ]
+            if missing:
+                raise ValueError(
+                    f"trajectory_output.modes {missing} are not recorded; "
+                    f"record_modes is {self.record_modes}"
+                )
+        return self
 
 
 # -----------------------------------------------------------------------------
@@ -378,6 +609,27 @@ class Engine(EngineBase):
             )
             if outcome.observer_payloads:
                 meta["observer_payloads"] = outcome.observer_payloads
+            scan_coordinates = grid.parameter_arrays(flatten=True)
+            published = self._trajectory_output_product(
+                outcome.trajectory,
+                scan_size=grid.size,
+                n_traj_per_point=adapter.base_n_traj,
+                scan_coordinates=scan_coordinates,
+            )
+            if graph is None:
+                if published is None:
+                    raise RuntimeError(
+                        "the SDE job publishes no product: it configures no "
+                        "analyser and trajectory_output: null"
+                    )
+                return SDEDataBundle(
+                    {"trajectories": published},
+                    self._job_provenance(grid=grid),
+                    scan_axes=dict(grid.axes),
+                    scan_shape=grid.shape,
+                    meta=meta,
+                    n_traj_per_point=adapter.base_n_traj,
+                )
             source = SDEDataBundle(
                 {
                     "trajectories": add_scan_parameter_coordinates(
@@ -386,7 +638,7 @@ class Engine(EngineBase):
                             scan_size=grid.size,
                             n_traj_per_point=adapter.base_n_traj,
                         ),
-                        grid.parameter_arrays(flatten=True),
+                        scan_coordinates,
                     )
                 },
                 self._job_provenance(grid=grid),
@@ -395,10 +647,8 @@ class Engine(EngineBase):
                 meta=meta,
                 n_traj_per_point=adapter.base_n_traj,
             )
-            if graph is None:
-                return source
             typed = _run_typed_analyze(self, source, context=context, graph=graph)
-            return _merge_simulation_trajectory(self, source, typed)
+            return _merge_simulation_trajectory(source, typed, published)
         if plan.trajectory_batch_count > 1:
             return _run_trajectory_batched_typed(
                 self,
@@ -435,6 +685,22 @@ class Engine(EngineBase):
         meta.setdefault("execution_plan", plan_payload)
         if outcome.observer_payloads:
             meta["observer_payloads"] = outcome.observer_payloads
+        published = self._trajectory_output_product(
+            outcome.trajectory,
+            scan_size=None,
+            n_traj_per_point=plan.n_traj_per_point,
+        )
+        if graph is None:
+            if published is None:
+                raise RuntimeError(
+                    "the SDE job publishes no product: it configures no "
+                    "analyser and trajectory_output: null"
+                )
+            return SDEDataBundle(
+                {"trajectories": published},
+                self._job_provenance(),
+                meta=meta,
+            )
         source = SDEDataBundle(
             {
                 "trajectories": trajectory_product(
@@ -446,10 +712,33 @@ class Engine(EngineBase):
             self._job_provenance(),
             meta=meta,
         )
-        if graph is None:
-            return source
         typed = _run_typed_analyze(self, source, context=context, graph=graph)
-        return _merge_simulation_trajectory(self, source, typed)
+        return _merge_simulation_trajectory(source, typed, published)
+
+    def _trajectory_output_product(
+        self,
+        trajectory: Any,
+        *,
+        scan_size: int | None,
+        n_traj_per_point: int | None,
+        scan_coordinates: Any | None = None,
+    ) -> Any | None:
+        """Return the published trajectory product, or ``None`` when disabled."""
+        assert self.config is not None
+        output = self.config.trajectory_output
+        if output is None:
+            return None
+        product: Any = trajectory_output_product(
+            trajectory,
+            stride=int(output.stride),
+            modes=output.modes,
+            analysis_stride=int(self.config.analysis_stride),
+            scan_size=scan_size,
+            n_traj_per_point=n_traj_per_point,
+        )
+        if scan_coordinates is not None:
+            product = add_scan_parameter_coordinates(product, scan_coordinates)
+        return product
 
     def _job_provenance(self, *, grid: Any | None = None) -> SDEProvenance:
         """Build the job-level provenance record from config and plugins."""

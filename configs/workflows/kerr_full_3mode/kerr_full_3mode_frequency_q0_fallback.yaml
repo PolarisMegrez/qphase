@@ -20,9 +20,9 @@ jobs:
         - "-1.4919527457700898-7.011882340280477j"
         - "34.21438856861703+0.0j"
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 4
       rng_group_size: 4

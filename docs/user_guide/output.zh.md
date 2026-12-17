@@ -70,7 +70,7 @@ SDE engine 返回 `SDEDataBundle`，并持久化为 Artifact v4 目录：经过�
 `spectral` product，Allan variance、coherence 与矩统计对应 `statistics`
 product，其余分析器经版本化 bridge product 保存。
 
-当 `engine.sde.keep_traj` 为 false 时，分析器 product 仍然保留，原始轨迹在
+当 `engine.sde.trajectory_output` 为 null 时，分析器 product 仍然保留，原始轨迹在
 分析后释放。最新字段定义见 [SDE 输出参考](../api/qphase_sde/output.zh.md)。
 
 ## 跨 Job 后处理

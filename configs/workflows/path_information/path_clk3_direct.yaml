@@ -1,0 +1,220 @@
+schema: qphase.workflow/2
+id: path_clk3_direct
+title: Full amplitude clk3 direct
+collection: path_information
+tags:
+- stage:direct
+jobs:
+- name: path_clk3_direct
+  save: true
+  system:
+    scan_runtime:
+      storage_layout: auto
+      auto_shard_threshold_mib: 512
+      shard_target_mib: 256
+      checkpoint:
+        enabled: true
+        interval_chunks: 1
+        keep_on_success: false
+      resources:
+        gpu_memory_fraction: 0.85
+  scan:
+    axes:
+      omega_c:
+        target: model.collective_loss_kerr_3mode.omega_c
+        values:
+        - 1.1062468284070492
+        - 1.1067468284070492
+        - 1.1072468284070491
+  engine:
+    sde:
+      t0: 50000.0
+      t1: 50327.68
+      dt: 0.04
+      n_traj: 16
+      seed: 26121710
+      ic:
+      - - 32.5964406+0.0j
+        - 7.82417847-3.70743770j
+        - -14.27722901-2.01412483j
+      adaptive: false
+      analysis_stride: 1
+      record_modes:
+      - 0
+      - 1
+      - 2
+      trajectory_output:
+        stride: 1
+      trajectory_batching: 'off'
+      rng_group_size: 16
+  backend:
+    cupy:
+      float_dtype: float64
+      device: cuda
+  integrator:
+    cayley_maruyama:
+      fused: required
+      chunk_steps: 2048
+      max_modes: 16
+  model:
+    collective_loss_kerr_3mode:
+      omega_a: 0.0
+      omega_b: -0.01808028668165207
+      omega_c: 1.0967468284070492
+      chi: 3.548688561976006e-05
+      g_ab: 0.006479437632129051
+      g_ac: 0.6035382548114513
+      g_bc: 0.0021544100365580555
+      pump_a: 0.07598771590146015
+      kappa_bright: 1.0
+      kappa_dark: 0.1775148709287836
+  analyser:
+    moment_statistics:
+      modes:
+      - 0
+      - 1
+      - 2
+      time_blocks: 4
+      time_chunk_samples: 8192
+    trajectory_statistics:
+      observables:
+        left_0_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_0_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: -1.0
+          part: real
+        left_0_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_0_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: -1.0
+          part: imag
+        left_1_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_1_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: -1.0
+          part: real
+        left_1_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_1_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: -1.0
+          part: imag
+        left_2_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_2_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: -1.0
+          part: real
+        left_2_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_2_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: -1.0
+          part: imag
+      time_blocks: 4
+      time_chunk_samples: 4096

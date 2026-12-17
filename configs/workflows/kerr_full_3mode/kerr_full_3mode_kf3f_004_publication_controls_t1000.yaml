@@ -38,9 +38,9 @@ jobs:
         - "133.6966822675078+0.0j"
       adaptive: false
       # Keep the physical sampling interval equal to 0.32 in both jobs.
-      save_stride: 32
+      analysis_stride: 32
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 16
       rng_group_size: 16
@@ -101,7 +101,7 @@ jobs:
       <<: *control_sde
       dt: 0.005
       seed: 202609712
-      save_stride: 64
+      analysis_stride: 64
 
 - &control_carrier
   name: kerr_full_3mode_kf3f_004_publication_controls_t1000_dt_carrier

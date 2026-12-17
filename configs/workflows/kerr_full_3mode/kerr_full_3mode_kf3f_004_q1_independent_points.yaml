@@ -32,12 +32,12 @@ jobs:
         - (85.42230014787226-32.32977534832201j)
         - (133.6966822675078+2.3950983408260112e-15j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -151,12 +151,12 @@ jobs:
         - (83.28813658036161-31.871176949463678j)
         - (131.79552234895473+2.4389938245248887e-16j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -270,12 +270,12 @@ jobs:
         - (80.77654040505858-31.330196077170992j)
         - (129.55279579352222+6.828982623355083e-16j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -389,12 +389,12 @@ jobs:
         - (77.83796604633835-30.695276406602463j)
         - (126.92055037601138-9.797763674505272e-17j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -508,12 +508,12 @@ jobs:
         - (74.42366310768635-29.954514764034702j)
         - (123.84936003006449-7.177404640252401e-16j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -627,12 +627,12 @@ jobs:
         - (70.48932523640725-29.096169704822987j)
         - (120.29040736092031-7.433628191631564e-16j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -746,12 +746,12 @@ jobs:
         - (66.00015875495275-28.10933539055098j)
         - (116.19823470889462+2.0092704693775867e-15j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -865,12 +865,12 @@ jobs:
         - (60.93754894191194-26.984755570670455j)
         - (111.53404995997221-1.5075516958073807e-15j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -984,12 +984,12 @@ jobs:
         - (55.3073779419737-25.715707742249094j)
         - (106.2692838961792+2.6478648649625136e-16j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -1103,12 +1103,12 @@ jobs:
         - (49.14984201071671-24.29883640316007j)
         - (100.38887941419125-9.271575438197812e-16j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -1222,12 +1222,12 @@ jobs:
         - (42.550288083494536-22.734780653286467j)
         - (93.89365022792418-3.5573500629088316e-16j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -1341,12 +1341,12 @@ jobs:
         - (35.65002149592999-21.028478584639647j)
         - (86.80120313044637-1.530711142386524e-15j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0
@@ -1460,12 +1460,12 @@ jobs:
         - (28.654905464274275-19.189240384175147j)
         - (79.1458034197298-8.538629430673325e-16j)
       adaptive: false
-      save_stride: 25
+      analysis_stride: 25
       record_modes:
       - 0
       - 1
       - 2
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: required
       trajectory_batch_size: 32
       max_state_norm: 600.0

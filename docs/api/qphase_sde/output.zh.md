@@ -86,7 +86,7 @@ PSD SEM 峰位置信区间、相对峰高平台边界、竞争谱脊歧义边界
 ## Allan 输出
 
 `allan_variance` 载荷保留在逻辑 SDE dataset 内，包含重叠与非重叠 Allan 方差、逐轨迹
-估计、SEM 和有效窗口计数；当 `keep_traj: false` 时不包含原始复轨迹。下游
+估计、SEM 和有效窗口计数；当 `trajectory_output: null` 时不包含原始复轨迹。下游
 `allan_scaling` analyser 持久化一个 typed product，含两部分：
 
 *   `rows`：每个微扰点一行，包含检测到的白 FM tau 范围、`tau * sigma_A^2`、SEM、

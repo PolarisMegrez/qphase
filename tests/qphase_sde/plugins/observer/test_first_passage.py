@@ -163,6 +163,8 @@ def _engine(model, observer, *, integrator=None, n_traj=2, ic=None, **config):
     config.setdefault("t0", 0.0)
     config.setdefault("t1", 2.0)
     config.setdefault("seed", 7)
+    # Observer-only jobs publish the recorded trajectory they observe.
+    config.setdefault("trajectory_output", {"stride": 1})
     plugins = {
         "backend": NumpyBackend(),
         "integrator": integrator or EulerMaruyama(),
@@ -507,7 +509,13 @@ def test_cupy_matches_numpy_hits():
         )
         engine = Engine(
             config=EngineConfig(
-                dt=0.1, t0=0.0, t1=2.0, n_traj=2, seed=7, ic=[[0.0, 0.0]]
+                dt=0.1,
+                t0=0.0,
+                t1=2.0,
+                n_traj=2,
+                seed=7,
+                ic=[[0.0, 0.0]],
+                trajectory_output={"stride": 1},
             ),
             plugins={
                 "backend": backend,
@@ -578,8 +586,8 @@ def test_trajectory_batching_merges_observer_payloads():
         )
         return engine.run()
 
-    reference = _payload(run(keep_traj=False))
-    merged = _payload(run(keep_traj=False, trajectory_batch_size=4, rng_group_size=4))
+    reference = _payload(run(trajectory_output=None))
+    merged = _payload(run(trajectory_output=None, trajectory_batch_size=4, rng_group_size=4))
 
     # Global trajectory ids are the row index: 8 rows, no renumbering.
     assert merged["hit"].shape == (8,)
@@ -610,7 +618,15 @@ def test_scan_fused_payload_exposes_per_point_observer_views():
         check_interval_steps=1,
     )
     engine = Engine(
-        config=EngineConfig(t0=0.0, t1=0.2, dt=0.01, n_traj=2, seed=7, ic=[[1.0]]),
+        config=EngineConfig(
+            t0=0.0,
+            t1=0.2,
+            dt=0.01,
+            n_traj=2,
+            seed=7,
+            ic=[[1.0]],
+            trajectory_output={"stride": 1},
+        ),
         plugins={
             "backend": NumpyBackend(),
             "integrator": EulerMaruyama(),
@@ -678,7 +694,7 @@ def test_typed_batched_scan_preserves_per_point_observer_payloads():
             rng_group_size=2,
             seed=7,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -745,7 +761,7 @@ def test_typed_single_point_batch_preserves_observer_metadata():
             rng_group_size=4,
             seed=7,
             ic=[[0.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -809,7 +825,9 @@ def test_planner_reports_observer_cadence_cost():
     assert plan.to_dict()["effective_chunk_steps"] == 3
 
     no_observers = build_execution_plan(
-        config=config,
+        config=EngineConfig(
+            t0=0.0, t1=1.0, dt=0.1, n_traj=2, trajectory_output={"stride": 1}
+        ),
         grid=None,
         model=FakeModel(),
         backend=FakeBackend(),

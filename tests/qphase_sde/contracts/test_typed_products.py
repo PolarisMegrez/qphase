@@ -176,7 +176,16 @@ def _two_mode_grid():
     ).compile()
 
 
-def _run(model, analysers, *, scan=False, t1=0.2, n_traj=8, keep_traj=False, grid=None):
+def _run(
+    model,
+    analysers,
+    *,
+    scan=False,
+    t1=0.2,
+    n_traj=8,
+    publish_trajectory=False,
+    grid=None,
+):
     n_modes = model.n_modes
     nodes = [
         ProductNode(
@@ -199,7 +208,7 @@ def _run(model, analysers, *, scan=False, t1=0.2, n_traj=8, keep_traj=False, gri
     ]
     declared_names = [output.name for node in nodes for output in node.outputs]
     if len(declared_names) != len(set(declared_names)) or (
-        keep_traj and "trajectories" in declared_names
+        publish_trajectory and "trajectories" in declared_names
     ):
         raise ValueError("analyser product collides with another product")
     engine = Engine(
@@ -210,7 +219,7 @@ def _run(model, analysers, *, scan=False, t1=0.2, n_traj=8, keep_traj=False, gri
             n_traj=n_traj,
             seed=11,
             ic=[["1.0+0.0j"] * n_modes],
-            keep_traj=keep_traj,
+            trajectory_output={"stride": 1} if publish_trajectory else None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -515,7 +524,7 @@ def test_analyser_products_cannot_collide_with_each_other_or_engine_products():
         _run(
             _OneModeModel(),
             {"bad": _ProductBuilderAnalyser("trajectories")},
-            keep_traj=True,
+            publish_trajectory=True,
         )
 
 

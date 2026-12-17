@@ -29,10 +29,10 @@ jobs:
 
     # Adaptive
       adaptive: false
-      save_stride: 1
+      analysis_stride: 1
 
     # Save Raw Trajectories
-      keep_traj: false
+      trajectory_output: null
 
   analyser:
     psd:

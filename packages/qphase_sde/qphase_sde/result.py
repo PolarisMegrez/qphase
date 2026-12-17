@@ -46,15 +46,18 @@ from qphase_sde.contracts.bundle import (
     SDEProvenance,
 )
 from qphase_sde.contracts.quantities import SDEQuantity
+from qphase_sde.planning.time_grid import mode_columns
 from qphase_sde.products import (
     json_safe_meta,
 )
+from qphase_sde.state import TrajectorySet
 
 __all__ = [
     "SDEDataBundle",
     "fingerprint_text",
     "recorded_distribution_versions",
     "restore_sde_bundle",
+    "trajectory_output_product",
     "trajectory_product",
 ]
 
@@ -574,6 +577,75 @@ def trajectory_product(
         ),
     }
     return TimeSeriesDataset(schema, DictProductBacking(handles))
+
+
+def trajectory_output_product(
+    trajectory: Any,
+    *,
+    stride: int,
+    modes: Sequence[int] | None,
+    analysis_stride: int,
+    scan_size: int | None,
+    n_traj_per_point: int | None,
+) -> TimeSeriesDataset:
+    """Build the published trajectory product from the recorded buffer.
+
+    The recorded buffer is sampled every ``analysis_stride`` integration
+    steps; ``stride`` must be an integer multiple of it, so the published
+    trajectory is a strided view with ``dt * stride`` sampling.
+    ``modes`` selects physical channels out of the recorded columns and
+    defaults to every recorded mode. The recorded buffer itself is reused
+    unchanged when both grids and both column sets already agree.
+    """
+    stride = int(stride)
+    analysis_stride = int(analysis_stride)
+    if analysis_stride < 1 or stride < analysis_stride:
+        raise ValueError(
+            f"trajectory output stride {stride} must be a positive multiple of "
+            f"analysis_stride {analysis_stride}"
+        )
+    if stride % analysis_stride:
+        raise ValueError(
+            f"trajectory output stride {stride} must be an integer multiple of "
+            f"analysis_stride {analysis_stride}"
+        )
+    step = stride // analysis_stride
+    data = getattr(trajectory, "data", trajectory)
+    meta = getattr(trajectory, "meta", None)
+    meta = dict(meta) if isinstance(meta, Mapping) else {}
+    stored = meta.get("mode_indices")
+    if stored is None:
+        stored = range(int(data.shape[2]))
+    stored = tuple(int(mode) for mode in stored)
+    columns = mode_columns(stored, modes)
+    selected = [stored[column] for column in columns]
+    column_view = columns != tuple(range(len(stored)))
+    if step == 1 and not column_view:
+        return trajectory_product(
+            trajectory, scan_size=scan_size, n_traj_per_point=n_traj_per_point
+        )
+    view = data[:, ::step, :] if step > 1 else data
+    if column_view:
+        view = view[:, :, list(columns)]
+    meta["mode_indices"] = selected
+    meta["trajectory_stride"] = stride
+    for key in ("valid_length", "valid_lengths"):
+        recorded = meta.get(key)
+        if recorded is None:
+            continue
+        lengths = np.asarray(recorded, dtype=np.int64)
+        meta[key] = np.where(lengths > 0, (np.maximum(lengths - 1, 0)) // step + 1, 0)
+    dt = float(getattr(trajectory, "dt", 1.0)) * step
+    return trajectory_product(
+        TrajectorySet(
+            data=view,
+            t0=float(getattr(trajectory, "t0", 0.0)),
+            dt=dt,
+            meta=meta,
+        ),
+        scan_size=scan_size,
+        n_traj_per_point=n_traj_per_point,
+    )
 
 
 # ---------------------------------------------------------------------------

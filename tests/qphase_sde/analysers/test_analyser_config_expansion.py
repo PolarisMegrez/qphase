@@ -153,7 +153,7 @@ def test_multi_tile_plan_defers_the_expanded_ridge_node():
         trajectory_batching="off",
         seed=59,
         ic=[[1.0]],
-        keep_traj=False,
+        trajectory_output=None,
     )
 
     plan = build_execution_plan(

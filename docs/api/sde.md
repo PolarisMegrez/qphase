@@ -25,8 +25,8 @@ The main simulation driver. It orchestrates the integration loop, manages data s
 *   `n_traj` (`int`): Number of trajectories.
 *   `seed` (`int | None`): Random seed.
 *   `ic` (`Any | None`): Initial condition.
-*   `save_stride` (`int`): Save every N-th step.
-*   `keep_traj` (`bool | None`): Keep or drop raw trajectories after analysis.
+*   `analysis_stride` (`int`): Analyse every N-th step.
+*   `trajectory_output` (`dict | None`): Publish the trajectory product or not.
 
 **Methods:**
 

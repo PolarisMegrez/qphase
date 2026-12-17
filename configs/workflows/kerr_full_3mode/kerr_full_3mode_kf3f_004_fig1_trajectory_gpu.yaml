@@ -41,9 +41,9 @@ jobs:
       adaptive: false
       # sample_dt=0.05 retains about 191 points per carrier period, enough
       # for a smooth one-period trace and well-placed direction arrows.
-      save_stride: 5
+      analysis_stride: 5
       record_modes: [0, 1, 2]
-      keep_traj: true
+      trajectory_output: {stride: 5}
       # Retained trajectories cannot be trajectory-batched. The resulting
       # complex128 trajectory payload is only about 73 MiB.
       trajectory_batching: off

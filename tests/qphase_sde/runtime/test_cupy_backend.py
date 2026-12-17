@@ -145,7 +145,7 @@ def test_cupy_engine_honours_explicit_trajectory_retention():
             n_traj=5,
             seed=42,
             ic=["1.0+0.0j", "0.0+0.0j"],
-            keep_traj=True,
+            trajectory_output={"stride": 1},
         ),
         plugins={
             "backend": be,
@@ -287,7 +287,7 @@ def test_cupy_typed_scan_and_trajectory_batching_roundtrip(tmp_path):
             rng_group_size=32,
             seed=53,
             ic=[["1.0+0.0j"]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": CuPyBackend(),
@@ -460,8 +460,8 @@ def test_cupy_vdp_end_to_end_smoke():
             n_traj=10,
             seed=42,
             ic=["800.0+0.0j", "0.0-800.0j"],
-            save_stride=10,
-            keep_traj=True,
+            analysis_stride=10,
+            trajectory_output={"stride": 10},
         ),
         plugins={
             "backend": cp_be,
@@ -514,8 +514,8 @@ jobs:
         ic:
           - ["800.0+0.0j", "0.0-800.0j"]
         adaptive: false
-        save_stride: 10
-        keep_traj: true
+        analysis_stride: 10
+        trajectory_output: {stride: 10}
     backend:
       cupy:
         float_dtype: float32

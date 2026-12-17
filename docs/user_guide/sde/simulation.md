@@ -151,7 +151,7 @@ separately, including host-side analysers used with a CuPy backend. Resource pol
 a system configuration file. On CuPy, the plan also queries current device
 memory and applies the configured GPU memory fraction.
 
-When analysers are configured and `keep_traj` is false, the engine may split a
+When analysers are configured and `trajectory_output` is null, the engine may split a
 large scan into internal tiles and split each point into trajectory batches.
 Each batch is integrated, analysed, merged with Chan/Welford statistics, and
 released. Periodogram, Welch, and multitaper PSD estimators all support this
@@ -160,7 +160,7 @@ resolution and the existing `psd`, `psd_std`, and `psd_sem` result fields.
 The focused `allan_variance` analyser also supports this path: it concatenates
 per-trajectory Allan statistics, recomputes ensemble SEM and valid
 non-overlapping window counts, and never writes the sampled trajectory when
-`keep_traj: false`.
+`trajectory_output: null`.
 On CuPy the Allan analysis itself is device-native: trajectory chunks of
 `device_chunk_trajectories` rows are reduced on the GPU, phase is accumulated
 in float64 regardless of the input precision, and only the per-trajectory tau
@@ -186,13 +186,14 @@ reproduces identical streams under any legal batching, while different
 values draw different but distribution-equivalent realizations.
 
 If the full trajectory is requested, it must fit the available resource budget
-and is materialized as one logical result. With CuPy, explicit
-`keep_traj: true` runs analysis on device first and then transfers the retained
+and is materialized as one logical result. With CuPy, an explicit
+`trajectory_output: {stride: N}` runs analysis on device first and then transfers the retained
 record to host memory for serialization. If even one trajectory plus analyser
 accumulator cannot fit, planning fails before integration with a memory estimate
 instead of relying on an out-of-memory error. Increasing
-`save_stride` reduces saved trajectory and FFT sizes, but it does not reduce the
-number of integration steps.
+`analysis_stride` reduces the recorded signal and FFT sizes, and a coarser
+`trajectory_output.stride` reduces the published trajectory, but neither
+reduces the number of integration steps.
 
 `trajectory_batching` accepts `auto` (default), `off`, or `required`.
 `trajectory_batch_size` is an optional diagnostic/benchmark override; normal

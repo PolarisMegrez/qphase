@@ -127,7 +127,7 @@ engine 在分配轨迹前验证时间网格与 analyser 带宽，并分别估算
 * 合并结果以一个带命名 point view 的逻辑 SDE dataset 暴露。
 * 保存时只有一个 job 目录和一个 artifact manifest，不会逐参数点建立目录。
 
-当 analyser 已配置且 `keep_traj: false` 时，每个 trajectory batch 会依次完成积分、
+当 analyser 已配置且 `trajectory_output: null` 时，每个 trajectory batch 会依次完成积分、
 分析和释放。periodogram、Welch 与 multitaper PSD estimator 均支持该维度的在线聚合，
 并保持现有 `psd`、`psd_std`、`psd_sem` 字段及各自的时间分辨率。固定的逻辑 RNG
 group 保证相同 seed 下结果不依赖 scan tile 和物理 trajectory batch 大小。每个参数点的
@@ -137,7 +137,7 @@ batch 必须覆盖完整 group：预算驱动的 batch 会向下取整到 group 
 报错并提示减小 `rng_group_size`。group 大小是数值 provenance：相同取值在任意合法
 batch 划分下复现完全相同的随机流，不同取值则抽到不同但分布等价的 realization。
 专用 `allan_variance` analyser 也支持该路径：它拼接逐轨迹 Allan 统计量，重新计算系综
-SEM 与有效非重叠窗口数，并在 `keep_traj: false` 时不写出采样轨迹。
+SEM 与有效非重叠窗口数，并在 `trajectory_output: null` 时不写出采样轨迹。
 在 CuPy 下 Allan 分析本身在设备端原生执行：按 `device_chunk_trajectories` 行分块的
 轨迹在 GPU 上归约，相位无论输入精度如何均以 float64 累积，仅逐轨迹 tau 表与最终
 统计量传回主机。位于主机端的输入则按模式、按 `transfer_chunk_samples` 有界时间块
@@ -151,10 +151,10 @@ Hermitian 二次型，并保留到四阶的逐轨迹矩摘要。
 `trajectory_batching` 可取 `auto`（默认）、`off` 或 `required`；
 `trajectory_batch_size` 是诊断/benchmark 用的可选覆盖，生产任务通常应留空，由当前
 主机/设备资源决定。若单条 trajectory 加 analyser accumulator 仍无法放入预算，
-planner 会在积分前给出内存估算错误。增大 `save_stride` 会缩小保存轨迹和 FFT，
-但不会减少积分步数。
+planner 会在积分前给出内存估算错误。增大 `analysis_stride` 会缩小记录信号和 FFT，
+更粗的 `trajectory_output.stride` 会缩小发布轨迹，但都不会减少积分步数。
 
-显式设置 `keep_traj: true` 时，CuPy 路径先在设备上完成 analyser，再把需要保留的轨迹
+显式设置 `trajectory_output: {stride: N}` 时，CuPy 路径先在设备上完成 analyser，再把需要保留的轨迹
 转移到主机以供序列化；该传输及主存峰值包含在 execution plan 中，不会关闭 GPU 积分。
 
 ## 在线 Observer

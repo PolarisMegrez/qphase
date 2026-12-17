@@ -23,9 +23,14 @@ Top-level keys live under `engine.sde` in a job file:
 | `n_traj` | `int` | Number of trajectories in the ensemble. |
 | `seed` | `int \| None` | Random seed for reproducibility. |
 | `ic` | `Any \| None` | Initial condition. |
-| `save_stride` | `int` | Store every `N`-th integrated step. See below. |
-| `keep_traj` | `bool \| None` | Whether to keep raw trajectory data after analysis. |
+| `analysis_stride` | `int` | Store every `N`-th integrated step of the root analysis signal. Does not control trajectory output. |
+| `trajectory_output` | `{stride: int, modes: list[int]} \| None` | Published trajectory product. `null` publishes none. |
+| `time_streaming` | `"off" \| "auto" \| "required"` | Time-streaming policy; quote the value in YAML. |
 | `record_modes` | `list[int] \| None` | Physical modes to retain; `None` stores all modes. |
+
+`keep_traj` and `save_stride` were removed: the schema rejects them and names
+the replacement. `trajectory_output` is the only switch deciding whether a
+trajectory product exists and at which interval.
 
 ## Warm-up and observation
 
@@ -39,22 +44,35 @@ The warm-up is part of computational work but not stored trajectory memory. A
 nonzero `t0` removes initial-condition relaxation from stationary PSD and
 time-domain statistics; it does not remove stationary soft-mode fluctuations.
 
-## `save_stride` and memory control
+## `analysis_stride` and memory control
 
-`save_stride` lets the integrator take the small `dt` required for stability
-while only storing (and later FFTing) every `N`-th sample. The stored trajectory
-has effective sample interval `dt * save_stride`, which narrows the PSD Nyquist
-frequency but leaves the true frequency resolution unchanged:
+`analysis_stride` lets the integrator take the small `dt` required for stability
+while only analysing (and later FFTing) every `N`-th sample. The analysed
+signal has effective sample interval `dt * analysis_stride`, which narrows the
+PSD Nyquist frequency but leaves the true frequency resolution unchanged:
 
 ```text
-df = 1 / (t1 - t0)                  # frequency resolution (unchanged)
-f_Nyquist = pi / (dt * save_stride) # Nyquist frequency (reduced)
+df = 1 / (t1 - t0)                       # frequency resolution (unchanged)
+f_Nyquist = pi / (dt * analysis_stride)  # Nyquist frequency (reduced)
 ```
 
-Rough memory for the stored trajectory:
+Rough memory for the recorded signal:
 
 ```text
-memory ~ n_traj * ((t1 - t0) / (dt * save_stride)) * n_modes * dtype_bytes
+memory ~ n_traj * ((t1 - t0) / (dt * analysis_stride)) * n_modes * dtype_bytes
+```
+
+Trajectory output is configured separately. `trajectory_output: null` publishes
+no `trajectories` product; `{stride: N, modes: [...]}` keeps every `N`-th
+integration step of the selected physical modes, and `stride` must be an
+integer multiple of `analysis_stride`:
+
+```yaml
+engine:
+  sde:
+    analysis_stride: 1
+    record_modes: [0, 1, 2]
+    trajectory_output: {stride: 32, modes: [1]}
 ```
 
 `record_modes` reduces the final factor without changing the simulated state.
@@ -74,9 +92,9 @@ Stored trajectory arrays retain the state dtype. A `complex64` CuPy simulation
 therefore produces `complex64` history instead of being promoted to
 `complex128`.
 
-For a narrow low-frequency peak, choose `save_stride` so that
+For a narrow low-frequency peak, choose `analysis_stride` so that
 `f_Nyquist` stays well above the highest frequency of interest. For example,
-with `dt = 0.1` and a peak near `0.1` rad/s, `save_stride = 50` gives
+with `dt = 0.1` and a peak near `0.1` rad/s, `analysis_stride = 50` gives
 `f_Nyquist ~ 0.63` rad/s, which is plenty.
 
 ```yaml
@@ -85,9 +103,24 @@ engine:
     t0: 0.0
     t1: 10000.0
     dt: 0.1
-    save_stride: 50
+    analysis_stride: 50
+    trajectory_output: null
     n_traj: 100
 ```
+
+## `time_streaming`
+
+| Value | Behaviour |
+| :-- | :-- |
+| `"off"` | Run the materialized reference path. |
+| `"auto"` | Prefer a streaming plan and fall back within budget, recording the reason in the execution plan. |
+| `"required"` | Only accept a time-bounded streaming plan. |
+
+PyYAML parses a bare `off` as boolean `False`, so the enum rejects booleans and
+asks for `time_streaming: "off"`. This build records the requested policy in the
+execution plan (`time_streaming_requested`, `time_streaming_resolved`,
+`streaming_blockers`), and rejects `required` because the time-chunked runtime
+is not implemented yet.
 
 ## `mode: analyze`
 

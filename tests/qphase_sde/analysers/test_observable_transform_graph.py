@@ -75,7 +75,7 @@ def _engine(transform, probe=None, *, graph, batching="off", batch_size=None):
             rng_group_size=4,
             seed=17,
             ic=[["1.0+0.0j"]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),

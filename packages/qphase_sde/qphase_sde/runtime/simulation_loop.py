@@ -23,7 +23,7 @@ from qphase_sde.observer.base import (
     ObserverDecision,
     ObserverTriggeredError,
 )
-from qphase_sde.planning import resolve_time_grid
+from qphase_sde.planning import recorded_modes, resolve_time_grid
 from qphase_sde.runtime.buffers import SDEBufferCache
 from qphase_sde.runtime.rng import (
     _AdaptiveNoiseRNG,
@@ -291,14 +291,9 @@ def run_sde(
 
     # Prepare output
     rs = max(1, int(return_stride))
-    if engine.config is not None and engine.config.record_modes is not None:
-        record_modes = tuple(int(mode) for mode in engine.config.record_modes)
-        if len(set(record_modes)) != len(record_modes):
-            raise ValueError("record_modes must not contain duplicates")
-        if any(mode < 0 or mode >= model.n_modes for mode in record_modes):
-            raise ValueError(f"record_modes must be within 0..{model.n_modes - 1}")
-    else:
-        record_modes = tuple(range(model.n_modes))
+    record_modes = recorded_modes(
+        getattr(engine.config, "record_modes", None), model.n_modes
+    )
     observation_steps = steps - warmup_steps
     n_keep = (observation_steps // rs) + 1
     out = be.empty((n_traj, n_keep, len(record_modes)), dtype=y.dtype)
@@ -579,6 +574,7 @@ def run_sde(
 
     meta: dict[str, Any] = {
         "mode_indices": list(record_modes),
+        "analysis_stride": rs,
         "integration_t0": t0,
         "observation_t0": observation_t0,
         "integration_t1": t_end,
@@ -782,7 +778,7 @@ def run_simulate(
         time=time_cfg,
         n_traj=engine.config.n_traj,
         seed=engine.config.seed,
-        return_stride=engine.config.save_stride,
+        return_stride=engine.config.analysis_stride,
         _progress_hook=progress_hook,
         rng_group_seeds=rng_group_seeds,
         rng_group_size=rng_group_size,

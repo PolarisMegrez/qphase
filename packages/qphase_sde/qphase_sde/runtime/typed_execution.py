@@ -378,7 +378,7 @@ def _run_scan_tiled_typed(
             tile_source, context=context, graph=tile_graph
         )
         tile_products.append(analysed_tile.products)
-        if engine.config is not None and engine.config.keep_traj:
+        if engine.config is not None and engine.config.trajectory_output is not None:
             tile_trajectories.append(tile_source.products["trajectories"])
         engine._release_backend_pool()
     products = _concat_scan_products(tile_products)
@@ -754,12 +754,14 @@ def _run_trajectory_batched_typed(
 
 
 def _merge_simulation_trajectory(
-    engine: Any, source: SDEDataBundle, analysed: ResultProtocol
+    source: SDEDataBundle,
+    analysed: ResultProtocol,
+    published: Any | None = None,
 ) -> SDEDataBundle:
-    """Add an explicitly retained trajectory to typed analyser products."""
+    """Add the requested trajectory product to typed analyser products."""
     products = dict(getattr(analysed, "products", {}))
-    if engine.config is not None and engine.config.keep_traj:
-        products["trajectories"] = source.products["trajectories"]
+    if published is not None:
+        products["trajectories"] = published
     result_meta = dict(source.metadata)
     result_meta.pop("provenance", None)
     result_meta.update({"execution": "product_graph", "mode": "simulate_analyze"})

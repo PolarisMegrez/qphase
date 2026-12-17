@@ -48,7 +48,7 @@ integrator:
 ```
 
 The engine interpolates adaptive output back to the regular grid defined by
-`dt` and `save_stride` before storage.
+`dt` and `analysis_stride` before storage.
 
 ## `CayleyMaruyama`
 

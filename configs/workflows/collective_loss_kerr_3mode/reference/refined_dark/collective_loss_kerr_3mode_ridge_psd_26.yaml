@@ -35,9 +35,9 @@ jobs:
         - "7.82417847-3.70743770j"
         - "-14.27722901-2.01412483j"
       adaptive: false
-      save_stride: 50
+      analysis_stride: 50
       record_modes: [0, 1, 2]
-      keep_traj: false
+      trajectory_output: null
       trajectory_batching: auto
       max_state_norm: 220.0
       state_check_interval_steps: 1024

@@ -446,6 +446,7 @@ def test_sde_engine_adapts_parameter_grid_to_existing_fused_path():
             n_traj=2,
             seed=7,
             ic=[[1.0]],
+            trajectory_output={"stride": 1},
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -479,7 +480,7 @@ def test_sde_engine_analyzes_resource_limited_scan_tiles():
             n_traj=1000,
             seed=7,
             ic=[[1.0]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -531,7 +532,7 @@ def test_sde_scan_rng_is_independent_of_tile_size():
                 n_traj=2200,
                 seed=19,
                 ic=[[1.0]],
-                keep_traj=False,
+                trajectory_output=None,
             ),
             plugins={
                 "backend": NumpyBackend(),
@@ -639,7 +640,7 @@ def _run_psd_stream_case(
         "trajectory_batch_size": batch_size,
         "seed": seed,
         "ic": [[1.0 + 0.0j]],
-        "keep_traj": False,
+        "trajectory_output": None,
     }
     if rng_group_size is not None:
         config_kwargs["rng_group_size"] = rng_group_size
@@ -785,7 +786,7 @@ def test_scan_runs_trajectory_batches_inside_each_parameter_point():
             trajectory_batch_size=64,
             seed=29,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -838,7 +839,7 @@ def test_typed_dense_scan_supports_tiles_and_trajectory_batches(tmp_path):
             trajectory_batch_size=64,
             seed=41,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1048,7 +1049,7 @@ def test_statistical_reducers_run_through_engine_trajectory_batches(
             trajectory_batch_size=64,
             seed=seed,
             ic=[["1.0+0.0j"]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1138,7 +1139,7 @@ def test_typed_graph_batches_all_statistical_reducers():
             rng_group_size=4,
             seed=47,
             ic=[["1.0+0.0j"]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1177,7 +1178,7 @@ def test_batch_local_transform_fans_out_once_per_batch():
             rng_group_size=4,
             seed=51,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1225,7 +1226,7 @@ def test_batch_local_non_reducer_cannot_be_published():
             rng_group_size=4,
             seed=51,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1300,7 +1301,7 @@ def test_batch_local_non_reducer_cannot_cross_final_boundary():
             rng_group_size=4,
             seed=51,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1348,7 +1349,7 @@ def test_scan_tiles_and_trajectory_batches_preserve_transient_graph_results():
                 rng_group_size=64,
                 seed=73,
                 ic=[[1.0 + 0.0j]],
-                keep_traj=False,
+                trajectory_output=None,
             ),
             plugins={
                 "backend": NumpyBackend(),
@@ -1434,7 +1435,7 @@ def test_trajectory_batching_reduces_psd_before_running_peak_finder():
             rng_group_size=4,
             seed=53,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1496,7 +1497,7 @@ def test_scanned_trajectory_batching_runs_peak_finder_after_reduction():
             rng_group_size=4,
             seed=59,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1545,7 +1546,7 @@ def test_sde_progress_uses_stable_trajectory_step_units():
             trajectory_batch_size=64,
             seed=31,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1594,7 +1595,7 @@ def _psd_engine(**config_overrides):
             n_traj=128,
             seed=23,
             ic=[[1.0 + 0.0j]],
-            keep_traj=config_overrides.pop("keep_traj", False),
+            trajectory_output=config_overrides.pop("trajectory_output", None),
             **config_overrides,
         ),
         plugins={
@@ -1664,7 +1665,7 @@ def test_singleton_scan_without_batching_keeps_scan_axis():
     """A fused 1-point scan keeps a size-1 scan axis on the analyser product
     and on the retained trajectory product.
     """
-    result = _psd_engine(keep_traj=True).run(
+    result = _psd_engine(trajectory_output={"stride": 1}).run(
         context=SimpleNamespace(
             parameter_grid=_single_point_grid(),
             progress=None,
@@ -1688,7 +1689,7 @@ def test_no_grid_run_products_stay_non_scan():
     """Without a parameter grid the analyser product carries no scan axis;
     the trajectory product keeps its single fused scan point (as before).
     """
-    result = _psd_engine(keep_traj=True).run(
+    result = _psd_engine(trajectory_output={"stride": 1}).run(
         context=SimpleNamespace(parameter_grid=None, progress=None)
     )
 
@@ -1721,7 +1722,7 @@ def test_two_instance_labels_of_same_analyser_run_independently():
             n_traj=8,
             seed=67,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1768,7 +1769,7 @@ def test_engine_fails_when_analyser_execute_builds_no_product(monkeypatch):
             n_traj=16,
             seed=23,
             ic=[[1.0 + 0.0j]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -1840,7 +1841,7 @@ def _allan_chain_setup(publish_allan=False, **engine_overrides):
         n_traj=128,
         seed=37,
         ic=[["1.0+0.0j"]],
-        keep_traj=False,
+        trajectory_output=None,
         **engine_overrides,
     )
     return graph, analysers, config
@@ -2042,7 +2043,7 @@ def _peaks_plan(graph, analysers, memory_limit_mib):
         trajectory_batch_size=64,
         seed=59,
         ic=[[1.0]],
-        keep_traj=False,
+        trajectory_output=None,
     )
     return build_execution_plan(
         config=config,
@@ -2101,7 +2102,7 @@ def test_typed_multi_tile_scan_rejects_table_terminal_at_plan_time(peaks_chain):
             trajectory_batch_size=64,
             seed=59,
             ic=[[1.0]],
-            keep_traj=False,
+            trajectory_output=None,
         ),
         plugins={
             "backend": NumpyBackend(),

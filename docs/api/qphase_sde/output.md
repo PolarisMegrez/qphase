@@ -97,8 +97,8 @@ status. Candidate rows additionally contain `retained_for_association`,
 
 `allan_variance` remains inside the logical SDE dataset. It stores overlapping
 and non-overlapping Allan variance, per-trajectory estimates, SEM, and valid
-window counts, but not the original complex trajectories when `keep_traj` is
-false. The downstream `allan_scaling` analyser persists one typed product with
+window counts, but not the original complex trajectories when
+`trajectory_output` is null. The downstream `allan_scaling` analyser persists one typed product with
 two parts:
 
 *   `rows` — one row per perturbation with the detected white-FM tau range,

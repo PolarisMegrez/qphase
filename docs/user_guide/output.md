@@ -75,8 +75,8 @@ Analyser payloads become their own named products — a `spectral` product for
 PSD, `statistics` products for Allan variance, coherence and moment families,
 and versioned bridge products for the remaining analysers.
 
-When `engine.sde.keep_traj` is false, analysis products remain available while
-raw trajectories are discarded after analysis. See the
+When `engine.sde.trajectory_output` is null, analysis products remain available
+while raw trajectories are discarded after analysis. See the
 [SDE output reference](../api/qphase_sde/output.md) for its current schema.
 
 ## Cross-Job Postprocessing

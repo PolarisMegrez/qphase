@@ -322,7 +322,7 @@ class PsdAnalyser(Analyser):
             raise ValueError(
                 f"expected_freq_max={config.expected_freq_max:.6g} reaches or "
                 f"exceeds the PSD Nyquist limit {nyquist:.6g} for sample dt={dt:.6g}; "
-                "reduce save_stride or the PSD dt override"
+                "reduce analysis_stride or the PSD dt override"
             )
         return nyquist
 

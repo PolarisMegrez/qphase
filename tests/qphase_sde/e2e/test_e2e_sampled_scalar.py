@@ -89,8 +89,8 @@ def _main_job_config():
         "seed": _SEED,
         "ic": _IC,
         "adaptive": False,
-        "save_stride": 1,
-        "keep_traj": False,
+        "analysis_stride": 1,
+        "trajectory_output": None,
     }
 
 
@@ -371,8 +371,8 @@ def test_debug_observable_matches_direct_numpy(fixture_runs):
             seed=_SEED,
             ic=_IC,
             adaptive=False,
-            save_stride=1,
-            keep_traj=True,
+            analysis_stride=1,
+            trajectory_output={"stride": 1},
         ),
         plugins={
             "backend": NumpyBackend(),

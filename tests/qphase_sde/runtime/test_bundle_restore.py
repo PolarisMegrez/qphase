@@ -74,7 +74,7 @@ def _scan_bundle():
             n_traj=8,
             seed=7,
             ic=[["1.0+0.0j"]],
-            keep_traj=True,
+            trajectory_output={"stride": 1},
         ),
         plugins={
             "backend": NumpyBackend(),
@@ -400,6 +400,7 @@ def test_single_point_bundle_restores_from_v3_artifact(tmp_path):
             n_traj=4,
             seed=3,
             ic=[["1.0+0.0j"]],
+            trajectory_output={"stride": 1},
         ),
         plugins={
             "backend": NumpyBackend(),

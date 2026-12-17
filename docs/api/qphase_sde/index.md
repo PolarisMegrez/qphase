@@ -24,7 +24,7 @@ This section documents `qphase_sde`-specific behavior. For the core framework
 
 ## Sections
 
-*   [Engine](./engine.md) — `EngineConfig`, `SDEDataBundle`, `save_stride`, and analyze mode.
+*   [Engine](./engine.md) — `EngineConfig`, `SDEDataBundle`, `analysis_stride`, and analyze mode.
 *   [Integrators](./integrators.md) — `Integrator` protocol and `GenericSRK`.
 *   [Models](./models.md) — built-in models and the `SDEModel` protocol.
 *   [Analysers](./analyzers.md) — PSD, distribution, and Lorentzian-fitting

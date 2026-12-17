@@ -363,8 +363,6 @@ def _run_analyze_job(source_dir: Path, temp_project):
 
 def test_the_simulate_analyze_merge_keeps_both_parent_chains():
     """Adding the retained trajectory never drops the analysed or source chain."""
-    from types import SimpleNamespace
-
     from qphase_sde.runtime.typed_execution import _merge_simulation_trajectory
 
     analyser = PsdAnalyser(
@@ -385,9 +383,7 @@ def test_the_simulate_analyze_merge_keeps_both_parent_chains():
         SDEProvenance(dt=1.0),
         parents=("ancestor-parent", "source-artifact"),
     )
-    merged = _merge_simulation_trajectory(
-        SimpleNamespace(config=None), source, analysed
-    )
+    merged = _merge_simulation_trajectory(source, analysed)
     assert merged.parents == ("ancestor-parent", "source-artifact")
     assert merged.declared_artifact_id() is None
 

@@ -26,7 +26,7 @@ def _validate_analyser_sampling(config: Any, analysers: dict[str, Any]) -> None:
         sample_dt = (
             float(override_dt)
             if override_dt is not None
-            else float(config.dt) * int(config.save_stride)
+            else float(config.dt) * int(config.analysis_stride)
         )
         convention = getattr(analyser_config, "convention", "symmetric")
         nyquist = (
@@ -41,7 +41,7 @@ def _validate_analyser_sampling(config: Any, analysers: dict[str, Any]) -> None:
                     0,
                     math.ceil(factor / (float(config.dt) * float(expected))) - 1,
                 )
-                remedy = f"use save_stride <= {maximum_stride}"
+                remedy = f"use analysis_stride <= {maximum_stride}"
             else:
                 remedy = "reduce the analyser dt override"
             raise ValueError(

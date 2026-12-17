@@ -1,9 +1,12 @@
-"""Regression tests for ``engine.sde.save_stride``.
+"""Regression tests for ``engine.sde.analysis_stride``.
 
-``save_stride`` lets the integrator use a small ``dt`` for stability while
-only storing (and FFT-ing) every ``N``-th sample.  These tests verify that
-increasing ``save_stride`` narrows the saved ``dt`` and leaves the fitted
-Lorentzian peak parameters unchanged for a narrow low-frequency line.
+``analysis_stride`` lets the integrator use a small ``dt`` for stability
+while only analysing (and FFT-ing) every ``N``-th sample. These tests
+verify that increasing ``analysis_stride`` widens the analysed sample
+interval and leaves the fitted Lorentzian peak parameters unchanged for a
+narrow low-frequency line. Trajectory output is a separate decision: the
+workflow publishes none, so the widened stride never appears as a
+retained trajectory.
 
 Absolute golden values of that peak live in ``test_vdp_2mode_auto.py``; here
 the two strides are compared against each other, so the assertion is about
@@ -54,13 +57,13 @@ def _make_system_config(tmp_path: Path) -> SystemConfig:
     return SystemConfig()
 
 
-def test_save_stride_preserves_peak(vdp_auto_workflow_path, temp_project):
+def test_analysis_stride_preserves_peak(vdp_auto_workflow_path, temp_project):
     """Run each stride once and compare the fitted peaks against each other."""
     discovery.discover_plugins()
     discovery.discover_local_plugins()
 
     fits: dict[int, tuple[float, float]] = {}
-    for save_stride in STRIDES:
+    for analysis_stride in STRIDES:
         job_list = load_workflow(vdp_auto_workflow_path)
         assert len(job_list.jobs) == 3
 
@@ -68,7 +71,7 @@ def test_save_stride_preserves_peak(vdp_auto_workflow_path, temp_project):
         # sweep stays fast while still averaging enough trajectories to
         # resolve the narrow Lorentzian line.
         sim_job = job_list.jobs[0]
-        sim_job.engine["sde"]["save_stride"] = save_stride
+        sim_job.engine["sde"]["analysis_stride"] = analysis_stride
         sim_job.engine["sde"]["n_traj"] = 10
 
         scheduler = Scheduler(
@@ -82,12 +85,12 @@ def test_save_stride_preserves_peak(vdp_auto_workflow_path, temp_project):
         sim_result = next(r for r in results if r.job_name == "vdp_2mode_auto_sim")
         fit_result = next(r for r in results if r.job_name == "vdp_2mode_auto_fit")
 
-        # Saved dt must reflect the stride.
+        # The analysed sample interval must reflect the analysis stride, and
+        # the stride must not publish a trajectory the job did not request.
         products = load_products(sim_result.job_dir)
-        saved_dt = float(
-            np.asarray(products["psd"].handle("sample_dt").materialize())
-        )
-        assert np.isclose(saved_dt, 0.1 * save_stride, rtol=1e-12), save_stride
+        saved_dt = float(np.asarray(products["psd"].handle("sample_dt").materialize()))
+        assert np.isclose(saved_dt, 0.1 * analysis_stride, rtol=1e-12), analysis_stride
+        assert "trajectories" not in products
 
         fit_products = load_products(fit_result.job_dir)
         assert "lorentz_fitter" in fit_products, sorted(fit_products)
@@ -96,7 +99,7 @@ def test_save_stride_preserves_peak(vdp_auto_workflow_path, temp_project):
         assert len(rows) == 1
         assert rows[0]["status"] == "ok", rows[0]
 
-        fits[save_stride] = (
+        fits[analysis_stride] = (
             float(np.asarray(fit_product.handle("center").materialize())[0]),
             float(np.asarray(fit_product.handle("linewidth").materialize())[0]),
         )
@@ -105,10 +108,10 @@ def test_save_stride_preserves_peak(vdp_auto_workflow_path, temp_project):
         fits[stride] for stride in STRIDES
     )
     assert np.isclose(center_slow, center_fast, atol=CENTER_ATOL), (
-        f"center moves with save_stride: {center_fast} (stride {STRIDES[0]}) vs "
-        f"{center_slow} (stride {STRIDES[-1]})"
+        f"center moves with analysis_stride: {center_fast} "
+        f"(stride {STRIDES[0]}) vs {center_slow} (stride {STRIDES[-1]})"
     )
     assert np.isclose(linewidth_slow, linewidth_fast, atol=LINEWIDTH_ATOL), (
-        f"linewidth moves with save_stride: {linewidth_fast} (stride "
+        f"linewidth moves with analysis_stride: {linewidth_fast} (stride "
         f"{STRIDES[0]}) vs {linewidth_slow} (stride {STRIDES[-1]})"
     )

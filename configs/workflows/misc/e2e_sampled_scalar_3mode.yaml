@@ -30,8 +30,8 @@ jobs:
       ic:
       - ["1.0+0.0j", "0.5+0.0j", "0.25+0.0j"]
       adaptive: false
-      save_stride: 1
-      keep_traj: false
+      analysis_stride: 1
+      trajectory_output: null
 
   analyser:
     raw_psd:
@@ -120,8 +120,8 @@ jobs:
       ic:
       - ["1.0+0.0j", "0.5+0.0j", "0.25+0.0j"]
       adaptive: false
-      save_stride: 1
-      keep_traj: false
+      analysis_stride: 1
+      trajectory_output: null
 
   analyser:
     obs:

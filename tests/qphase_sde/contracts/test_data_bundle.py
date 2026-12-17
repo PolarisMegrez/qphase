@@ -265,7 +265,15 @@ def test_engine_run_returns_bundle():
             return np.ones((y.shape[0], 1, 1))
 
     engine = Engine(
-        config=EngineConfig(dt=0.01, t0=0.0, t1=0.05, n_traj=2, seed=3, ic=[[0.0]]),
+        config=EngineConfig(
+            dt=0.01,
+            t0=0.0,
+            t1=0.05,
+            n_traj=2,
+            seed=3,
+            ic=[[0.0]],
+            trajectory_output={"stride": 1},
+        ),
         plugins={
             "backend": NumpyBackend(),
             "integrator": EulerMaruyama(),
