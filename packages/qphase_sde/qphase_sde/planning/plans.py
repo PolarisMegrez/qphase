@@ -31,6 +31,7 @@ __all__ = [
     "TimeBlocker",
     "TimePlan",
     "_AnalyserWorkspace",
+    "require_derivable_output_grid",
     "resolve_time_grid",
 ]
 
@@ -40,6 +41,50 @@ PLANNER_VERSION: str = "qphase_sde.planner/2"
 
 class SDEMemoryPlanningError(RuntimeError):
     """Raised when no valid SDE execution plan fits the supplied resources."""
+
+
+def require_derivable_output_grid(
+    *,
+    adaptive: bool,
+    analysis_stride: int,
+    output_stride: int | None,
+    analysis_modes: Any,
+    output_modes: Any,
+) -> None:
+    """Refuse an adaptive run whose published grid cannot be derived.
+
+    Shared by the planner and the direct execution entry so neither can accept
+    a run the other refuses: under adaptive stepping the analysis samples are
+    interpolated onto the analysis grid, and a published trajectory is a view
+    of that record. It is derivable only when its sampling stride is a multiple
+    of the analysis stride and every published mode is part of the analysis
+    selection. Anything else would need a second interpolated record, which
+    this build does not produce — refuse before anything is allocated or drawn.
+    """
+    if not adaptive or output_stride is None:
+        return
+    stride = int(output_stride)
+    analysis = int(analysis_stride)
+    if stride % analysis:
+        raise SDEMemoryPlanningError(
+            f"adaptive stepping interpolates the recorded samples onto the "
+            f"analysis grid (stride {analysis}); trajectory_output.stride="
+            f"{stride} is not a multiple of it, so the published trajectory "
+            "cannot be derived from the record. Set trajectory_output.stride to "
+            "a multiple of analysis_stride, align the two grids, or disable "
+            "adaptive stepping."
+        )
+    analysis_set = {int(mode) for mode in analysis_modes}
+    missing = [int(mode) for mode in output_modes if int(mode) not in analysis_set]
+    if missing:
+        raise SDEMemoryPlanningError(
+            "adaptive stepping publishes trajectories only as a view of the "
+            f"interpolated analysis record, but trajectory_output.modes {missing} "
+            f"are outside the analysis modes {sorted(analysis_set)}; such a mode "
+            "needs its own interpolated record, which this build does not "
+            "produce. Add the modes to record_modes (the analysis selection), or "
+            "disable adaptive stepping."
+        )
 
 
 class StreamedPlanUnavailableError(RuntimeError):
@@ -86,6 +131,10 @@ class _AnalyserWorkspace:
     host_bytes: int = 0
     retained_device_bytes: int = 0
     retained_host_bytes: int = 0
+    product_device_bytes: int = 0
+    product_host_bytes: int = 0
+    finalize_device_bytes: int = 0
+    finalize_host_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -224,11 +273,21 @@ class NodeExecutionPlan:
     retained_host_bytes: int
     accumulated_bytes: int
     final_product_bytes: int
+    real_channels: int = 0
+    input_channels: int = 0
+    output_channels: int = 0
+    input_dtype: str = ""
+    output_dtype: str | None = None
+    planned_samples: int = 0
+    output_samples: int = 0
+    anchor_lag_samples: int = 0
+    channel_names: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-compatible node metadata."""
         payload = asdict(self)
-        for key in ("inputs", "outputs", "published"):
+        for key in ("inputs", "outputs", "published", "channel_names", "units"):
             payload[key] = list(getattr(self, key))
         return payload
 

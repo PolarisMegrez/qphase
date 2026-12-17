@@ -858,6 +858,82 @@ class CheckpointStore:
         """Open a transaction for one consistent multi-key snapshot."""
         return CheckpointTransaction(self)
 
+    def reinitialize(self, snapshots: Mapping[str, Any]) -> CheckpointCommit | None:
+        """Start a new generation chain from a complete explicit snapshot.
+
+        This is the separate recovery operation for a store whose retained
+        generations are all damaged: a normal incremental commit refuses to
+        publish a partial state instead of silently dropping earlier keys.
+        ``reinitialize`` writes every supplied key as the whole state of one
+        fresh generation, archives the previous manifest next to it and leaves
+        the previous blobs on disk, so the old data is neither deleted silently
+        nor mistaken for part of the new chain. It returns ``None`` when the
+        store is disabled.
+        """
+        if not self.enabled:
+            return None
+        serialized = {
+            str(key): _serialize_payload(payload)
+            for key, payload in sorted(snapshots.items(), key=lambda item: str(item[0]))
+        }
+        if not serialized:
+            raise CheckpointError(
+                "reinitialize needs the complete state: no key was supplied",
+                code=ErrorCode.CHECKPOINT,
+            )
+        previous = self._read_manifest()
+        latest_generation = 0 if previous is None else (previous.latest_generation or 0)
+        number = latest_generation + 1
+        repaired: list[str] = []
+        entries: dict[str, CheckpointEntry] = {}
+        for key in sorted(serialized):
+            snapshot = serialized[key]
+            digest = self._write_blob(snapshot, repaired=repaired)
+            entries[key] = CheckpointEntry(
+                key=key,
+                sha256=digest,
+                nbytes=snapshot.nbytes,
+                codec=_PICKLE_CODEC,
+                arrays=snapshot.arrays,
+            )
+        generation = CheckpointGeneration(
+            generation=number,
+            created_at=datetime.now(UTC).isoformat(),
+            entries=tuple(entries[key] for key in sorted(entries)),
+        )
+        if previous is not None and self.manifest_path.exists():
+            archived = self.root / f"{_MANIFEST_FILE}.{latest_generation}.archive"
+            try:
+                archived.write_bytes(self.manifest_path.read_bytes())
+            except OSError as exc:
+                raise CheckpointError(
+                    f"cannot archive the previous checkpoint manifest {archived}: "
+                    f"{exc}",
+                    code=ErrorCode.CHECKPOINT,
+                ) from exc
+        manifest = CheckpointManifest(
+            schema_version=CHECKPOINT_SCHEMA_VERSION,
+            fingerprint=dict(self.fingerprint),
+            latest_generation=number,
+            generations=(generation,),
+        )
+        self._publish_manifest(manifest)
+        self._chunk_cache = None
+        dropped = (
+            ()
+            if previous is None
+            else tuple(g.generation for g in previous.generations)
+        )
+        return CheckpointCommit(
+            generation=number,
+            entries=generation.entries,
+            reclaimed_generations=dropped,
+            reclaimed_blobs=(),
+            discarded_generations=(),
+            repaired_blobs=tuple(sorted(repaired)),
+            base_generation=None,
+        )
+
     def _commit_snapshots(
         self, snapshots: Mapping[str, _SerializedPayload]
     ) -> CheckpointCommit:
@@ -868,6 +944,22 @@ class CheckpointStore:
         # the newest generation that verifies completely, never from a damaged
         # record that merely happens to be the newest one.
         base, damaged = self._recovery_base(previous)
+        if previous is not None and previous.generations and base is None:
+            # Every retained generation is damaged. Carrying over nothing would
+            # publish a generation holding only the keys of this transaction -
+            # a checkpoint that verifies but silently lost the rest of the run
+            # state (rng, reducer, ...). Refuse; recovering from this state is
+            # an explicit decision, never a side effect of an ordinary commit.
+            raise CheckpointCorruptError(
+                "no retained checkpoint generation verifies completely "
+                f"(damaged: {list(damaged)}); an incremental commit would "
+                "publish a generation missing the state of every earlier one. "
+                "Nothing was changed. Recover the blobs, or call "
+                "CheckpointStore.reinitialize(snapshots) to start a new "
+                "generation chain explicitly (the previous manifest is "
+                "archived and its blobs are left untouched).",
+                code=ErrorCode.CHECKPOINT,
+            )
         entries: dict[str, CheckpointEntry] = {}
         if base is not None:
             for entry in base.entries:

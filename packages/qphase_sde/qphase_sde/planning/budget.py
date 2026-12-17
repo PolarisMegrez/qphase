@@ -190,8 +190,12 @@ def chunk_working_entries(
     group_size: int,
     streamed: bool,
     n_model_modes: int = 0,
+    n_saved_modes: int = 0,
+    n_output_modes: int = 0,
+    saved_call_samples: int = 0,
     published_samples: int = 0,
-    history_samples: int = 0,
+    history_tail_bytes: int = 0,
+    history_lookahead_bytes: int = 0,
     chunk_real_channels: int = 0,
     statistics_channels: int = 0,
     statistical_blocks: int = 1,
@@ -246,6 +250,10 @@ def chunk_working_entries(
         )
 
     state_modes = int(n_model_modes) if int(n_model_modes) > 0 else int(n_record_modes)
+    saved_modes = int(n_saved_modes) if int(n_saved_modes) > 0 else int(n_record_modes)
+    output_modes = (
+        int(n_output_modes) if int(n_output_modes) > 0 else int(n_record_modes)
+    )
     entries: list[MemoryEntry] = [
         place(
             2 * batch * state_modes * complex_bytes,
@@ -266,16 +274,27 @@ def chunk_working_entries(
             "B*C*Z standard-normal deviates of one fused chunk",
         ),
         place(
-            batch * record_samples * n_record_modes * complex_bytes,
+            batch * record_samples * (saved_modes if streamed else n_record_modes)
+            * complex_bytes,
             "input_history.record",
             INPUT_HISTORY,
             (
-                "chunk record B*U*D"
+                "chunk record B*U*D of the saved mode union"
                 if streamed
                 else "recorded amplitude B*N*D of the whole record"
             ),
         ),
     ]
+    if not streamed and saved_modes > int(n_record_modes) and int(saved_call_samples):
+        entries.append(
+            place(
+                batch * int(saved_call_samples) * saved_modes * complex_bytes,
+                "input_history.saved_union_temporary",
+                INPUT_HISTORY,
+                "per-call saved sample block of the analysis/output mode union "
+                "(B*U*D_union), alive next to both records",
+            )
+        )
     # One live generator handle per logical RNG group of the batch; the backend
     # declares what a handle costs, and what is billed here is that
     # declaration times a safety factor, at the location the declaration names.
@@ -300,15 +319,17 @@ def chunk_working_entries(
     )
     if not streamed:
         if int(published_samples) > 0:
-            # The published trajectory samples a grid the analysis record cannot
-            # be resampled onto, so it is a second record alive at the same
-            # time as the first one - never a view of it.
+            # The published trajectory either samples a grid the analysis record
+            # cannot be resampled onto or selects modes outside the analysis
+            # columns, so it is a second record alive at the same time as the
+            # first one - never a view of it. Its column count is its own.
             entries.append(
                 place(
-                    batch * int(published_samples) * n_record_modes * complex_bytes,
+                    batch * int(published_samples) * output_modes * complex_bytes,
                     "input_history.published_record",
                     INPUT_HISTORY,
-                    "published trajectory record B*N_out*D of its own grid",
+                    "published trajectory record B*N_out*D_out of its own grid "
+                    "and mode selection",
                 )
             )
         # The materialized path counts the analyser workspace as one declared
@@ -316,21 +337,24 @@ def chunk_working_entries(
         # decision is made with, and the budget decomposes it without new terms.
         return tuple(entries)
 
-    entries.append(
-        place(
-            batch * n_record_modes * complex_bytes,
-            "input_history.tail_protection",
-            INPUT_HISTORY,
-            "copy of the last state that the next chunk may overwrite",
-        )
-    )
-    if history_samples:
+    if history_tail_bytes:
         entries.append(
             place(
-                batch * history_samples * n_record_modes * complex_bytes,
+                int(history_tail_bytes),
+                "input_history.tail_protection",
+                INPUT_HISTORY,
+                "one last state per retaining consumer, copied into its owned "
+                "history window before the next chunk overwrites the buffer",
+            )
+        )
+    if history_lookahead_bytes:
+        entries.append(
+            place(
+                int(history_lookahead_bytes),
                 "input_history.lookahead_history",
                 INPUT_HISTORY,
-                "B*L*D retained lookahead samples",
+                "declared history L samples per retaining consumer "
+                "(B*L*D per instance), never the whole input chunk",
             )
         )
     entries.append(
@@ -415,6 +439,12 @@ def build_memory_budget(
     deferred_device_bytes: int = 0,
     deferred_host_bytes: int = 0,
     retained_host_trajectory_bytes: int = 0,
+    retained_product_device_bytes: int = 0,
+    retained_product_host_bytes: int = 0,
+    merge_output_device_bytes: int = 0,
+    merge_output_host_bytes: int = 0,
+    finalize_device_bytes: int = 0,
+    finalize_host_bytes: int = 0,
     device_reserve_bytes: int = 0,
     host_reserve_bytes: int = 0,
     device_budget_bytes: int | None = None,
@@ -482,6 +512,40 @@ def build_memory_budget(
         estimated=True,
         note="retained trajectory record kept on the host",
     )
+    tile_retained = MemoryEntry(
+        source=PRODUCTS,
+        item="products.tile_retained",
+        device_bytes=retained_product_device_bytes,
+        host_bytes=retained_product_host_bytes,
+        estimated=True,
+        note=(
+            "persistent per-point products of every scan point, alive from "
+            "their tile's finalize until the scan merge (grows with scan_size, "
+            "independent of scan tiling)"
+        ),
+    )
+    merge_output = MemoryEntry(
+        source=PRODUCTS,
+        item="products.merge_output",
+        device_bytes=merge_output_device_bytes,
+        host_bytes=merge_output_host_bytes,
+        estimated=True,
+        note=(
+            "concatenated full-scan product alive next to its tile inputs "
+            "during the final merge"
+        ),
+    )
+    finalize_workspace = MemoryEntry(
+        source=PRODUCTS,
+        item="products.finalize_workspace",
+        device_bytes=finalize_device_bytes,
+        host_bytes=finalize_host_bytes,
+        estimated=True,
+        note=(
+            "temporary finalize/jackknife workspace of the current batch/point "
+            "(never multiplied by the whole scan)"
+        ),
+    )
 
     tile_working = scaled(working_entries, tile)
     advance = [entry for entry in tile_working if entry.source != STATISTICS]
@@ -490,7 +554,7 @@ def build_memory_budget(
             name="advance",
             entries=tuple(
                 [entry for entry in advance if entry.source in {INTEGRATION, RNG}]
-                + [reserve]
+                + [tile_retained, reserve]
             ),
         ),
         MemoryStage(
@@ -499,6 +563,7 @@ def build_memory_budget(
                 [
                     *tile_working,
                     analyser,
+                    tile_retained,
                     deferred,
                     retained_trajectory,
                     reserve,
@@ -509,12 +574,28 @@ def build_memory_budget(
             name="batch_finalize",
             entries=tuple(
                 [entry for entry in tile_working if entry.source == STATISTICS]
-                + [analyser, deferred, retained_trajectory, reserve]
+                + [
+                    analyser,
+                    tile_retained,
+                    finalize_workspace,
+                    deferred,
+                    retained_trajectory,
+                    reserve,
+                ]
             ),
         ),
         MemoryStage(
             name="scan_finalize",
-            entries=tuple([deferred, retained_trajectory, reserve]),
+            entries=tuple(
+                [
+                    tile_retained,
+                    merge_output,
+                    finalize_workspace,
+                    deferred,
+                    retained_trajectory,
+                    reserve,
+                ]
+            ),
         ),
     )
     device_peak = max(stage.device_bytes for stage in stages)

@@ -210,9 +210,19 @@ def test_scalar_allan_plan_counts_host_workspace_and_no_device_workspace():
         _request(n_traj, plan.saved_samples, FakeModel.n_modes)
     )
     assert plan.memory.analyzer_device_workspace_bytes == 0
-    assert plan.memory.analyzer_host_workspace_bytes >= (
-        estimate.host_bytes + estimate.retained_host_bytes
+    assert plan.budget is not None
+    chunk_entries = {
+        entry.item: entry for entry in plan.budget.stage("chunk_analysis").entries
+    }
+    attributed = (
+        plan.memory.analyzer_host_workspace_bytes
+        + chunk_entries["products.tile_retained"].host_bytes
+        + chunk_entries["products.finalize_workspace"].host_bytes
+        if "products.finalize_workspace" in chunk_entries
+        else plan.memory.analyzer_host_workspace_bytes
+        + chunk_entries["products.tile_retained"].host_bytes
     )
+    assert attributed >= estimate.host_bytes + estimate.retained_host_bytes
 
 
 def test_scalar_allan_host_budget_forces_trajectory_batches():

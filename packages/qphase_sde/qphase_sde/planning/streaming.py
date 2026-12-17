@@ -47,6 +47,7 @@ from qphase.data import DataKind
 from qphase_sde.contracts.streaming import (
     ObserverStreamingDeclaration,
     TimeConsumerContractError,
+    TimeStreamingInputSchema,
     observer_streaming_declarations,
     time_consumer_support,
 )
@@ -100,6 +101,21 @@ class NodePhase:
     sampling_stride: int | None = None
     fan_in: int = 0
     fan_out: int = 0
+    input_modes: tuple[int, ...] = ()
+    selected_modes: tuple[int, ...] = ()
+    output_modes: tuple[int, ...] = ()
+    input_dtype: str = ""
+    output_dtype: str | None = None
+    planned_samples: int = 0
+    output_samples: int = 0
+    anchor_lag_samples: int = 0
+    input_channel_names: tuple[str, ...] = ()
+    input_units: tuple[str, ...] = ()
+    channel_names: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
+    retains_history: bool = False
+    max_history_samples: int = 0
+    history_samples: int = 0
 
     @property
     def label(self) -> str:
@@ -126,6 +142,21 @@ class NodePhase:
             "sampling_stride": self.sampling_stride,
             "fan_in": self.fan_in,
             "fan_out": self.fan_out,
+            "input_modes": list(self.input_modes),
+            "selected_modes": list(self.selected_modes),
+            "output_modes": list(self.output_modes),
+            "input_dtype": self.input_dtype,
+            "output_dtype": self.output_dtype,
+            "planned_samples": self.planned_samples,
+            "output_samples": self.output_samples,
+            "anchor_lag_samples": self.anchor_lag_samples,
+            "input_channel_names": list(self.input_channel_names),
+            "input_units": list(self.input_units),
+            "channel_names": list(self.channel_names),
+            "units": list(self.units),
+            "retains_history": self.retains_history,
+            "max_history_samples": self.max_history_samples,
+            "history_samples": self.history_samples,
         }
 
 
@@ -148,6 +179,10 @@ class TimeScope:
     retains_covariance: bool
     state_bytes_per_trajectory: int
     state_bytes_per_point: int
+    retaining_nodes: tuple[str, ...] = ()
+    history_rows_per_point: int = 0
+    history_tail_channels_per_point: int = 0
+    history_channel_rows_per_point: int = 0
 
     @property
     def time_nodes(self) -> frozenset[str]:
@@ -159,6 +194,13 @@ class TimeScope:
         for node in self.phases:
             if node.node_id == node_id:
                 return node.phase
+        return None
+
+    def node_phase(self, node_id: str) -> NodePhase | None:
+        """Return the full resolved phase record of one node."""
+        for node in self.phases:
+            if node.node_id == node_id:
+                return node
         return None
 
     def to_dict(self) -> dict[str, Any]:
@@ -176,7 +218,40 @@ class TimeScope:
             "chunk_real_channels": self.chunk_real_channels,
             "statistics_channels": self.statistics_channels,
             "retains_covariance": self.retains_covariance,
+            "retaining_nodes": list(self.retaining_nodes),
+            "history_rows_per_point": self.history_rows_per_point,
         }
+
+
+@dataclass(frozen=True)
+class _StreamFact:
+    """Channel/sample facts of the time stream one node emits."""
+
+    modes: tuple[int, ...]
+    dtype: str
+    planned_samples: int
+    channel_names: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
+
+
+def _select_modes(
+    analyser: Any, incoming: tuple[int, ...]
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Resolve the consumer's selected modes and their columns in the stream."""
+    configured = getattr(getattr(analyser, "config", None), "modes", None)
+    if configured is None:
+        return incoming, tuple(range(len(incoming)))
+    selected = tuple(int(mode) for mode in configured)
+    if not incoming:
+        return selected, tuple(range(len(selected)))
+    mapping = {mode: column for column, mode in enumerate(incoming)}
+    missing = [mode for mode in selected if mode not in mapping]
+    if missing:
+        raise ValueError(
+            f"reads modes {missing} that the incoming stream modes "
+            f"{list(incoming)} do not cover"
+        )
+    return selected, tuple(mapping[mode] for mode in selected)
 
 
 def typed_time_scope(
@@ -188,6 +263,11 @@ def typed_time_scope(
     observers_present: bool = False,
     observers: Mapping[str, Any] | None = None,
     job: str | None = None,
+    record_modes: tuple[int, ...] | None = None,
+    record_dtype: str = "complex128",
+    n_traj: int = 1,
+    sample_t0: float = 0.0,
+    planned_samples: int | None = None,
 ) -> TimeScope:
     """Assign every graph node to a time phase and report blocking facts.
 
@@ -196,7 +276,15 @@ def typed_time_scope(
     can fail with a located chain and ``auto`` can fall back, both before any
     allocation. Capabilities and declarations decide everything; no branch of
     this analysis looks at an analyser's name.
+
+    ``record_modes``/``record_dtype``/``planned_samples`` describe the analysis
+    record the graph starts from. With them the scope resolves each node's
+    *final* declaration against its actual input schema and propagates the
+    channel count, dtype, anchor lag and channel metadata along transform edges,
+    so the plan and the execution agree on what every node receives.
     """
+    record = tuple(int(mode) for mode in (record_modes or ()))
+    planned = 0 if planned_samples is None else int(planned_samples)
     by_id = {node.node_id: node for node in graph.nodes}
     predecessors: dict[str, set[str]] = {node_id: set() for node_id in by_id}
     successors: dict[str, set[str]] = {node_id: set() for node_id in by_id}
@@ -281,6 +369,7 @@ def typed_time_scope(
             ),
         )
 
+    streams: dict[str, _StreamFact] = {}
     for node in graph.topological_order():
         label = node.node_id.removeprefix("analyser.")
         analyser = analysers.get(label)
@@ -288,16 +377,6 @@ def typed_time_scope(
             _analyzer_capabilities(analyser) if analyser is not None else None
         )
         declaration = None if capabilities is None else capabilities.time_streaming
-        # Both halves of the time contract are required: the declaration alone
-        # is not a capability and neither is an implementation alone.
-        support = None
-        contract_error: str | None = None
-        if analyser is not None and capabilities is not None:
-            try:
-                support = time_consumer_support(analyser, label=label)
-            except TimeConsumerContractError as error:
-                contract_error = str(error)
-        streamable = support is not None
         dep_phases = {
             dep: phases[dep] for dep in predecessors[node.node_id] if dep in phases
         }
@@ -321,6 +400,160 @@ def typed_time_scope(
             )
         else:
             phases[node.node_id] = SCAN_FINALIZE
+
+        if chunk_deps:
+            producer_id = sorted(chunk_deps)[0]
+            incoming = streams.get(
+                producer_id, _StreamFact((), record_dtype, planned)
+            )
+        else:
+            incoming = _StreamFact(record, record_dtype, planned)
+        schema = TimeStreamingInputSchema(
+            label=label,
+            modes=incoming.modes,
+            channels=len(incoming.modes),
+            dtype=incoming.dtype,
+            n_traj=int(n_traj),
+            dt=0.0 if sample_dt is None else float(sample_dt),
+            t0=float(sample_t0),
+            planned_samples=int(incoming.planned_samples),
+            record_modes=record,
+            record_channels=len(record),
+            channel_names=incoming.channel_names,
+            units=incoming.units,
+        )
+
+        # Both halves of the time contract are required: the declaration alone
+        # is not a capability and neither is an implementation alone. The
+        # declaration is resolved against the actual input schema so a
+        # schema-dependent declaration (``modes=None``) is sized from the stream
+        # the node really receives, and the final layer is checked again.
+        support = None
+        contract_error: str | None = None
+        if analyser is not None and capabilities is not None:
+            try:
+                support = time_consumer_support(
+                    analyser, label=label, schema=schema
+                )
+            except TimeConsumerContractError as error:
+                contract_error = str(error)
+        streamable = support is not None
+        if support is not None:
+            declaration = support.declaration
+            capabilities = support.capabilities
+        selected_modes: tuple[int, ...] = ()
+        selected_columns: tuple[int, ...] = ()
+        if consumes_record:
+            try:
+                selected_modes, selected_columns = _select_modes(
+                    analyser, incoming.modes
+                )
+            except ValueError as error:
+                block(
+                    "channel_contract_mismatch",
+                    str(error),
+                    node=node,
+                    products=tuple(output.name for output in node.outputs),
+                    missing="declared_product_contract",
+                    required="the analyser's modes within the incoming stream modes",
+                    available=f"incoming modes {list(incoming.modes)}",
+                    remedy=(
+                        "select modes the incoming stream carries, or run the "
+                        "materialized reference path"
+                    ),
+                )
+                selected_modes = tuple(int(m) for m in getattr(
+                    getattr(analyser, "config", None), "modes", ()
+                ) or ())
+        del selected_columns
+
+        output_modes: tuple[int, ...] = ()
+        output_dtype: str | None = None
+        output_samples = incoming.planned_samples
+        anchor_lag = 0
+        output_names_channels: tuple[str, ...] = ()
+        output_units: tuple[str, ...] = ()
+        if support is not None and phases[node.node_id] == CHUNK:
+            resolved = support.declaration
+            declared_channels = int(resolved.real_channels)
+            if resolved.output_modes:
+                output_modes = tuple(int(mode) for mode in resolved.output_modes)
+                if declared_channels and len(output_modes) != declared_channels:
+                    block(
+                        "transform_output_channel_mismatch",
+                        f"declares real_channels={declared_channels} but "
+                        f"output_modes={list(output_modes)}; the channel count "
+                        "and the channel labels must agree",
+                        node=node,
+                        products=tuple(o.name for o in node.outputs),
+                        missing="declared_product_contract",
+                        required="one output mode label per output channel",
+                        available=(
+                            f"real_channels={declared_channels}, "
+                            f"{len(output_modes)} output_modes"
+                        ),
+                        remedy="declare one output mode label per channel",
+                    )
+            elif declared_channels == len(incoming.modes):
+                output_modes = incoming.modes
+            else:
+                output_modes = tuple(range(declared_channels))
+            if declared_channels and len(output_modes) != declared_channels:
+                if declared_channels < len(output_modes):
+                    output_modes = output_modes[:declared_channels]
+                else:
+                    output_modes = tuple(range(declared_channels))
+            output_dtype = resolved.output_dtype or incoming.dtype
+            anchor_lag = int(resolved.anchor_lag_samples)
+            if incoming.planned_samples > 0:
+                if anchor_lag >= incoming.planned_samples:
+                    block(
+                        "invalid_transform_sample_lag",
+                        f"declares anchor_lag_samples={anchor_lag} against a "
+                        f"stream of {incoming.planned_samples} samples; the "
+                        "transform would emit no anchor at all",
+                        node=node,
+                        products=tuple(o.name for o in node.outputs),
+                        missing="declared_product_contract",
+                        required=(
+                            f"anchor_lag_samples < {incoming.planned_samples}"
+                        ),
+                        available=f"anchor_lag_samples={anchor_lag}",
+                        remedy="reduce the anchor lag or lengthen the record",
+                    )
+                output_samples = max(0, incoming.planned_samples - anchor_lag)
+            else:
+                output_samples = 0
+            if resolved.channel_names:
+                output_names_channels = tuple(resolved.channel_names)
+            elif len(incoming.channel_names) == len(output_modes):
+                output_names_channels = incoming.channel_names
+            if resolved.units:
+                output_units = tuple(resolved.units)
+            elif len(incoming.units) == len(output_modes):
+                output_units = incoming.units
+            streams[node.node_id] = _StreamFact(
+                modes=output_modes,
+                dtype=output_dtype or incoming.dtype,
+                planned_samples=output_samples,
+                channel_names=output_names_channels,
+                units=output_units,
+            )
+
+        retains_history = bool(
+            support is not None
+            and (
+                support.capabilities.retains_history
+                or int(support.capabilities.max_history_samples) > 0
+                or int(support.capabilities.max_lookahead_samples) > 0
+            )
+        )
+        history_capacity = 0
+        if retains_history and support is not None:
+            history_capacity = 1 + max(
+                int(support.capabilities.max_history_samples),
+                int(support.capabilities.max_lookahead_samples),
+            )
 
         output_names = tuple(output.name for output in node.outputs)
         facts[node.node_id] = NodePhase(
@@ -353,6 +586,25 @@ def typed_time_scope(
             ),
             fan_in=len(predecessors[node.node_id]),
             fan_out=len(successors[node.node_id]),
+            input_modes=incoming.modes,
+            selected_modes=selected_modes,
+            output_modes=output_modes,
+            input_dtype=incoming.dtype,
+            output_dtype=output_dtype,
+            planned_samples=int(incoming.planned_samples),
+            output_samples=int(output_samples),
+            anchor_lag_samples=anchor_lag,
+            input_channel_names=incoming.channel_names,
+            input_units=incoming.units,
+            channel_names=output_names_channels,
+            units=output_units,
+            retains_history=retains_history,
+            max_history_samples=(
+                0
+                if support is None
+                else int(support.capabilities.max_history_samples)
+            ),
+            history_samples=history_capacity,
         )
 
         if statistics_deps and any(
@@ -631,6 +883,19 @@ def typed_time_scope(
             )
         )
     ordered = tuple(facts[node.node_id] for node in graph.nodes)
+    retaining = tuple(
+        node
+        for node in ordered
+        if node.phase in {CHUNK, TIME_REDUCTION} and node.history_samples > 0
+    )
+
+    def _history_channels(node: NodePhase) -> int:
+        if node.selected_modes:
+            return len(node.selected_modes)
+        if node.real_channels:
+            return int(node.real_channels)
+        return 1
+
     return TimeScope(
         phases=ordered,
         chunk_nodes=chunk_nodes,
@@ -667,6 +932,14 @@ def typed_time_scope(
             node.state_bytes_per_point
             for node in ordered
             if node.phase in {TIME_REDUCTION, TRAJECTORY_REDUCTION}
+        ),
+        retaining_nodes=tuple(sorted(node.node_id for node in retaining)),
+        history_rows_per_point=sum(node.history_samples for node in retaining),
+        history_tail_channels_per_point=sum(
+            _history_channels(node) for node in retaining
+        ),
+        history_channel_rows_per_point=sum(
+            node.history_samples * _history_channels(node) for node in retaining
         ),
     )
 

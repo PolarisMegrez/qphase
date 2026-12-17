@@ -193,9 +193,13 @@ def test_invalid_trajectory_output_modes(value):
         EngineConfig(trajectory_output={"stride": 1, "modes": value})
 
 
-def test_trajectory_modes_must_be_recorded():
-    with pytest.raises(ValidationError, match="are not recorded"):
-        EngineConfig(record_modes=[0], trajectory_output={"stride": 1, "modes": [1]})
+def test_trajectory_modes_are_independent_of_record_modes():
+    # A3: analysis and output select physical modes independently. The
+    # integrator saves the union; the model range is checked by the planner.
+    independent = EngineConfig(
+        record_modes=[0], trajectory_output={"stride": 1, "modes": [1]}
+    )
+    assert independent.trajectory_output.modes == [1]
     accepted = EngineConfig(
         record_modes=[2, 0, 1], trajectory_output={"stride": 1, "modes": [1, 2]}
     )
@@ -239,7 +243,9 @@ def test_out_of_range_trajectory_modes_fail_before_any_step():
     backend = engine.plugins["backend"]
     integrator = engine.plugins["integrator"]
 
-    with pytest.raises(ValueError, match="were not recorded"):
+    with pytest.raises(
+        ValueError, match=r"trajectory_output\.modes must be within 0\.\.0"
+    ):
         engine.run()
 
     assert backend.rng_calls == 0

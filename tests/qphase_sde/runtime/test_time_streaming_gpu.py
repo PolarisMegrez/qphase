@@ -210,6 +210,7 @@ class _RecordingConsumer:
         self.copy = copy
         self.retains_history = retains_history
         self.delivered: list[tuple[int, np.ndarray]] = []
+        self.history_records: list[tuple[int, int, np.ndarray]] = []
 
     def capabilities(self):
         inner = self._inner.capabilities()
@@ -236,6 +237,14 @@ class _RecordingConsumer:
         # A host copy for the record only - the arrays under test stay as
         # delivered so an overwritten buffer shows up as overwritten data.
         self.delivered.append((int(chunk.sample_start), stored))
+        if self.retains_history and chunk.history is not None:
+            self.history_records.append(
+                (
+                    int(chunk.history.sample_start),
+                    int(chunk.history.sample_stop),
+                    chunk.history.samples.copy(),
+                )
+            )
         return self._inner.consume(chunk, state, context)
 
     def finalize(self, state, end):
@@ -341,12 +350,36 @@ def test_a_kept_borrowed_view_is_detected_as_a_wrong_history():
 
 
 @requires_cuda
-def test_a_consumer_that_declares_retention_gets_an_owned_copy():
-    """The runtime copies the chunk for a consumer that keeps samples."""
-    bundle, samples = _recording_run(copy=False, retains_history=True)
+def test_a_consumer_that_declares_retention_gets_a_bounded_owned_history():
+    """The runtime owns only the declared tail, never the whole input block.
+
+    With no declared history length the bounded window is one last state: the
+    consumer sees the preceding sample at the next chunk boundary, with the
+    correct range and values, from a runtime-owned array that the integrator's
+    buffer reuse cannot overwrite.
+    """
+    real = _moment_analyser()
+    declaration = real.execution_capabilities().time_streaming
+    assert declaration.max_lookahead_samples == 0
+    consumer = _RecordingConsumer(real, copy=False, retains_history=True)
+    analyser = _RecordingAnalyser(real, consumer, declaration)
+    bundle = _run(
+        streaming="required",
+        integrator=_CountingCayley(chunk_steps=4),
+        analyser=analyser,
+    )
     _honest_bundle, honest = _recording_run(copy=True)
-    assert samples.shape == (16, 9, 2)
-    np.testing.assert_array_equal(samples, honest)
+    assert honest.shape == (16, 9, 2)
+    # Chunks delivered: [0,1), [1,5), [5,9). The bounded one-sample history
+    # arrives before the second and third chunk and holds the real last state.
+    assert consumer.history_records
+    ranges = [(start, stop) for start, stop, _ in consumer.history_records]
+    assert ranges == [(0, 1), (4, 5)]
+    for (start, stop, values), index in zip(
+        consumer.history_records, (0, 4), strict=True
+    ):
+        assert stop - start == 1
+        np.testing.assert_array_equal(np.asarray(_to_host(values)), honest[:, index : index + 1, :])
     assert int(bundle.products["moments"].handle("n_samples").materialize()) == 9
 
 
@@ -357,12 +390,20 @@ def test_a_consumer_that_declares_retention_gets_an_owned_copy():
 
 @requires_cuda
 def test_host_transfers_do_not_grow_with_the_chunk_count(monkeypatch):
-    """The epoch accumulators stay on the device; only finalize copies home."""
+    """The epoch accumulators stay on the device; only finalize copies home.
+
+    What is counted is the number of calls to the monitored host-conversion
+    entry points (``qphase_sde.analyser.moment_statistics_stream.convert_to_numpy``
+    and ``qphase_sde.runtime.simulation_loop.convert_to_numpy``), not every
+    synchronization of the whole CUDA execution: the state-norm guard and the
+    observer checks are separate documented sync points.
+    """
     import qphase_sde.analyser.moment_statistics_stream as stream_module
     import qphase_sde.runtime.simulation_loop as loop_module
 
     counter = {"calls": 0}
     real_convert = stream_module.convert_to_numpy
+    real_loop_convert = loop_module.convert_to_numpy
 
     def counting_convert(value):
         counter["calls"] += 1
@@ -370,7 +411,7 @@ def test_host_transfers_do_not_grow_with_the_chunk_count(monkeypatch):
 
     def counting_loop_convert(value):
         counter["calls"] += 1
-        return loop_module.convert_to_numpy(value)
+        return real_loop_convert(value)
 
     monkeypatch.setattr(stream_module, "convert_to_numpy", counting_convert)
     monkeypatch.setattr(loop_module, "convert_to_numpy", counting_loop_convert)
@@ -387,8 +428,9 @@ def test_host_transfers_do_not_grow_with_the_chunk_count(monkeypatch):
         assert chunks == {1: 8, 4: 2, 8: 1}[chunk_steps]
         assert int(bundle.products["moments"].handle("n_samples").materialize()) == 9
 
-    # Eight chunks transfer exactly as often as one chunk: the number of host
-    # round trips is a property of the finalize boundary, not of the chunking.
+    # Eight chunks call the monitored conversion entry points exactly as often
+    # as one chunk: that call count is a property of the finalize boundary,
+    # not of the chunking (it is not a count of all CUDA synchronizations).
     assert totals[1] == totals[4] == totals[8]
     assert totals[1] <= 8
 

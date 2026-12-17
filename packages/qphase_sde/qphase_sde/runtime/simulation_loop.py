@@ -41,7 +41,11 @@ from qphase_sde.planning import (
     ChunkSampling,
     SamplingSchedule,
     SDETimeGrid,
+    mode_columns,
+    mode_union,
     recorded_modes,
+    requested_modes,
+    require_derivable_output_grid,
     resolve_time_grid,
 )
 from qphase_sde.runtime.buffers import SDEBufferCache
@@ -55,6 +59,29 @@ from qphase_sde.state import TrajectorySet
 
 class TrajectoryDivergenceError(RuntimeError):
     """Raised when an SDE trajectory leaves a configured state-norm bound."""
+
+
+def _mode_selection(
+    config: Any, model: SDEModel
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """Return ``(analysis_modes, saved_modes, output_modes)`` of one run.
+
+    The physical state index is always the model mode; the integrator saves
+    the union of the analysis and output selections and every record maps its
+    own columns out of those returned columns.
+    """
+    analysis = recorded_modes(getattr(config, "record_modes", None), model.n_modes)
+    output = getattr(config, "trajectory_output", None)
+    if output is None:
+        return analysis, analysis, ()
+    requested = getattr(output, "modes", None)
+    if requested is None:
+        selected = analysis
+    else:
+        selected = requested_modes(
+            requested, model.n_modes, label="trajectory_output.modes"
+        )
+    return analysis, mode_union(analysis, selected), selected
 
 
 @dataclass
@@ -78,6 +105,8 @@ class _RunSetup:
     warmup_steps: int
     y: Any
     record_modes: tuple[int, ...]
+    saved_modes: tuple[int, ...]
+    output_modes: tuple[int, ...]
     rng: Any
     observer_items: list[tuple[str, Any]]
     observer_intervals: list[int]
@@ -260,8 +289,8 @@ def _prepare_run(
         except Exception as e:
             raise RuntimeError(f"Failed to initialize RNG: {e}") from e
 
-    record_modes = recorded_modes(
-        getattr(engine.config, "record_modes", None), model.n_modes
+    record_modes, saved_modes, output_modes = _mode_selection(
+        engine.config, model
     )
 
     # Online observers: initialize against the run layout and check the
@@ -362,6 +391,8 @@ def _prepare_run(
         warmup_steps=warmup_steps,
         y=y,
         record_modes=record_modes,
+        saved_modes=saved_modes,
+        output_modes=output_modes,
         rng=rng,
         observer_items=observer_items,
         observer_intervals=observer_intervals,
@@ -402,7 +433,7 @@ class _FixedStepAdvancer:
         self.t0 = setup.t0
         self.steps = setup.steps
         self.n_traj = setup.n_traj
-        self.record_modes = setup.record_modes
+        self.record_modes = setup.saved_modes
         self.buf_cache = setup.buf_cache
         self.use_chunked = setup.use_chunked
         self.y = setup.y
@@ -515,6 +546,7 @@ class _FixedStepAdvancer:
         next_offset = int(offsets[0]) if n_saved else 0
         for step_index in range(1, n_steps + 1):
             raw_noise = self.buf_cache.get(step_noise_shape, noise_dtype)
+            step_time = self.t0 + self.k * self.dt
             try:
                 draw_standard_normal_into(self.be, self.rng, raw_noise)
                 dt_sqrt = self.dt**0.5
@@ -522,15 +554,18 @@ class _FixedStepAdvancer:
                     dt_sqrt = self.be.asarray(dt_sqrt, dtype=raw_noise.dtype)
                 raw_noise *= dt_sqrt
                 dy = self.integrator.step(
-                    self.y, self.t, self.dt, self.model, raw_noise, self.be
+                    self.y, step_time, self.dt, self.model, raw_noise, self.be
                 )
             finally:
                 self.buf_cache.put(raw_noise)
             self.y = self.y + dy
-            self.t = self.t + self.dt
             self.k = self.k + 1
+            # Floating time is always derived from the origin and the integer
+            # step index, never accumulated, so the fused and the stepwise path
+            # hand the integrator and observers bit-identical times.
+            self.t = self.t0 + self.k * self.dt
             if cursor < n_saved and step_index == next_offset:
-                dest[:, cursor, :] = self.y[:, columns]
+                dest[:, cursor, :] = self.y[:, list(columns)]
                 cursor += 1
                 next_offset = int(offsets[cursor]) if cursor < n_saved else 0
             # A chunk of fixed steps must not skip the configured check steps:
@@ -585,6 +620,13 @@ def _select_rows(
     if contiguous:
         return samples[:, rows[0] : rows[0] + len(rows), :]
     return samples[:, list(rows), :]
+
+
+def _select_columns(samples: Any, columns: tuple[int, ...], width: int) -> Any:
+    """Pick the saved-mode columns one record keeps out of the union block."""
+    if tuple(columns) == tuple(range(int(width))):
+        return samples
+    return samples[:, :, list(columns)]
 
 
 def run_sde(
@@ -701,6 +743,32 @@ def run_sde(
 
     """
     del noise_spec
+    config = getattr(engine, "config", None)
+    if config is not None:
+        # The direct execution entry shares the planner's adaptive/output-grid
+        # applicability check, so a job the planner refuses can never reach
+        # the integrator by calling ``Engine.run_sde`` directly.
+        integrator = solver or getattr(engine, "_default_integrator", None)
+        supports_adaptive = getattr(integrator, "supports_adaptive_step", None)
+        adaptive_active = bool(
+            getattr(config, "adaptive", False)
+            and callable(supports_adaptive)
+            and supports_adaptive()
+        )
+        analysis_modes, _saved, output_modes = _mode_selection(config, model)
+        output = getattr(config, "trajectory_output", None)
+        requested_output_stride = (
+            output_stride
+            if output_stride is not None
+            else (None if output is None else int(getattr(output, "stride", 0) or 0))
+        )
+        require_derivable_output_grid(
+            adaptive=adaptive_active,
+            analysis_stride=max(1, int(return_stride)),
+            output_stride=requested_output_stride,
+            analysis_modes=analysis_modes,
+            output_modes=output_modes,
+        )
     setup = _prepare_run(
         engine,
         model,
@@ -726,6 +794,7 @@ def run_sde(
     steps = setup.steps
     warmup_steps = setup.warmup_steps
     record_modes = setup.record_modes
+    saved_modes = setup.saved_modes
     integrator = setup.integrator
     observer_items = setup.observer_items
     observer_intervals = setup.observer_intervals
@@ -748,35 +817,40 @@ def run_sde(
     n_keep = schedule.analysis_count
     if n_keep != (observation_steps // rs) + 1:  # pragma: no cover - grid guard
         raise RuntimeError("analysis sample count disagrees with the integer grid")
+    # The integrator returns the union of the modes analysis and the published
+    # trajectory need. Each record keeps its own columns, mapped out of that
+    # union; the initial state is indexed by *physical* mode.
+    analysis_pick = mode_columns(saved_modes, record_modes)
+    output_modes = setup.output_modes or (
+        record_modes if published_out is not None else ()
+    )
+    output_pick = mode_columns(saved_modes, output_modes) if output_modes else ()
     out = be.empty((n_traj, n_keep, len(record_modes)), dtype=y.dtype)
 
-    # The published trajectory keeps its own sampling grid. When that grid
-    # divides the analysis grid, the published product is a strided view of the
+    # The published trajectory keeps its own sampling grid and its own mode
+    # selection. When its grid divides the analysis grid and its modes are part
+    # of the analysis selection, the published product is a view of the
     # analysis record and nothing extra is kept; otherwise the same integrator
-    # call returns the union of both grids and the output-grid samples land in
-    # their own buffer (§5.1).
+    # call serves both grids/mode sets and the output samples land in their own
+    # buffer (§5.1).
     out_pub: Any | None = None
     publish_separately = False
-    if schedule.output_stride is not None:
-        publish_separately = bool(
-            published_out is not None and (int(schedule.output_stride) % rs != 0)
+    if schedule.output_stride is not None and published_out is not None:
+        derivable = int(schedule.output_stride) % rs == 0 and set(output_modes) <= set(
+            record_modes
         )
+        publish_separately = not derivable
         if publish_separately:
             n_out = int(schedule.output_count or 0)
-            # The output record holds the *recorded* columns, like the analysis
-            # record; the published product selects its physical modes from
-            # them by name, so the two column sets never have to agree.
-            out_pub = be.empty((n_traj, n_out, len(record_modes)), dtype=y.dtype)
+            out_pub = be.empty((n_traj, n_out, len(output_modes)), dtype=y.dtype)
 
     filled = 0
     published_filled = 0
     if warmup_steps == 0:
-        # The initial state is indexed by *physical* mode: record_modes maps a
-        # mode to its column of the live state, never its column of the record.
-        out[:, 0, :] = y[:, record_modes]
+        out[:, 0, :] = y[:, list(record_modes)]
         filled = 1
         if out_pub is not None:
-            out_pub[:, 0, :] = y[:, record_modes]
+            out_pub[:, 0, :] = y[:, list(output_modes)]
             published_filled = 1
 
     # Progress tracking
@@ -806,6 +880,12 @@ def run_sde(
                 # observer check; cadence stays exact without sampling
                 # inside a chunk.
                 chunk = min(chunk, max(1, next_observe_step - advancer.k))
+            if advancer.state_norm_limit is not None:
+                # A fused chunk must end on the next configured norm check too,
+                # so a mid-chunk escape is caught at its own integer step.
+                chunk = min(
+                    chunk, max(1, advancer.next_state_check_step - advancer.k)
+                )
         k0 = advancer.k
         if use_adaptive:
             y_prev = advancer.y
@@ -849,7 +929,7 @@ def run_sde(
                         y_interp[...] = y_prev + (advancer.y - y_prev) * frac
                     else:
                         y_interp[...] = advancer.y
-                    out[:, filled, :] = y_interp[:, record_modes]
+                    out[:, filled, :] = y_interp[:, list(record_modes)]
                     filled += 1
                 finally:
                     setup.buf_cache.put(y_interp)
@@ -862,6 +942,7 @@ def run_sde(
                 rows = _select_rows(
                     samples, sampling.analysis_rows, analysis_start, analysis_stop
                 )
+                rows = _select_columns(rows, analysis_pick, len(saved_modes))
                 out[:, analysis_start:analysis_stop, :] = rows
                 filled = analysis_stop
             if out_pub is not None and sampling.output_range is not None:
@@ -870,6 +951,7 @@ def run_sde(
                     rows = _select_rows(
                         samples, sampling.output_rows, output_start, output_stop
                     )
+                    rows = _select_columns(rows, output_pick, len(saved_modes))
                     out_pub[:, output_start:output_stop, :] = rows
                     published_filled = output_stop
 
@@ -923,9 +1005,19 @@ def run_sde(
                     pass
     if stop_observer is None and filled != n_keep:
         raise RuntimeError(f"SDE observation saved {filled} samples, expected {n_keep}")
+    if out_pub is not None and stop_observer is None:
+        expected_output = int(out_pub.shape[1])
+        if published_filled != expected_output:
+            raise RuntimeError(
+                f"SDE published trajectory saved {published_filled} samples, "
+                f"expected {expected_output}"
+            )
     if stop_observer is not None and filled < n_keep:
         out = out[:, :filled]
     if out_pub is not None and published_out is not None:
+        # An early stop publishes exactly the prefix that was really written;
+        # the expected-count assertion above guarantees the full record on a
+        # normal completion.
         if stop_observer is not None and published_filled < out_pub.shape[1]:
             out_pub = out_pub[:, :published_filled]
         published_out.update(
@@ -933,7 +1025,7 @@ def run_sde(
                 "data": out_pub,
                 "t0": observation_t0,
                 "dt": dt * int(schedule.output_stride or 1),
-                "mode_indices": [int(mode) for mode in record_modes],
+                "mode_indices": [int(mode) for mode in output_modes],
                 "valid_length": np.full(
                     (n_traj,), int(out_pub.shape[1]), dtype=np.int64
                 ),
@@ -1062,6 +1154,8 @@ def run_sde_streamed(
     steps = setup.steps
     warmup_steps = setup.warmup_steps
     record_modes = setup.record_modes
+    saved_modes = setup.saved_modes
+    analysis_pick = mode_columns(saved_modes, record_modes)
     observer_items = setup.observer_items
     observer_intervals = setup.observer_intervals
     next_observe_step = setup.next_observe_step
@@ -1167,6 +1261,10 @@ def run_sde_streamed(
         chunk = min(setup.chunk_limit, steps - k0)
         if next_observe_step is not None:
             chunk = min(chunk, max(1, next_observe_step - k0))
+        if advancer.state_norm_limit is not None:
+            # The next configured norm check bounds the fused chunk exactly as
+            # the observer cadence does, so a mid-chunk escape is never skipped.
+            chunk = min(chunk, max(1, advancer.next_state_check_step - k0))
         k1 = k0 + chunk
         sampling = schedule.chunk_sampling(k0, k1)
         samples = advancer.advance(chunk, sampling.offsets)
@@ -1189,6 +1287,7 @@ def run_sde_streamed(
         rows = _select_rows(
             samples, sampling.analysis_rows, analysis_start, analysis_stop
         )
+        rows = _select_columns(rows, analysis_pick, len(saved_modes))
         _deliver(
             rows,
             step_range=(k0, k1),

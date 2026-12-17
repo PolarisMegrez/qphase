@@ -36,12 +36,13 @@ from qphase.data import concat_datasets, stack_datasets
 
 from qphase_sde.contracts.analyser import TimeStreamingDeclaration
 from qphase_sde.contracts.streaming import (
+    ChunkHistory,
     TimeChunk,
     TimeChunkEnd,
     TimeConsumerCapabilities,
     TimeConsumerContext,
     TimeConsumerSchema,
-    owned_copy,
+    TimeStreamingInputSchema,
     time_consumer_support,
 )
 from qphase_sde.planning import (
@@ -87,6 +88,19 @@ class CompiledTimeConsumer:
     recorded_channels: int
     predecessor: str | None = None
     successors: tuple[str, ...] = ()
+    input_modes: tuple[int, ...] = ()
+    input_dtype: str = "complex128"
+    planned_samples: int = 0
+    input_samples: int = 0
+    history_capacity: int = 0
+    anchor_lag_samples: int = 0
+    output_modes: tuple[int, ...] = ()
+    output_dtype: str | None = None
+    output_samples: int = 0
+    input_channel_names: tuple[str, ...] = ()
+    input_units: tuple[str, ...] = ()
+    output_channel_names: tuple[str, ...] = ()
+    output_units: tuple[str, ...] = ()
 
     @property
     def needs_own_columns(self) -> bool:
@@ -106,6 +120,10 @@ def compile_time_consumers(
     record_modes: Sequence[int],
     scope: Any | None = None,
     analysis_stride: int = 1,
+    record_dtype: str = "complex128",
+    n_traj: int = 1,
+    sample_t0: float = 0.0,
+    planned_samples: int | None = None,
 ) -> tuple[CompiledTimeConsumer, ...]:
     """Compile every time-phase node of a frozen graph into a consumer.
 
@@ -113,6 +131,11 @@ def compile_time_consumers(
     chunk loop only prepares state, consumes views and finalizes. A node whose
     declaration and implementation disagree is refused here with the same
     contract error the planner reports.
+
+    The planner-resolved phase facts (selected modes, dtype, planned samples,
+    history capacity, output channel contract) are the single source of truth:
+    the runtime resolves the final declaration against exactly the same input
+    schema the planner used and refuses a snapshot that disagrees.
 
     The returned tuple is in topological order and carries the edges between
     the time-phase nodes, which is what turns a ``chunk -> chunk -> time
@@ -122,7 +145,14 @@ def compile_time_consumers(
     recorded = tuple(int(mode) for mode in record_modes)
     if scope is None:
         scope = typed_time_scope(
-            graph, dict(analysers), analysis_stride=analysis_stride
+            graph,
+            dict(analysers),
+            analysis_stride=analysis_stride,
+            record_modes=recorded,
+            record_dtype=record_dtype,
+            n_traj=n_traj,
+            sample_t0=sample_t0,
+            planned_samples=planned_samples,
         )
     phases: dict[str, NodePhase] = {node.node_id: node for node in scope.phases}
     compiled: list[CompiledTimeConsumer] = []
@@ -136,7 +166,21 @@ def compile_time_consumers(
             raise StreamedPlanUnavailableError(
                 f"time-phase node {node.node_id!r} has no analyser instance"
             )
-        support = time_consumer_support(analyser, label=label)
+        schema = TimeStreamingInputSchema(
+            label=label,
+            modes=phase.input_modes,
+            channels=len(phase.input_modes),
+            dtype=phase.input_dtype or record_dtype,
+            n_traj=int(n_traj),
+            dt=0.0,
+            t0=float(sample_t0),
+            planned_samples=int(phase.planned_samples),
+            record_modes=recorded,
+            record_channels=len(recorded),
+            channel_names=phase.input_channel_names,
+            units=phase.input_units,
+        )
+        support = time_consumer_support(analyser, label=label, schema=schema)
         if support is None:
             raise StreamedPlanUnavailableError(
                 f"time-phase node {node.node_id!r} does not implement the time "
@@ -156,14 +200,43 @@ def compile_time_consumers(
                 "implementation must agree on whether the node transforms a "
                 "chunk or reduces it"
             )
-        modes, columns = _consumer_modes(analyser, recorded, label=label)
-        declared = int(support.declaration.real_channels)
-        if declared != len(modes):
+        if int(support.declaration.real_channels) != int(phase.real_channels):
             raise StreamedPlanUnavailableError(
-                f"analyser {label!r} declares real_channels={declared} but reads "
-                f"{len(modes)} channel(s) {list(modes)}; the bounded state the "
-                "plan sized would not match the state the consumer keeps"
+                f"analyser {label!r} resolves to real_channels="
+                f"{support.declaration.real_channels} at run time but the plan "
+                f"sized {phase.real_channels}; the plan and the implementation "
+                "must agree on the channel contract"
             )
+        modes = tuple(phase.selected_modes) if phase.selected_modes else tuple(
+            phase.input_modes
+        )
+        incoming = tuple(phase.input_modes)
+        if incoming:
+            columns = tuple(
+                int(column) for column in mode_columns(incoming, modes)
+            )
+        else:
+            columns = tuple(range(len(modes)))
+        names = tuple(phase.input_channel_names)
+        units = tuple(phase.input_units)
+        if names and len(names) == len(incoming):
+            names = tuple(names[column] for column in columns)
+        if units and len(units) == len(incoming):
+            units = tuple(units[column] for column in columns)
+        if declared_kind == "transform":
+            # A reduction reads its selected modes; a transform's own input
+            # selection is its consumer modes, while its output contract comes
+            # from the resolved final declaration.
+            declared_channels = int(support.declaration.real_channels)
+            expected_modes = tuple(phase.output_modes)
+            if expected_modes and len(modes) and not phase.output_modes:
+                expected_modes = tuple(range(declared_channels))
+            if phase.output_modes and declared_channels != len(phase.output_modes):
+                raise StreamedPlanUnavailableError(
+                    f"transform {label!r} resolves to {declared_channels} output "
+                    f"channel(s) but the plan propagated {len(phase.output_modes)} "
+                    "output mode labels"
+                )
         compiled.append(
             CompiledTimeConsumer(
                 node_id=node.node_id,
@@ -174,7 +247,20 @@ def compile_time_consumers(
                 capabilities=support.capabilities,
                 columns=columns,
                 modes=modes,
-                recorded_channels=len(recorded),
+                recorded_channels=len(incoming) or len(recorded),
+                input_modes=incoming,
+                input_dtype=phase.input_dtype or record_dtype,
+                planned_samples=int(phase.planned_samples),
+                input_samples=int(phase.planned_samples),
+                history_capacity=int(phase.history_samples),
+                anchor_lag_samples=int(phase.anchor_lag_samples),
+                output_modes=tuple(phase.output_modes),
+                output_dtype=phase.output_dtype,
+                output_samples=int(phase.output_samples),
+                input_channel_names=names,
+                input_units=units,
+                output_channel_names=tuple(phase.channel_names),
+                output_units=tuple(phase.units),
             )
         )
     return _wire_time_edges(graph, tuple(compiled))
@@ -236,6 +322,103 @@ def _consumer_modes(
     return modes, tuple(columns)
 
 
+def _history_channels(compiled: CompiledTimeConsumer) -> int:
+    """Delivered channel count of the stream one consumer actually reads."""
+    return len(compiled.modes)
+
+
+class _HistoryBuffer:
+    """Runtime-owned bounded history window of one retaining consumer.
+
+    The buffer holds at most ``capacity`` recent samples (the declared history
+    ``L`` plus the last state) of one point's stream, in the consumer's own
+    channel selection. Every chunk copies only the tail it needs into it —
+    never the whole input block — so the bytes charged by the plan
+    (``B * (L + 1) * D``) are the bytes really retained.
+    """
+
+    def __init__(
+        self,
+        *,
+        backend: Any,
+        n_traj: int,
+        capacity: int,
+        modes: tuple[int, ...],
+    ) -> None:
+        self.backend = backend
+        self.n_traj = int(n_traj)
+        self.capacity = max(1, int(capacity))
+        self.modes = tuple(modes)
+        self.storage: Any | None = None
+        self.count = 0
+        self.start = 0
+        self.stop = 0
+        self.t0 = 0.0
+        self.dt = 0.0
+
+    def window_for(self, sample_start: int, dt: float) -> ChunkHistory | None:
+        """Return the contiguous history preceding ``sample_start``, if any."""
+        if self.count <= 0:
+            return None
+        if self.stop != int(sample_start) or self.dt != float(dt):
+            # A non-contiguous range restarts the history instead of pairing
+            # samples that were never adjacent.
+            self.count = 0
+            return None
+        assert self.storage is not None
+        return ChunkHistory(
+            samples=self.storage[:, : self.count, :],
+            modes=self.modes,
+            sample_start=int(self.start),
+            sample_stop=int(self.stop),
+            t0=float(self.t0),
+            dt=float(self.dt),
+        )
+
+    def append(
+        self,
+        samples: Any,
+        *,
+        modes: tuple[int, ...],
+        sample_start: int,
+        sample_stop: int,
+        t0: float,
+        dt: float,
+    ) -> None:
+        """Copy only the tail of this chunk into the bounded history buffer."""
+        n_new = int(sample_stop) - int(sample_start)
+        if n_new <= 0:
+            return
+        self.modes = tuple(modes)
+        self.dt = float(dt)
+        if self.storage is None:
+            self.storage = self.backend.empty(
+                (self.n_traj, self.capacity, _history_channels_for_modes(modes)),
+                dtype=samples.dtype,
+            )
+        storage = self.storage
+        if n_new >= self.capacity:
+            storage[...] = samples[:, n_new - self.capacity : n_new, :]
+            self.count = self.capacity
+            self.start = int(sample_stop) - self.capacity
+            self.stop = int(sample_stop)
+            self.t0 = float(t0) - (int(sample_start) - self.start) * float(dt)
+            return
+        old_keep = min(self.count, self.capacity - n_new)
+        if old_keep:
+            tail = storage[:, self.count - old_keep : self.count, :].copy()
+            storage[:, :old_keep, :] = tail
+        storage[:, old_keep : old_keep + n_new, :] = samples
+        self.count = old_keep + n_new
+        self.start = int(sample_start) - old_keep
+        self.stop = int(sample_stop)
+        self.t0 = float(t0) - old_keep * float(dt)
+
+
+def _history_channels_for_modes(modes: tuple[int, ...]) -> int:
+    return len(modes)
+
+
 class TimeConsumerSchedule:
     """Independent consumer states of one tile/batch, keyed by point and node.
 
@@ -284,22 +467,40 @@ class TimeConsumerSchedule:
             compiled for compiled in self.consumers if compiled.predecessor is None
         )
         self._column_cache: dict[tuple[tuple[int, ...], tuple[int, ...]], Any] = {}
+        self._history: dict[tuple[str, int], _HistoryBuffer] = {}
+        self._delivered_stop: dict[tuple[str, int], int] = {}
         for compiled in self.consumers:
             for point in self.point_indices:
+                node_dtype = compiled.input_dtype or dtype
+                node_samples = (
+                    compiled.planned_samples
+                    if compiled.planned_samples
+                    else self.planned_samples
+                )
                 schema = TimeConsumerSchema(
                     label=compiled.label,
                     modes=compiled.modes,
-                    dtype=dtype,
+                    dtype=node_dtype,
                     n_traj=self.n_traj_per_point,
                     dt=self.dt,
                     t0=self.t0,
-                    planned_samples=self.planned_samples,
+                    planned_samples=int(node_samples),
                     point_index=point,
                     statistical_blocks=compiled.declaration.statistical_blocks,
+                    channel_names=compiled.input_channel_names,
+                    units=compiled.input_units,
+                    history_samples=int(compiled.history_capacity),
                 )
                 self._states[(compiled.node_id, point)] = compiled.consumer.prepare(
                     schema, self.plan, backend
                 )
+                if compiled.history_capacity > 0:
+                    self._history[(compiled.node_id, point)] = _HistoryBuffer(
+                        backend=backend,
+                        n_traj=self.n_traj_per_point,
+                        capacity=compiled.history_capacity,
+                        modes=compiled.modes,
+                    )
 
     def _context(
         self, compiled: CompiledTimeConsumer, point: int
@@ -335,8 +536,9 @@ class TimeConsumerSchedule:
         if not compiled.is_transform:
             return
         for view in _validate_views(compiled, result, "consume"):
+            normalized = _normalize_transform_view(compiled, view)
             for successor in self._successors(compiled):
-                self._deliver(successor, point, view)
+                self._deliver(successor, point, normalized)
 
     def _successors(self, compiled: CompiledTimeConsumer) -> tuple[Any, ...]:
         """Return the compiled time consumers fed by one node, in graph order."""
@@ -350,18 +552,31 @@ class TimeConsumerSchedule:
         The samples are a **borrowed view**: the fused integrator reuses one
         output buffer for the saved states of every chunk, so the view of chunk
         ``k`` is overwritten by the call that produces chunk ``k + 1`` (see
-        ``_FixedStepAdvancer._advance_chunked``). A consumer that keeps samples
-        beyond the call must declare it (``retains_history`` /
-        ``max_history_samples``) — the runtime then hands it an owned copy, and
-        the plan has already billed that copy as ``input_history.tail_protection``.
+        ``_FixedStepAdvancer._advance_chunked``). A consumer that declared
+        history retention receives an owned, bounded :class:`ChunkHistory`
+        window holding at most its declared ``L`` history samples plus the last
+        state; the runtime copies only that tail, never the whole input block.
         """
-        state = self._states[(compiled.node_id, point)]
+        key = (compiled.node_id, point)
+        state = self._states[key]
+        if compiled.input_samples > 0 and int(chunk.sample_stop) > int(
+            compiled.input_samples
+        ):
+            raise StreamedPlanUnavailableError(
+                f"analyser {compiled.label!r} received {int(chunk.sample_stop)} "
+                f"samples but the plan propagated {compiled.input_samples}; the "
+                "sample-count propagation and the executed stream disagree"
+            )
         samples = chunk.samples
         columns = self._columns_for(compiled, tuple(chunk.modes))
         if columns is not None:
             samples = samples[:, :, list(columns)]
-        if _retains_samples(compiled):
-            samples = owned_copy(samples, self.backend)
+        history_buffer = self._history.get(key)
+        history = (
+            history_buffer.window_for(chunk.sample_start, chunk.dt)
+            if history_buffer is not None
+            else None
+        )
         view = TimeChunk(
             samples=samples,
             modes=compiled.modes,
@@ -375,10 +590,26 @@ class TimeConsumerSchedule:
             point_index=point,
             trajectory_start=chunk.trajectory_start,
             step_range=chunk.step_range,
+            channel_names=compiled.input_channel_names,
+            units=compiled.input_units,
+            history=history,
         )
         context = self._context(compiled, point)
         context.raise_if_cancelled()
-        return compiled.consumer.consume(view, state, context)
+        self._delivered_stop[key] = int(chunk.sample_stop)
+        result = compiled.consumer.consume(view, state, context)
+        if history_buffer is not None and int(chunk.sample_stop) > int(
+            chunk.sample_start
+        ):
+            history_buffer.append(
+                samples,
+                modes=compiled.modes,
+                sample_start=int(chunk.sample_start),
+                sample_stop=int(chunk.sample_stop),
+                t0=float(chunk.t0),
+                dt=float(chunk.dt),
+            )
+        return result
 
     def _columns_for(
         self, compiled: CompiledTimeConsumer, incoming: tuple[int, ...]
@@ -408,6 +639,21 @@ class TimeConsumerSchedule:
             ) from error
         self._column_cache[key] = columns
         return columns
+
+    def _end_for(
+        self, compiled: CompiledTimeConsumer, point: int, end: TimeChunkEnd
+    ) -> TimeChunkEnd:
+        """Stream-end facts of one node's own stream.
+
+        A transform can drop trailing anchors, so a successor's stream carries
+        its own valid sample count; the runtime tracks the last sample stop
+        really delivered to the node and reports that instead of the upstream
+        count.
+        """
+        delivered = self._delivered_stop.get((compiled.node_id, point))
+        if delivered is None or int(delivered) == int(end.valid_samples):
+            return end
+        return replace(end, valid_samples=int(delivered))
 
     def finalize(self, end: TimeChunkEnd) -> dict[str, list[dict[str, Any]]]:
         """Drain every transform, then finalize every reducing consumer.
@@ -443,7 +689,16 @@ class TimeConsumerSchedule:
                 if compiled.is_transform:
                     continue
                 state = self._states[(compiled.node_id, point)]
-                emitted = compiled.consumer.finalize(state, end)
+                node_end = self._end_for(compiled, point, end)
+                if compiled.input_samples > 0 and int(node_end.valid_samples) > int(
+                    compiled.input_samples
+                ):
+                    raise StreamedPlanUnavailableError(
+                        f"analyser {compiled.label!r} delivered "
+                        f"{node_end.valid_samples} valid samples but the plan "
+                        f"propagated {compiled.input_samples}"
+                    )
+                emitted = compiled.consumer.finalize(state, node_end)
                 if not isinstance(emitted, Mapping):
                     raise TypeError(
                         f"time consumer of analyser {compiled.label!r} returned "
@@ -465,10 +720,13 @@ class TimeConsumerSchedule:
             return
         remaining.discard(compiled.node_id)
         state = self._states[(compiled.node_id, point)]
-        tail = compiled.consumer.finalize(state, end)
+        tail = compiled.consumer.finalize(
+            state, self._end_for(compiled, point, end)
+        )
         for view in _validate_views(compiled, tail, "finalize"):
+            normalized = _normalize_transform_view(compiled, view)
             for successor in self._successors(compiled):
-                self._deliver(successor, point, view)
+                self._deliver(successor, point, normalized)
 
     def release(self) -> None:
         """Drop every state of this schedule and release plugin resources."""
@@ -478,6 +736,7 @@ class TimeConsumerSchedule:
                 state = self._states.pop((compiled.node_id, point), None)
                 if state is not None and callable(closer):
                     closer(state)
+        self._history.clear()
 
 
 class _PointReducers:
@@ -564,13 +823,8 @@ class _PointReducers:
 
 
 def _retains_samples(compiled: CompiledTimeConsumer) -> bool:
-    """Whether a consumer declared that it keeps samples across chunks."""
-    capabilities = compiled.capabilities
-    return bool(
-        capabilities.retains_history
-        or int(capabilities.max_history_samples) > 0
-        or int(capabilities.max_lookahead_samples) > 0
-    )
+    """Whether the plan gave this consumer a bounded history window."""
+    return int(compiled.history_capacity) > 0
 
 
 def _validate_views(
@@ -581,27 +835,110 @@ def _validate_views(
     A transform returns ``None``, one :class:`TimeChunk`, or a sequence of
     them, in delivery order. Anything else is a contract violation, not an
     empty result: silently dropping a transform output would lose a product.
+    A returned view must match the resolved output contract of the transform
+    (channel count, channel labels, dtype, channel metadata and sample range),
+    so the planner's propagated schema and the executed stream cannot drift.
     """
     if value is None:
         return ()
+    views: tuple[TimeChunk, ...]
     if isinstance(value, TimeChunk):
-        return (value,)
-    if isinstance(value, (list, tuple)):
-        views: list[TimeChunk] = []
-        for item in value:
-            if not isinstance(item, TimeChunk):
-                raise StreamedPlanUnavailableError(
-                    f"time transform {compiled.label!r} returned a "
-                    f"{type(item).__name__} from {stage}(); a transform may only "
-                    "return TimeChunk views (or None) for its successors"
-                )
-            views.append(item)
-        return tuple(views)
-    raise StreamedPlanUnavailableError(
-        f"time transform {compiled.label!r} returned a {type(value).__name__} "
-        f"from {stage}(); a transform may only return TimeChunk views (or None) "
-        "for its successors"
+        views = (value,)
+    elif isinstance(value, (list, tuple)):
+        views = tuple(_as_view(compiled, item, stage) for item in value)
+    else:
+        raise StreamedPlanUnavailableError(
+            f"time transform {compiled.label!r} returned a {type(value).__name__} "
+            f"from {stage}(); a transform may only return TimeChunk views (or "
+            "None) for its successors"
+        )
+    for view in views:
+        _validate_transform_view(compiled, view, stage)
+    return views
+
+
+def _as_view(
+    compiled: CompiledTimeConsumer, item: Any, stage: str
+) -> TimeChunk:
+    if not isinstance(item, TimeChunk):
+        raise StreamedPlanUnavailableError(
+            f"time transform {compiled.label!r} returned a "
+            f"{type(item).__name__} from {stage}(); a transform may only "
+            "return TimeChunk views (or None) for its successors"
+        )
+    return item
+
+
+def _validate_transform_view(
+    compiled: CompiledTimeConsumer, view: TimeChunk, stage: str
+) -> None:
+    """Check one transform view against the resolved output contract."""
+    expected_channels = len(compiled.output_modes) or int(
+        compiled.declaration.real_channels
     )
+    if expected_channels and int(view.n_channels) != expected_channels:
+        raise StreamedPlanUnavailableError(
+            f"time transform {compiled.label!r} returned {view.n_channels} "
+            f"channel(s) from {stage}() but its resolved declaration fixes "
+            f"{expected_channels}; the planner and the implementation disagree"
+        )
+    if compiled.output_modes and tuple(view.modes) != tuple(compiled.output_modes):
+        raise StreamedPlanUnavailableError(
+            f"time transform {compiled.label!r} returned channel labels "
+            f"{list(view.modes)} from {stage}() but the plan propagated "
+            f"{list(compiled.output_modes)}"
+        )
+    if compiled.output_dtype:
+        dtype = getattr(view.samples, "dtype", None)
+        if dtype is None or str(dtype) != str(compiled.output_dtype):
+            raise StreamedPlanUnavailableError(
+                f"time transform {compiled.label!r} returned dtype {dtype} from "
+                f"{stage}() but its declaration fixes {compiled.output_dtype}"
+            )
+    if compiled.output_channel_names and tuple(
+        view.channel_names
+    ) != tuple(compiled.output_channel_names):
+        raise StreamedPlanUnavailableError(
+            f"time transform {compiled.label!r} returned channel names "
+            f"{list(view.channel_names)} from {stage}() but the plan propagated "
+            f"{list(compiled.output_channel_names)}"
+        )
+    if compiled.output_units and tuple(view.units) != tuple(compiled.output_units):
+        raise StreamedPlanUnavailableError(
+            f"time transform {compiled.label!r} returned units "
+            f"{list(view.units)} from {stage}() but the plan propagated "
+            f"{list(compiled.output_units)}"
+        )
+    if int(view.sample_start) < 0:
+        raise StreamedPlanUnavailableError(
+            f"time transform {compiled.label!r} returned a negative sample "
+            f"start {view.sample_start} from {stage}()"
+        )
+    if compiled.output_samples and int(view.sample_stop) > int(
+        compiled.output_samples
+    ):
+        raise StreamedPlanUnavailableError(
+            f"time transform {compiled.label!r} emitted samples up to "
+            f"{view.sample_stop} from {stage}() but the plan propagated only "
+            f"{compiled.output_samples} anchors"
+        )
+
+
+def _normalize_transform_view(
+    compiled: CompiledTimeConsumer, view: TimeChunk
+) -> TimeChunk:
+    """Attach resolved metadata and this stream's own end facts to one view."""
+    updates: dict[str, Any] = {}
+    if compiled.output_channel_names and not view.channel_names:
+        updates["channel_names"] = tuple(compiled.output_channel_names)
+    if compiled.output_units and not view.units:
+        updates["units"] = tuple(compiled.output_units)
+    end = replace(view.end, valid_samples=int(view.sample_stop))
+    if end != view.end:
+        updates["end"] = end
+    if not updates:
+        return view
+    return replace(view, **updates)
 
 
 def _label_products(
@@ -754,6 +1091,11 @@ def run_streamed_job(
 
     compiled: tuple[CompiledTimeConsumer, ...] = ()
     time_scope = None
+    adapter = None if grid is None else SDEParameterGridAdapter(engine, grid)
+    point_count = 1 if grid is None else int(grid.size)
+    point_n_traj = (
+        int(adapter.base_n_traj) if adapter is not None else int(config.n_traj)
+    )
     if graph is not None:
         time_scope = typed_time_scope(
             graph,
@@ -761,20 +1103,24 @@ def run_streamed_job(
             analysis_stride=analysis_stride,
             sample_dt=sample_dt,
             observers=dict(observers),
+            record_modes=record_modes,
+            record_dtype=_sample_dtype(backend),
+            n_traj=point_n_traj,
+            sample_t0=float(config.t0),
+            planned_samples=planned_samples,
         )
         compiled = compile_time_consumers(
             graph,
             analysers,
             record_modes=record_modes,
             scope=time_scope,
+            record_dtype=_sample_dtype(backend),
+            n_traj=point_n_traj,
+            sample_t0=float(config.t0),
+            planned_samples=planned_samples,
         )
         _require_streamable_runtime(plan, compiled, time_scope)
 
-    adapter = None if grid is None else SDEParameterGridAdapter(engine, grid)
-    point_count = 1 if grid is None else int(grid.size)
-    point_n_traj = (
-        int(adapter.base_n_traj) if adapter is not None else int(config.n_traj)
-    )
     tile_size = max(1, int(plan.scan_tile_size))
     batch_size = max(1, int(plan.trajectory_batch_size))
     group_size = max(1, int(plan.logical_rng_group_size))

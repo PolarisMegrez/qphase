@@ -251,7 +251,7 @@ def test_multi_point_reducer_state_forces_scan_tiling_or_rejection():
         trajectory_output=None,
     )
 
-    with pytest.raises(SDEMemoryPlanningError, match="scan tiling is required"):
+    with pytest.raises(SDEMemoryPlanningError, match="working-set budget"):
         build_execution_plan(
             config=config,
             grid=_grid(10),
@@ -312,10 +312,19 @@ def test_per_point_analyser_memory_scales_monotonically_with_tile_size():
     )
 
     assert small.scan_tile_size < large.scan_tile_size == 10
+    # Per-tile analyzer workspace is the transient part; the reducer's retained
+    # device state is a persistent per-scan-point product independent of tiling.
     assert small.memory.analyzer_device_workspace_bytes == (
-        50 * 1024**2 * small.scan_tile_size
+        40 * 1024**2 * small.scan_tile_size
     )
-    assert large.memory.analyzer_device_workspace_bytes == 500 * 1024**2
+    assert large.memory.analyzer_device_workspace_bytes == 400 * 1024**2
+    assert small.budget is not None and large.budget is not None
+    for plan in (small, large):
+        retained = {
+            entry.item: entry
+            for entry in plan.budget.stage("chunk_analysis").entries
+        }["products.tile_retained"]
+        assert retained.device_bytes == 10 * 1024**2 * 10
     assert small.memory.estimated_device_peak_bytes < (
         large.memory.estimated_device_peak_bytes
     )
@@ -444,25 +453,63 @@ def test_production_reducer_retained_host_state_limits_scan_tile(name):
         time_streaming="off",
     )
 
+    estimate = analyser.workspace(
+        AnalyserWorkspaceRequest(
+            trajectory_bytes=1,
+            n_traj=64,
+            total_n_traj=n_traj,
+            saved_samples=11,
+            n_record_modes=FakeModel.n_modes,
+            real_itemsize=8,
+            backend_name="cupy",
+        )
+    )
+    product = estimate.product_host_bytes or estimate.retained_host_bytes
+    finalize = estimate.finalize_host_bytes
+    mib = 1024**2
+    scan = 8
+    # A budget that fits the persistent products of every scan point and the
+    # final merge (inputs + concatenated output) plus one finalize workspace.
+    limit_mib = int((2 * scan * product + finalize) / mib) + 512
     plan = build_execution_plan(
         config=config,
-        grid=_grid(8),
+        grid=_grid(scan),
         model=FakeModel(),
         backend=FakeBackend(),
         integrator=FakeIntegrator(),
         analysers={name: analyser},
         resources=SimpleNamespace(
             gpu_memory_fraction=0.75,
-            memory_limit_mib=512,
+            memory_limit_mib=limit_mib,
         ),
-        device_memory=(4 * 1024**3, 4 * 1024**3),
+        device_memory=(8 * 1024**3, 8 * 1024**3),
         product_graph=_trajectory_graph(name),
     )
 
     assert plan.trajectory_batch_count > 1
-    assert plan.scan_tile_size < plan.scan_size
-    assert plan.memory.analyzer_host_workspace_bytes > 0
-    assert plan.memory.estimated_host_peak_bytes <= 512 * 1024**2
+    assert plan.budget is not None
+    retained = {
+        entry.item: entry
+        for entry in plan.budget.stage("chunk_analysis").entries
+    }["products.tile_retained"]
+    assert retained.host_bytes == scan * product
+    assert plan.memory.estimated_host_peak_bytes <= limit_mib * mib
+    # A budget below the merge products of the scan is refused up front.
+    with pytest.raises(SDEMemoryPlanningError, match="working-set budget"):
+        build_execution_plan(
+            config=config,
+            grid=_grid(scan),
+            model=FakeModel(),
+            backend=FakeBackend(),
+            integrator=FakeIntegrator(),
+            analysers={name: analyser},
+            resources=SimpleNamespace(
+                gpu_memory_fraction=0.75,
+                memory_limit_mib=max(1, int((scan * product) / (4 * mib))),
+            ),
+            device_memory=(8 * 1024**3, 8 * 1024**3),
+            product_graph=_trajectory_graph(name),
+        )
 
 
 @pytest.mark.parametrize(
@@ -484,16 +531,8 @@ def test_finalize_peak_has_exact_single_tile_host_budget_boundary(name):
         )
     )
     declared_host_peak = estimate.host_bytes + estimate.retained_host_bytes
+    assert declared_host_peak > 0
     mib = 1024**2
-
-    def fits_one_point(limit_mib):
-        budget = limit_mib * mib
-        reserve = max(mib, min(256 * mib, budget // 16))
-        return reserve + declared_host_peak <= budget
-
-    high_limit = next(limit for limit in range(1, 4097) if fits_one_point(limit))
-    low_limit = high_limit - 1
-    assert not fits_one_point(low_limit)
     config = EngineConfig(
         t0=0.0,
         t1=0.1,
@@ -516,24 +555,38 @@ def test_finalize_peak_has_exact_single_tile_host_budget_boundary(name):
         product_graph=_trajectory_graph(name),
     )
 
+    def builds(limit_mib):
+        try:
+            return build_execution_plan(
+                **common,
+                resources=SimpleNamespace(
+                    gpu_memory_fraction=0.75,
+                    memory_limit_mib=limit_mib,
+                ),
+            )
+        except SDEMemoryPlanningError:
+            return None
+
+    low, high = 1, 8192
+    while low < high:
+        middle = (low + high) // 2
+        if builds(middle) is not None:
+            high = middle
+        else:
+            low = middle + 1
+    high_limit = low
+    plan = builds(high_limit)
+    assert plan is not None
+    assert plan.tile_count == 1
+    assert plan.memory.estimated_host_peak_bytes <= high_limit * mib
     with pytest.raises(SDEMemoryPlanningError, match="working-set budget"):
         build_execution_plan(
             **common,
             resources=SimpleNamespace(
                 gpu_memory_fraction=0.75,
-                memory_limit_mib=low_limit,
+                memory_limit_mib=high_limit - 1,
             ),
         )
-
-    plan = build_execution_plan(
-        **common,
-        resources=SimpleNamespace(
-            gpu_memory_fraction=0.75,
-            memory_limit_mib=high_limit,
-        ),
-    )
-    assert plan.scan_tile_size == 1
-    assert plan.memory.estimated_host_peak_bytes <= high_limit * mib
 
 
 @pytest.mark.parametrize(
@@ -582,11 +635,27 @@ def test_single_batch_plan_counts_production_retained_memory(name):
     )
 
     assert plan.trajectory_batch_count == 1
-    assert plan.memory.analyzer_host_workspace_bytes >= (
-        estimate.host_bytes + estimate.retained_host_bytes
+    assert plan.budget is not None
+    product = estimate.product_host_bytes or estimate.retained_host_bytes
+    leftover = max(
+        0,
+        estimate.retained_host_bytes
+        - estimate.product_host_bytes
+        - estimate.finalize_host_bytes,
     )
+    assert plan.memory.analyzer_host_workspace_bytes >= estimate.host_bytes + leftover
     assert plan.memory.analyzer_device_workspace_bytes >= (
         estimate.device_bytes + estimate.retained_device_bytes
+    )
+    chunk_entries = {
+        entry.item: entry for entry in plan.budget.stage("chunk_analysis").entries
+    }
+    batch_entries = {
+        entry.item: entry for entry in plan.budget.stage("batch_finalize").entries
+    }
+    assert chunk_entries["products.tile_retained"].host_bytes >= product
+    assert batch_entries["products.finalize_workspace"].host_bytes >= (
+        estimate.finalize_host_bytes
     )
 
 

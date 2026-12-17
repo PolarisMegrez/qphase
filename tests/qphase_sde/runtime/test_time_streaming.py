@@ -867,22 +867,27 @@ def test_consumer_identities_are_absolute_not_tile_local():
         ([2], None, [2]),
         ([2, 0], [0, 2], [0, 2]),
         ([2, 1], [1], [1]),
+        # The original audit case: analysis mode 2, published mode 1 - the
+        # output selection is not a subset of the analysis selection at all.
+        ([2], [1], [1]),
     ],
 )
+@pytest.mark.parametrize("output_stride", [2, 3])
 @pytest.mark.parametrize("t0", [0.0, 0.05])
 def test_initial_state_and_columns_follow_physical_modes(
-    record_modes, output_modes, expected_modes, t0
+    record_modes, output_modes, expected_modes, output_stride, t0
 ):
-    """A recorded-mode subset maps physical modes, never record columns.
+    """Analysis and output selections are independent physical-mode mappings.
 
-    With a warm-up the first published sample is the state reached at ``t0``,
-    so the initial condition of the output record is still selected by
-    physical mode, never by record column.
+    The integrator saves the union of the modes both need; the analysis record
+    keeps only the recorded modes and the published product only the output
+    modes. With a warm-up the first published sample is the state reached at
+    ``t0``, so both records are anchored by *physical* mode, never by a record
+    column. ``output_stride=2`` shares the analysis grid; ``3`` is independent.
     """
     dt = 0.01
     steps = 17
     analysis_stride = 2
-    output_stride = 3
     ic = [[0.0 + 0.0j, 5.0 + 1.0j, 2.0 - 3.0j]]
     bundle = _run(
         streaming="off",
@@ -988,6 +993,141 @@ def test_adaptive_stepping_refuses_a_non_derivable_output_grid():
     # The refusal happened before the run could allocate a record or draw noise.
     assert backend.allocations == 0
     assert calls == {"step": 0, "spawn": 0}
+
+
+def test_direct_run_sde_cannot_bypass_the_adaptive_output_grid_check():
+    """A2: Engine.run_sde refuses exactly what the planner refuses, early.
+
+    The shared applicability check runs in the direct execution entry too, so
+    a direct caller cannot allocate a record or draw a random number for an
+    adaptive run whose published grid is not derivable from the analysis
+    record (neither an independent stride nor an independent mode selection).
+    """
+    from qphase_sde.integrator.srk import GenericSRK, GenericSRKConfig
+
+    calls = {"step": 0, "spawn": 0, "rng": 0}
+
+    class _SpyBackend(NumpyBackend):
+        def __init__(self):
+            super().__init__()
+            self.allocations = 0
+
+        def empty(self, shape, dtype=None):
+            self.allocations += 1
+            return super().empty(shape, dtype)
+
+        def zeros(self, shape, dtype=None):
+            self.allocations += 1
+            return super().zeros(shape, dtype)
+
+        def rng(self, seed=None):
+            calls["rng"] += 1
+            return super().rng(seed)
+
+        def spawn_rngs(self, master_seed, n):
+            calls["spawn"] += 1
+            return super().spawn_rngs(master_seed, n)
+
+    class _SpySRK(GenericSRK):
+        def step(self, *args, **kwargs):
+            calls["step"] += 1
+            return super().step(*args, **kwargs)
+
+        def step_adaptive(self, *args, **kwargs):
+            calls["step"] += 1
+            return super().step_adaptive(*args, **kwargs)
+
+    timeout = {"t0": 0.0, "observation_start": 0.0, "dt": 0.01, "steps": 40}
+    for config, kwargs in (
+        (
+            EngineConfig(
+                t0=0.0,
+                t1=0.4,
+                dt=0.01,
+                n_traj=4,
+                seed=17,
+                ic=[[1.0 + 0.0j, 0.0 + 0.0j]],
+                rng_group_size=4,
+                trajectory_output={"stride": 1},
+                analysis_stride=4,
+                adaptive=True,
+                time_streaming="off",
+            ),
+            {"return_stride": 4, "output_stride": 1, "published_out": {}},
+        ),
+        (
+            EngineConfig(
+                t0=0.0,
+                t1=0.4,
+                dt=0.01,
+                n_traj=4,
+                seed=17,
+                ic=[[1.0 + 0.0j, 0.0 + 0.0j]],
+                rng_group_size=4,
+                record_modes=[0],
+                trajectory_output={"stride": 4, "modes": [1]},
+                analysis_stride=4,
+                adaptive=True,
+                time_streaming="off",
+            ),
+            {"return_stride": 4, "output_stride": 4, "published_out": {}},
+        ),
+    ):
+        backend = _SpyBackend()
+        engine = Engine(
+            config=config,
+            plugins={
+                "backend": backend,
+                "integrator": _SpySRK(GenericSRKConfig(method="heun")),
+                "model": _OscillatorModel(),
+            },
+        )
+        with pytest.raises(SDEMemoryPlanningError, match="adaptive stepping"):
+            engine.run_sde(
+                model=_OscillatorModel(),
+                ic=[[1.0 + 0.0j, 0.0 + 0.0j]],
+                time=timeout,
+                n_traj=4,
+                seed=17,
+                **kwargs,
+            )
+        assert backend.allocations == 0
+        assert calls == {"step": 0, "spawn": 0, "rng": 0}
+
+
+def test_an_early_stop_publishes_only_the_real_output_prefix():
+    """A2: the published record stops at its last really written sample."""
+    dt = 0.01
+    steps = 40
+    observer = FirstPassageObserver(
+        rule="state_norm",
+        threshold=0.35,
+        direction="above",
+        check_interval_steps=3,
+        action="stop_batch",
+    )
+    bundle = _run(
+        streaming="off",
+        analysis_stride=4,
+        trajectory_output={"stride": 1},
+        model=_deterministic_model(),
+        integrator=_CountingEuler(chunk_steps=5),
+        observer=observer,
+        t0=0.0,
+        t1=steps * dt,
+        dt=dt,
+        n_traj=2,
+        ic=[[0.0 + 0.0j, 0.0 + 0.0j]],
+    )
+    alpha = _alpha(bundle)
+    stop = bundle.metadata["observer_payloads"]["first_passage"]
+    effective_steps = int(np.asarray(stop["first_hit_step"]).reshape(-1)[0])
+    assert effective_steps < steps
+    # Published prefix: x[0] .. x[effective_steps], every value the real state.
+    assert alpha.shape[2] == effective_steps + 1
+    np.testing.assert_allclose(
+        alpha[0, 0, :, 0], np.arange(effective_steps + 1) * dt, rtol=1e-12
+    )
 
 
 def test_streamed_plan_keeps_the_original_scan_descriptor():
@@ -1128,6 +1268,120 @@ def test_state_norm_guard_fires_inside_a_fixed_step_chunk():
         )
 
 
+class _FusedEuler(EulerMaruyama):
+    """Euler-Maruyama exposed as a fused chunk kernel for norm-guard tests."""
+
+    def __init__(self, chunk_steps: int):
+        super().__init__()
+        self.config = SimpleNamespace(chunk_steps=int(chunk_steps))
+        self.call_steps: list[int] = []
+
+    def supports_chunk_step(self, model, backend):
+        del model, backend
+        return True
+
+    def step_chunk(
+        self,
+        y,
+        t,
+        dt,
+        model,
+        noise,
+        backend,
+        *,
+        n_steps,
+        save_offsets,
+        record_modes,
+    ):
+        self.call_steps.append(int(n_steps))
+        offsets = {int(offset): index for index, offset in enumerate(save_offsets)}
+        saved = None
+        if save_offsets:
+            saved = backend.empty(
+                (int(y.shape[0]), len(save_offsets), len(record_modes)),
+                dtype=y.dtype,
+            )
+        state = y
+        for step in range(1, int(n_steps) + 1):
+            increment = super().step(
+                state, t + (step - 1) * dt, dt, model, noise[step - 1], backend
+            )
+            state = state + increment
+            if step in offsets:
+                saved[:, offsets[step], :] = state[:, list(record_modes)]
+        return SimpleNamespace(final_state=state, saved_states=saved)
+
+
+def test_the_norm_guard_ends_a_fused_chunk_on_the_check_step():
+    """C4: chunk_steps=128 with a check every 32 catches step 32, both paths.
+
+    The model escapes to 12.8 by step 32 and returns to 0 by step 128, so a
+    fused call that covers the whole chunk sees only a converged state at its
+    end and misses the escape entirely. The next check step must therefore end
+    the chunk exactly as observer cadence does.
+    """
+
+    class _Overshoot:
+        name = "overshoot_chunk"
+        n_modes = 1
+        noise_dim = 1
+        noise_basis = "real"
+        params: dict[str, object] = {}
+
+        def drift(self, y, t, params):
+            del params
+            rate = 40.0 if t < 0.32 else (-40.0 if t < 0.64 else 0.0)
+            return np.full(y.shape, rate, dtype=y.dtype)
+
+        def diffusion(self, y, t, params):
+            del t, params
+            return np.zeros(y.shape[:-1] + (1, 1), dtype=y.dtype)
+
+    section = {"moments": {"plugin": "moment_statistics", "config": MOMENT_CONFIG}}
+    graph = _moment_graph(section)
+    for fused in (True, False):
+        integrator = (
+            _FusedEuler(chunk_steps=128)
+            if fused
+            else _CountingEuler(chunk_steps=128)
+        )
+        with pytest.raises(TrajectoryDivergenceError, match="t=0.32"):
+            _run(
+                streaming="required",
+                analysers={"moments": _moment_analyser(modes=[0])},
+                graph=graph,
+                model=_Overshoot(),
+                integrator=integrator,
+                max_state_norm=5.0,
+                state_check_interval_steps=32,
+                t1=1.28,
+                dt=0.01,
+                ic=[[0.0 + 0.0j]],
+            )
+        if fused:
+            # The fused call never spans the configured check step.
+            assert integrator.call_steps
+            assert max(integrator.call_steps) <= 32
+            assert integrator.call_steps[0] == 32
+
+    # With the guard off no extra sync boundary is introduced: the fused
+    # integrator still runs one 128-step chunk.
+    unguarded = _FusedEuler(chunk_steps=128)
+    _run(
+        streaming="required",
+        analysers={"moments": _moment_analyser(modes=[0])},
+        graph=graph,
+        model=_Overshoot(),
+        integrator=unguarded,
+        max_state_norm=None,
+        state_check_interval_steps=32,
+        t1=1.28,
+        dt=0.01,
+        ic=[[0.0 + 0.0j]],
+    )
+    assert unguarded.call_steps == [128]
+
+
 def test_analyze_job_refuses_time_streaming_required():
     """A file-input analyze job has no chunk path: required is refused."""
     section = {"moments": {"plugin": "moment_statistics", "config": MOMENT_CONFIG}}
@@ -1160,18 +1414,31 @@ def test_analyze_job_refuses_time_streaming_required():
             engine_with(policy).run(SimpleNamespace(), context=context)
 
 
-def test_undeclared_channel_count_blocks_the_streamed_plan():
-    """A consumer that resolves its channels at run time cannot be sized."""
+def test_modes_none_resolves_every_recorded_mode_from_the_input_schema():
+    """B5: a schema-dependent declaration resolves to all recorded modes.
+
+    ``moment_statistics`` with ``modes=None`` has no channel count in its
+    configuration declaration; the final declaration resolved against the
+    input schema fixes it to every recorded mode (two for this model), sizes
+    the mode-pair accumulators from that and streams instead of refusing.
+    """
     section = {"moments": {"plugin": "moment_statistics", "config": {"time_blocks": 2}}}
     graph = _moment_graph(section)
     analyser = registry.create_plugin_instance(
         "analyser", {"name": "moment_statistics", "time_blocks": 2}
     )
     assert analyser.config.modes is None
-    with pytest.raises(SDEMemoryPlanningError, match="channels it materializes"):
-        _run(streaming="required", analysers={"moments": analyser}, graph=graph)
-    plan = _run(
-        streaming="auto",
+    bundle = _run(streaming="required", analysers={"moments": analyser}, graph=graph)
+    plan = bundle.metadata["execution_plan"]
+    assert plan["time_streaming_resolved"] == "time_streamed"
+    assert not plan.get("streaming_blockers")
+    assert _payload(bundle, "moments", "occupation").shape == (2,)
+    samples = int(bundle.products["moments"].handle("n_samples").materialize())
+    assert samples == 41
+    # The final declaration and implementation both resolved to two channels
+    # and billed their per-trajectory state for the 2x2 mode-pair matrix.
+    reference = _run(
+        streaming="off",
         analysers={
             "moments": registry.create_plugin_instance(
                 "analyser", {"name": "moment_statistics", "time_blocks": 2}
@@ -1179,12 +1446,12 @@ def test_undeclared_channel_count_blocks_the_streamed_plan():
         },
         graph=graph,
     )
-    assert plan.metadata["execution_plan"]["time_streaming_resolved"] == "materialized"
-    assert any(
-        "channels it materializes" in text
-        for text in plan.metadata["execution_plan"]["streaming_blockers"]
+    np.testing.assert_allclose(
+        _payload(bundle, "moments", "occupation_product"),
+        _payload(reference, "moments", "occupation_product"),
+        rtol=1e-12,
+        atol=1e-14,
     )
-    assert int(plan.products["moments"].handle("n_traj").materialize()) == 4
 
 
 # ---------------------------------------------------------------------------
@@ -1838,3 +2105,396 @@ def test_auto_falls_back_to_the_materialized_path_with_both_sampling_grids():
     # The fallback stayed inside the configured budget it was planned against.
     budget = plan["budget"]
     assert budget["host_peak_bytes"] <= budget["host_budget_bytes"]
+
+
+class _HistoryProbeTransform(_DelayTransform):
+    """Identity transform that declares history and records its windows."""
+
+    def __init__(self, *, history_len=3, channels=2):
+        super().__init__(delay=0, channels=channels)
+        self.history_len = int(history_len)
+        self.calls: list[tuple[int, int, int, int, object, object]] = []
+        self.seen: list[np.ndarray] = []
+
+    def execution_capabilities(self):
+        return AnalyserExecutionCapabilities(
+            supports_trajectory_batching=True,
+            supports_scan_tiling=True,
+            supports_time_streaming=True,
+            time_streaming=TimeStreamingDeclaration(
+                real_channels=self.channels,
+                max_lookahead_samples=self.history_len,
+                output_modes=tuple(range(self.channels)),
+            ),
+        )
+
+    def capabilities(self):
+        from qphase_sde.contracts.streaming import TimeConsumerCapabilities
+
+        return TimeConsumerCapabilities(
+            kind="transform",
+            max_lookahead_samples=self.history_len,
+            max_history_samples=self.history_len,
+            bounded_state=True,
+            retains_history=True,
+            real_channels=self.channels,
+            output_modes=tuple(range(self.channels)),
+        )
+
+    def consume(self, chunk, state, context):
+        history = chunk.history
+        if history is None:
+            history_start = history_stop = -1
+            history_values = None
+        else:
+            history_start = int(history.sample_start)
+            history_stop = int(history.sample_stop)
+            history_values = np.array(history.samples, copy=True)
+            assert history.modes == chunk.modes
+        current = np.array(chunk.samples, copy=True)
+        self.calls.append(
+            (
+                int(chunk.sample_start),
+                int(chunk.sample_stop),
+                history_start,
+                history_stop,
+                history_values,
+                current,
+            )
+        )
+        self.seen.append(current)
+        return super().consume(chunk, state, context)
+
+
+def test_a_retaining_consumer_receives_bounded_owned_history():
+    """B2: only the declared tail (L history + last state) is copied and billed."""
+    history_len = 3
+    discovery.discover_plugins()
+    graph = _transform_graph()
+    transform = _HistoryProbeTransform(history_len=history_len, channels=2)
+    streamed = _run(
+        streaming="required",
+        analysers={
+            "filter": transform,
+            "moments": _moment_analyser(modes=[0, 1], time_blocks=2),
+        },
+        graph=graph,
+        integrator=_CountingEuler(chunk_steps=5),
+    )
+    plan = streamed.metadata["execution_plan"]
+    assert plan["time_streaming_resolved"] == "time_streamed"
+    # Every chunk but the first arrives with a contiguous owned history window
+    # holding exactly the preceding tail: values, range and length match.
+    assert len(transform.calls) == 9  # initial state + 8 chunks of 5 steps
+    delivered = np.zeros((transform.calls[0][5].shape[0], 0, 2), dtype=complex)
+    capacity = history_len + 1
+    seen_lengths: list[int] = []
+    for start, stop, h_start, h_stop, h_values, current in transform.calls:
+        if delivered.shape[1] == 0:
+            assert h_values is None
+        else:
+            expected_n = min(capacity, delivered.shape[1])
+            assert h_stop == start
+            assert h_start == start - expected_n
+            seen_lengths.append(expected_n)
+            np.testing.assert_array_equal(
+                h_values, delivered[:, -expected_n:, :]
+            )
+        delivered = np.concatenate([delivered, current], axis=1)
+    assert seen_lengths and max(seen_lengths) == capacity
+    # Chunks carry 5 samples while the owned history holds only L + 1 = 4:
+    # the runtime copies the declared tail, never the whole input block.
+    assert max(stop - start for start, stop, *_ in transform.calls) == 5
+    assert capacity == history_len + 1 == 4
+
+    # The plan bills exactly B * (L + 1) * D bytes per point of owned history,
+    # the same size as the runtime buffer, not the whole input block.
+    n_traj = 4
+    budget = plan["budget"]
+    entries = {
+        entry["item"]: entry
+        for stage in budget["stages"]
+        for entry in stage["entries"]
+    }
+    tail = entries["input_history.tail_protection"]
+    lookahead = entries["input_history.lookahead_history"]
+    channel_bytes = 16
+    assert tail["host_bytes"] + tail["device_bytes"] == (
+        n_traj * 1 * 2 * channel_bytes
+    )
+    assert lookahead["host_bytes"] + lookahead["device_bytes"] == (
+        n_traj * history_len * 2 * channel_bytes
+    )
+    assert (
+        tail["host_bytes"]
+        + tail["device_bytes"]
+        + lookahead["host_bytes"]
+        + lookahead["device_bytes"]
+        == n_traj * capacity * 2 * channel_bytes
+    )
+
+
+class _RealChannelsLagTransform(_DelayTransform):
+    """Test-only transform: 3 complex modes -> 12 real channels, lag-1 anchors.
+
+    Every anchor ``j`` is a function of the pair ``(x_j, x_{j+1})`` of complex
+    mode amplitudes (four real channels per mode), so ``S`` input samples yield
+    ``S - 1`` valid anchors. It changes channel count (3 -> 12), dtype
+    (complex -> real float64) and effective sample count (41 -> 40), and
+    declares its output channel labels and units so the planner can propagate
+    them to both successors.
+    """
+
+    def __init__(self, channels_in=3):
+        super().__init__(delay=0, channels=channels_in)
+        self.channels_in = int(channels_in)
+        self.channels = 4 * self.channels_in
+        self.output_modes = tuple(range(self.channels))
+        names: list[str] = []
+        for mode in range(self.channels_in):
+            names.extend(
+                (
+                    f"n2_{mode}",
+                    f"n2_next_{mode}",
+                    f"re_pair_{mode}",
+                    f"im_pair_{mode}",
+                )
+            )
+        self.channel_names = tuple(names)
+        self.units = tuple("dimensionless" for _ in range(self.channels))
+        self.calls_in = 0
+        self.calls_out = 0
+
+    def execution_capabilities(self):
+        return AnalyserExecutionCapabilities(
+            supports_trajectory_batching=True,
+            supports_scan_tiling=True,
+            supports_time_streaming=True,
+            time_streaming=TimeStreamingDeclaration(
+                real_channels=self.channels,
+                max_lookahead_samples=1,
+                anchor_lag_samples=1,
+                output_dtype="float64",
+                output_modes=self.output_modes,
+                channel_names=self.channel_names,
+                units=self.units,
+            ),
+        )
+
+    def capabilities(self):
+        from qphase_sde.contracts.streaming import TimeConsumerCapabilities
+
+        return TimeConsumerCapabilities(
+            kind="transform",
+            bounded_state=True,
+            max_lookahead_samples=1,
+            max_history_samples=1,
+            real_channels=self.channels,
+            anchor_lag_samples=1,
+            output_dtype="float64",
+            output_modes=self.output_modes,
+            channel_names=self.channel_names,
+            units=self.units,
+        )
+
+    def prepare(self, schema, plan, backend):
+        del plan, backend
+        return SimpleNamespace(
+            pending=None,
+            anchor_stop=0,
+            input_modes=tuple(schema.modes),
+        )
+
+    def consume(self, chunk, state, context):
+        del context
+        self.consume_calls += 1
+        self.calls_in += chunk.n_new
+        samples = np.asarray(chunk.samples)
+        if chunk.n_new <= 0:
+            return None
+        if state.pending is not None:
+            sequence = np.concatenate([state.pending, samples], axis=1)
+            sequence_start = int(chunk.sample_start) - state.pending.shape[1]
+        else:
+            sequence = samples
+            sequence_start = int(chunk.sample_start)
+        state.pending = np.array(samples[:, -1:, :], copy=True)
+        n_anchors = int(sequence.shape[1]) - 1
+        if n_anchors <= 0:
+            return None
+        first = sequence[:, :-1, :]
+        second = sequence[:, 1:, :]
+        columns = []
+        for mode in range(sequence.shape[2]):
+            a = first[:, :, mode]
+            b = second[:, :, mode]
+            columns.extend(
+                (
+                    np.abs(a) ** 2,
+                    np.abs(b) ** 2,
+                    np.real(a * np.conj(b)),
+                    np.imag(a * np.conj(b)),
+                )
+            )
+        values = np.stack(columns, axis=-1).astype(np.float64)
+        start = int(sequence_start)
+        stop = start + n_anchors
+        state.anchor_stop = stop
+        self.calls_out += n_anchors
+        return TimeChunk(
+            samples=values,
+            modes=self.output_modes,
+            sample_start=start,
+            sample_stop=stop,
+            t0=float(chunk.t0) - (int(chunk.sample_start) - start) * float(chunk.dt),
+            dt=float(chunk.dt),
+            valid_length=n_anchors,
+            end=chunk.end,
+            sequence=chunk.sequence,
+            point_index=chunk.point_index,
+            trajectory_start=chunk.trajectory_start,
+            step_range=chunk.step_range,
+            channel_names=self.channel_names,
+            units=self.units,
+        )
+
+    def finalize(self, state, end):
+        del state, end
+        return None
+
+
+def test_a_transform_may_change_channels_dtype_and_effective_samples():
+    """B5: channels, dtype and sample count propagate through a transform.
+
+    Raw trajectory record: 41 samples; direct statistics see 41 samples. The
+    shared lag-1 transform maps the 3 complex modes to 12 real channels and
+    emits 40 anchors; both downstream statistics consume 12 channels and 40
+    anchors, and the shared transform runs once per delivered chunk.
+    """
+    discovery.discover_plugins()
+    graph = _transform_graph(downstream=("low", "high"))
+    transform = _RealChannelsLagTransform(channels_in=3)
+
+    def wildcard_moment():
+        # No ``modes`` key at all: the analyser resolves its channels from the
+        # input schema (all 12 channels the transform emits).
+        return registry.create_plugin_instance(
+            "analyser",
+            {
+                "name": "moment_statistics",
+                "time_blocks": 2,
+                "min_block_samples": 2,
+            },
+        )
+
+    streamed = _run(
+        streaming="required",
+        analysers={
+            "filter": transform,
+            "low": wildcard_moment(),
+            "high": wildcard_moment(),
+        },
+        graph=graph,
+        model=_three_mode_growth_model(),
+        integrator=_CountingEuler(chunk_steps=7),
+        t1=0.4,
+        dt=0.01,
+        n_traj=2,
+        ic=[[0.5 + 0.2j, 1.0 - 0.3j, -0.7 + 0.4j]],
+    )
+    plan = streamed.metadata["execution_plan"]
+    assert plan["time_streaming_resolved"] == "time_streamed"
+    node_plans = {node["analyser"]: node for node in plan["node_plans"]}
+    filter_plan = node_plans["filter"]
+    assert filter_plan["phase"] == "chunk"
+    assert filter_plan["input_channels"] == 3
+    assert filter_plan["output_channels"] == 12
+    assert filter_plan["planned_samples"] == 41
+    assert filter_plan["output_samples"] == 40
+    assert filter_plan["output_dtype"] == "float64"
+    assert tuple(filter_plan["channel_names"]) == transform.channel_names
+    assert tuple(filter_plan["units"]) == transform.units
+    for label in ("low", "high"):
+        node = node_plans[label]
+        assert node["phase"] == "time_reduction"
+        assert node["input_channels"] == 12
+        assert node["real_channels"] == 12
+        assert node["planned_samples"] == 40
+        assert node["input_dtype"] == "float64"
+
+    # One shared transform call per delivered chunk, not one per successor.
+    delivered_chunks = int(plan["time_plan"]["time_chunk_count"]) + 1
+    assert transform.consume_calls == delivered_chunks == 7
+    assert transform.calls_in == 41
+    assert transform.calls_out == 40
+
+    statistics = {}
+    for label in ("low", "high"):
+        assert int(streamed.products[label].handle("n_samples").materialize()) == 40
+        occupation = _payload(streamed, label, "occupation")
+        assert occupation.shape == (12,)
+        assert np.isfinite(occupation).all()
+        statistics[label] = occupation
+    np.testing.assert_allclose(statistics["low"], statistics["high"], rtol=0, atol=0)
+
+    # Direct statistics on the untouched 41-sample record still see 41 samples.
+    direct = _run(
+        streaming="required",
+        analysers={
+            "low": _moment_analyser(modes=[0, 1, 2], time_blocks=2),
+            "high": _moment_analyser(modes=[0, 1, 2], time_blocks=2),
+        },
+        graph=_moment_graph_two(
+            {
+                "low": {"plugin": "moment_statistics", "config": {"modes": [0, 1, 2], "time_blocks": 2, "min_block_samples": 2}},
+                "high": {"plugin": "moment_statistics", "config": {"modes": [0, 1, 2], "time_blocks": 2, "min_block_samples": 2}},
+            }
+        ),
+        model=_three_mode_growth_model(),
+        integrator=_CountingEuler(chunk_steps=7),
+        t1=0.4,
+        dt=0.01,
+ 
+        n_traj=2,
+        ic=[[0.5 + 0.2j, 1.0 - 0.3j, -0.7 + 0.4j]],
+    )
+    assert int(direct.products["low"].handle("n_samples").materialize()) == 41
+    assert _payload(direct, "low", "occupation").shape == (3,)
+
+
+def test_streamed_initial_state_is_selected_by_physical_mode():
+    """A3: a recorded-mode subset maps the physical state, streaming included."""
+    discovery.discover_plugins()
+    section = {
+        "moments": {
+            "plugin": "moment_statistics",
+            "config": {"modes": [2], "time_blocks": 2, "min_block_samples": 2},
+        }
+    }
+    graph = _moment_graph(section)
+    dt = 0.01
+    steps = 40
+    ic = [[0.0 + 0.0j, 0.0 + 0.0j, 5.0 + 0.0j]]
+    bundle = _run(
+        streaming="required",
+        analysers={"moments": _moment_analyser(modes=[2], time_blocks=2)},
+        graph=graph,
+        model=_three_mode_growth_model(),
+        integrator=_CountingEuler(chunk_steps=7),
+        record_modes=[2],
+        t0=0.0,
+        t1=steps * dt,
+        dt=dt,
+        n_traj=2,
+        ic=ic,
+        rng_group_size=2,
+    )
+    assert (
+        bundle.metadata["execution_plan"]["time_streaming_resolved"]
+        == "time_streamed"
+    )
+    occupation = _payload(bundle, "moments", "occupation")
+    assert occupation.shape == (1,)
+    samples = np.arange(steps + 1) * dt
+    expected = float(np.mean((5.0 + samples) ** 2))
+    np.testing.assert_allclose(occupation[0], expected, rtol=1e-12, atol=1e-12)

@@ -19,7 +19,14 @@ from qphase.data import DataKind
 from qphase_sde.contracts.streaming import observer_streaming_declarations
 
 from ..contracts.quantities import SDEQuantity
-from .budget import MemoryEntry, build_memory_budget, chunk_working_entries
+from .budget import (
+    INTEGRATION,
+    RNG,
+    STATISTICS,
+    MemoryEntry,
+    build_memory_budget,
+    chunk_working_entries,
+)
 from .memory import (
     _MIB,
     _analyzer_capabilities,
@@ -31,7 +38,6 @@ from .memory import (
     _minimum_working_set_message,
     _real_dtype,
     _reserve_bytes,
-    _tile_capacity,
     _validate_analyser_sampling,
     analyser_workspace,
 )
@@ -42,6 +48,7 @@ from .plans import (
     SDEMemoryEstimate,
     SDEMemoryPlanningError,
     _AnalyserWorkspace,
+    require_derivable_output_grid,
     resolve_time_grid,
 )
 from .streaming import (
@@ -53,7 +60,12 @@ from .streaming import (
     typed_time_scope,
 )
 from .streaming import resolve_time_plan as _resolve_time_plan
-from .time_grid import SamplingSchedule, mode_columns, recorded_modes
+from .time_grid import (
+    SamplingSchedule,
+    mode_union,
+    recorded_modes,
+    requested_modes,
+)
 
 #: Default persistence provider whose incremental-write capability the planner
 #: checks before promising a streamed product.
@@ -144,17 +156,33 @@ def build_execution_plan(
 
     analysis_stride = int(config.analysis_stride)
     record_modes = config.record_modes
-    stored_modes = recorded_modes(record_modes, int(model.n_modes))
-    n_record_modes = len(stored_modes)
+    analysis_modes = recorded_modes(record_modes, int(model.n_modes))
+    n_record_modes = len(analysis_modes)
     output = config.trajectory_output
     trajectory_stride = None if output is None else int(output.stride)
     trajectory_samples = (
         None if trajectory_stride is None else time_grid.sample_count(trajectory_stride)
     )
-    if output is not None:
-        # Column selection is configuration validation: a published trajectory
-        # selects physical channels out of the recorded buffer.
-        mode_columns(stored_modes, output.modes)
+    if output is None:
+        output_modes: tuple[int, ...] = ()
+    elif output.modes is None:
+        output_modes = analysis_modes
+    else:
+        output_modes = requested_modes(
+            output.modes, int(model.n_modes), label="trajectory_output.modes"
+        )
+    n_output_modes = len(output_modes)
+    # One integrator call returns the union of the modes analysis and the
+    # published trajectory need; each consumer maps its own columns out of it.
+    saved_modes = mode_union(analysis_modes, output_modes)
+    n_saved_modes = len(saved_modes)
+    output_derivable = bool(
+        output is not None
+        and trajectory_stride is not None
+        and trajectory_stride % analysis_stride == 0
+        and set(output_modes) <= set(analysis_modes)
+    )
+    separate_output_record = bool(output is not None and not output_derivable)
     saved_samples = time_grid.sample_count(analysis_stride)
     streaming_requested = str(getattr(config, "time_streaming", "auto"))
     if streaming_requested not in {"off", "auto", "required"}:
@@ -196,24 +224,13 @@ def build_execution_plan(
         and supports_adaptive()
     )
 
-    if (
-        adaptive_active
-        and output is not None
-        and trajectory_stride is not None
-        and trajectory_stride % analysis_stride
-    ):
-        # Under adaptive stepping the saved samples are interpolated onto the
-        # analysis sample times; an output grid that the analysis record cannot
-        # be resampled onto would need its own interpolated record, which this
-        # build does not produce. Refuse before anything is allocated or drawn.
-        raise SDEMemoryPlanningError(
-            f"adaptive stepping interpolates the recorded samples onto the "
-            f"analysis grid (stride {analysis_stride}); trajectory_output.stride="
-            f"{trajectory_stride} is not a multiple of it, so the published "
-            "trajectory cannot be derived from the record. Set "
-            "trajectory_output.stride to a multiple of analysis_stride, align "
-            "the two grids, or disable adaptive stepping."
-        )
+    require_derivable_output_grid(
+        adaptive=adaptive_active,
+        analysis_stride=analysis_stride,
+        output_stride=trajectory_stride,
+        analysis_modes=analysis_modes,
+        output_modes=output_modes,
+    )
 
     backend_name = _backend_name(backend)
     # What one live generator handle costs is the backend's own declaration:
@@ -241,6 +258,11 @@ def build_execution_plan(
             observers_present=bool(observers),
             observers=observers,
             job=job,
+            record_modes=analysis_modes,
+            record_dtype="complex64" if real_dtype == "float32" else "complex128",
+            n_traj=int(config.n_traj),
+            sample_t0=float(config.t0),
+            planned_samples=int(saved_samples),
         )
         if product_graph is not None
         else None
@@ -272,7 +294,6 @@ def build_execution_plan(
     # The per-trajectory record buffer holds one chunk when the run is
     # time-streamed and the whole record on the materialized reference path.
     record_samples = time_plan.record_samples
-    history_samples = time_plan.max_lag_samples
 
     trajectory_per_point = _checked_product(
         n_traj,
@@ -306,15 +327,16 @@ def build_execution_plan(
         not streamed
         and trajectory_stride is not None
         and trajectory_samples is not None
-        and trajectory_stride % analysis_stride
+        and separate_output_record
     ):
-        # The published trajectory samples a grid the analysis record cannot be
-        # resampled onto, so one integrator call fills a second record of its
-        # own. Both records are alive at once.
+        # The published trajectory either samples a grid the analysis record
+        # cannot be resampled onto or names modes outside the analysis
+        # selection, so one integrator call fills a second record of its own
+        # with its own column count. Both records are alive at once.
         materialized_per_point += _checked_product(
             n_traj,
             int(trajectory_samples),
-            n_record_modes,
+            n_output_modes,
             complex_itemsize,
             label="published trajectory record",
         )
@@ -389,13 +411,25 @@ def build_execution_plan(
             record_samples=record_samples,
             n_record_modes=n_record_modes,
             n_model_modes=int(model.n_modes),
+            n_saved_modes=n_saved_modes,
+            n_output_modes=n_output_modes,
+            saved_call_samples=(
+                int(time_plan.max_chunk_samples)
+                + (
+                    0
+                    if output_derivable
+                    else int(time_plan.max_chunk_output_samples or 0)
+                )
+                if separate_output_record
+                else 0
+            ),
             published_samples=(
                 int(trajectory_samples)
                 if (
                     not streamed
                     and trajectory_stride is not None
                     and trajectory_samples is not None
-                    and trajectory_stride % analysis_stride
+                    and separate_output_record
                 )
                 else 0
             ),
@@ -404,7 +438,24 @@ def build_execution_plan(
             real_itemsize=real_itemsize,
             group_size=logical_rng_group,
             streamed=streamed,
-            history_samples=history_samples if streamed else 0,
+            history_tail_bytes=(
+                batch_size
+                * scope.history_tail_channels_per_point
+                * complex_itemsize
+                if streamed and scope is not None
+                else 0
+            ),
+            history_lookahead_bytes=(
+                batch_size
+                * max(
+                    0,
+                    scope.history_channel_rows_per_point
+                    - scope.history_tail_channels_per_point,
+                )
+                * complex_itemsize
+                if streamed and scope is not None
+                else 0
+            ),
             chunk_real_channels=(
                 0 if scope is None or not streamed else scope.chunk_real_channels
             ),
@@ -569,36 +620,175 @@ def build_execution_plan(
     trajectory_batch_count = math.ceil(n_traj / trajectory_batch)
 
     batch_workspace = workspace_for(trajectory_batch)
-    retained_device_per_point = batch_workspace.retained_device_bytes
-    retained_host_per_point = batch_workspace.retained_host_bytes
+    product_device_per_point = batch_workspace.product_device_bytes
+    product_host_per_point = batch_workspace.product_host_bytes
+    finalize_device_per_point = batch_workspace.finalize_device_bytes
+    finalize_host_per_point = batch_workspace.finalize_host_bytes
     working_device_per_point, working_host_per_point = working_for(trajectory_batch)
-    analyzer_device_per_point = batch_workspace.device_bytes + retained_device_per_point
-    analyzer_host_per_point = batch_workspace.host_bytes + retained_host_per_point
-    device_per_point = analyzer_device_per_point + working_device_per_point
-    host_per_point = analyzer_host_per_point + working_host_per_point
+    # The analyser workspace of one tile point is transient; the persistent
+    # product it leaves behind is accounted per scan point separately.
+    analyzer_device_per_point = batch_workspace.device_bytes
+    analyzer_host_per_point = batch_workspace.host_bytes
+    entries_now = working_entries(trajectory_batch)
+    advance_working_device = sum(
+        entry.device_bytes
+        for entry in entries_now
+        if entry.source in {INTEGRATION, RNG}
+    )
+    advance_working_host = sum(
+        entry.host_bytes for entry in entries_now if entry.source in {INTEGRATION, RNG}
+    )
+    stats_working_device = sum(
+        entry.device_bytes for entry in entries_now if entry.source == STATISTICS
+    )
+    stats_working_host = sum(
+        entry.host_bytes for entry in entries_now if entry.source == STATISTICS
+    )
+    retained_host_trajectory = (
+        materialized_per_point * scan_size
+        if backend_name == "cupy" and should_keep and not streamed
+        else 0
+    )
     can_tile = trajectory_batch_count > 1 or (analysis_enabled and not should_keep)
+    scan_products_device = product_device_per_point * scan_size
+    scan_products_host = product_host_per_point * scan_size
 
-    device_capacity = _tile_capacity(device_budget, device_reserve, device_per_point)
-    host_capacity = _tile_capacity(host_budget, host_reserve, host_per_point)
-    capacity = min(scan_size, device_capacity, host_capacity)
-    if capacity < 1:
-        device_required, host_required = one_point_peaks(trajectory_batch)
-        if device_budget is not None and device_required > device_budget:
-            raise SDEMemoryPlanningError(
-                _minimum_working_set_message(
-                    device_budget, device_required, backend_name
-                )
-            )
+    def stage_peaks(
+        tile: int,
+        deferred_device: int,
+        deferred_host: int,
+    ) -> dict[str, tuple[int, int]]:
+        """Device/host bytes of every budget stage at one tile size.
+
+        The stages mirror :func:`build_memory_budget` exactly: the persistent
+        per-point products of *every* scan point are alive next to the current
+        tile, the final merge holds the tile inputs and the concatenated
+        output, and the finalize/jackknife workspace is one batch/point — never
+        multiplied by the whole scan.
+        """
+        common_device = device_reserve + deferred_device
+        common_host = host_reserve + deferred_host + retained_host_trajectory
+        return {
+            "advance": (
+                device_reserve
+                + advance_working_device * tile
+                + scan_products_device,
+                host_reserve + advance_working_host * tile + scan_products_host,
+            ),
+            "chunk_analysis": (
+                common_device
+                + (working_device_per_point + analyzer_device_per_point) * tile
+                + scan_products_device,
+                common_host
+                + (working_host_per_point + analyzer_host_per_point) * tile
+                + scan_products_host,
+            ),
+            "batch_finalize": (
+                common_device
+                + (stats_working_device + analyzer_device_per_point) * tile
+                + scan_products_device
+                + finalize_device_per_point,
+                common_host
+                + (stats_working_host + analyzer_host_per_point) * tile
+                + scan_products_host
+                + finalize_host_per_point,
+            ),
+            "scan_finalize": (
+                common_device
+                + 2 * scan_products_device
+                + finalize_device_per_point,
+                common_host + 2 * scan_products_host + finalize_host_per_point,
+            ),
+        }
+
+    stage_coefficients = {
+        "advance": (advance_working_device, advance_working_host),
+        "chunk_analysis": (
+            working_device_per_point + analyzer_device_per_point,
+            working_host_per_point + analyzer_host_per_point,
+        ),
+        "batch_finalize": (
+            stats_working_device + analyzer_device_per_point,
+            stats_working_host + analyzer_host_per_point,
+        ),
+        "scan_finalize": (0, 0),
+    }
+
+    def stage_capacity(
+        budget: int | None,
+        location: int,
+        deferred_device: int,
+        deferred_host: int,
+    ) -> int:
+        """Largest tile size at which every stage fits one budget."""
+        if budget is None:
+            return (1 << 63) - 1
+        fixed = stage_peaks(0, deferred_device, deferred_host)
+        limit = scan_size
+        for name, (device_fixed, host_fixed) in fixed.items():
+            base = device_fixed if location == 0 else host_fixed
+            coefficient = stage_coefficients[name][location]
+            if base > budget:
+                return 0
+            if coefficient > 0:
+                limit = min(limit, (budget - base) // coefficient)
+        return max(0, limit)
+
+    def capacity_now(deferred_device: int, deferred_host: int) -> int:
+        return min(
+            scan_size,
+            stage_capacity(device_budget, 0, deferred_device, deferred_host),
+            stage_capacity(host_budget, 1, deferred_device, deferred_host),
+        )
+
+    def raise_no_fit(deferred_device: int, deferred_host: int) -> None:
+        """Raise the located error of the budget that blocks one tile point."""
+        fixed = stage_peaks(0, deferred_device, deferred_host)
+        for location, budget, label in (
+            (0, device_budget, backend_name),
+            (1, host_budget, "host"),
+        ):
+            if budget is None:
+                continue
+            for name, (device_fixed, host_fixed) in fixed.items():
+                base = device_fixed if location == 0 else host_fixed
+                coefficient = stage_coefficients[name][location]
+                required = base + coefficient
+                if base > budget or required > budget:
+                    if name == "scan_finalize" and scan_products_host:
+                        raise SDEMemoryPlanningError(
+                            "The SDE scan products do not fit the available SDE "
+                            f"working-set budget: {2 * scan_products_host / _MIB:.1f} "
+                            f"MiB of retained/merged products for {scan_size} scan "
+                            f"points are alive at the final merge versus the "
+                            f"{budget / _MIB:.1f} MiB {label} budget. Persistent "
+                            "tile products grow with the number of scan points "
+                            "independently of the tile size. Reduce the scan "
+                            "size, use a smaller ensemble or raise the resource "
+                            "limit."
+                        )
+                    raise SDEMemoryPlanningError(
+                        _minimum_working_set_message(budget, required, label)
+                    )
         assert host_budget is not None
         raise SDEMemoryPlanningError(
-            _minimum_working_set_message(host_budget, host_required, "host")
+            _minimum_working_set_message(
+                host_budget, fixed["chunk_analysis"][1] + stage_coefficients[
+                    "chunk_analysis"
+                ][1], "host"
+            )
         )
+
+    capacity = capacity_now(0, 0)
+    if capacity < 1:
+        raise_no_fit(0, 0)
     if can_tile:
         tile_size = capacity
     else:
         tile_size = scan_size
-        required_device = device_reserve + device_per_point * scan_size
-        required_host = host_reserve + host_per_point * scan_size
+        peaks = stage_peaks(scan_size, 0, 0)
+        required_device = max(device for device, _ in peaks.values())
+        required_host = max(host for _, host in peaks.values())
         device_exceeded = device_budget is not None and required_device > device_budget
         host_exceeded = host_budget is not None and required_host > host_budget
         if device_exceeded or host_exceeded:
@@ -694,44 +884,18 @@ def build_execution_plan(
             deferred_device_bytes = final_workspace.device_bytes
             deferred_host_bytes = merged_bytes + final_workspace.host_bytes
 
-    retained_host_trajectory = (
-        materialized_per_point * scan_size
-        if backend_name == "cupy" and should_keep and not streamed
-        else 0
-    )
-    device_fixed = device_reserve + deferred_device_bytes
-    host_fixed = host_reserve + deferred_host_bytes + retained_host_trajectory
     if can_tile:
-        adjusted_capacity = min(
-            scan_size,
-            _tile_capacity(device_budget, device_fixed, device_per_point),
-            _tile_capacity(host_budget, host_fixed, host_per_point),
-        )
+        adjusted_capacity = capacity_now(deferred_device_bytes, deferred_host_bytes)
         if adjusted_capacity < 1:
-            if (
-                device_budget is not None
-                and device_fixed + device_per_point > device_budget
-            ):
-                raise SDEMemoryPlanningError(
-                    _minimum_working_set_message(
-                        device_budget,
-                        device_fixed + device_per_point,
-                        backend_name,
-                    )
-                )
-            assert host_budget is not None
-            raise SDEMemoryPlanningError(
-                _minimum_working_set_message(
-                    host_budget, host_fixed + host_per_point, "host"
-                )
-            )
+            raise_no_fit(deferred_device_bytes, deferred_host_bytes)
         tile_size = min(tile_size, adjusted_capacity)
         tile_count = math.ceil(scan_size / tile_size)
 
-    device_peak = (
-        device_fixed + device_per_point * tile_size if backend_name == "cupy" else 0
-    )
-    host_peak = host_fixed + host_per_point * tile_size
+    peaks = stage_peaks(tile_size, deferred_device_bytes, deferred_host_bytes)
+    raw_device_peak = max(device for device, _ in peaks.values())
+    raw_host_peak = max(host for _, host in peaks.values())
+    device_peak = raw_device_peak if backend_name == "cupy" else 0
+    host_peak = raw_host_peak
     peak = device_peak if backend_name == "cupy" else host_peak
     if device_budget is not None and device_peak > device_budget:
         raise SDEMemoryPlanningError(
@@ -773,6 +937,12 @@ def build_execution_plan(
         deferred_device_bytes=deferred_device_bytes,
         deferred_host_bytes=deferred_host_bytes,
         retained_host_trajectory_bytes=retained_host_trajectory,
+        retained_product_device_bytes=product_device_per_point * scan_size,
+        retained_product_host_bytes=product_host_per_point * scan_size,
+        merge_output_device_bytes=product_device_per_point * scan_size,
+        merge_output_host_bytes=product_host_per_point * scan_size,
+        finalize_device_bytes=finalize_device_per_point,
+        finalize_host_bytes=finalize_host_per_point,
         device_reserve_bytes=device_reserve,
         host_reserve_bytes=host_reserve,
         device_budget_bytes=device_budget,
@@ -926,7 +1096,7 @@ def _node_plans(
                 source.state_bytes_per_trajectory * trajectory_batch
                 + source.state_bytes_per_point
             )
-        retained = workspace.retained_device_bytes + workspace.retained_host_bytes
+        retained = workspace.product_device_bytes + workspace.product_host_bytes
         plans.append(
             NodeExecutionPlan(
                 node_id=node_id,
@@ -944,6 +1114,28 @@ def _node_plans(
                 retained_host_bytes=workspace.retained_host_bytes,
                 accumulated_bytes=retained * scan_size,
                 final_product_bytes=retained,
+                real_channels=0 if source is None else int(source.real_channels),
+                input_channels=(
+                    0 if source is None else len(source.input_modes)
+                ),
+                output_channels=(
+                    0
+                    if source is None
+                    else len(source.output_modes)
+                    if source.output_modes
+                    else int(source.real_channels)
+                    if phase == CHUNK
+                    else 0
+                ),
+                input_dtype="" if source is None else source.input_dtype,
+                output_dtype=None if source is None else source.output_dtype,
+                planned_samples=0 if source is None else int(source.planned_samples),
+                output_samples=0 if source is None else int(source.output_samples),
+                anchor_lag_samples=(
+                    0 if source is None else int(source.anchor_lag_samples)
+                ),
+                channel_names=() if source is None else source.channel_names,
+                units=() if source is None else source.units,
             )
         )
 

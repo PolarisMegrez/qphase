@@ -150,14 +150,36 @@ class MomentStatisticsTimeConsumer:
 
     def capabilities(self) -> TimeConsumerCapabilities:
         """Return the implementation half of the time-streaming contract."""
+        config = cast(Any, self.analyser.config)
+        channels = None if config.modes is None else len(config.modes)
+        return self._capabilities(channels, resolved=channels is not None)
+
+    def resolve_capabilities(self, schema: Any) -> TimeConsumerCapabilities:
+        """Resolve the capabilities against the actual input stream schema."""
+        config = cast(Any, self.analyser.config)
+        if config.modes is None:
+            channels = len(schema.modes) if getattr(schema, "modes", ()) else None
+        elif getattr(schema, "modes", ()):
+            incoming = {int(mode) for mode in schema.modes}
+            channels = sum(1 for mode in config.modes if int(mode) in incoming)
+        else:
+            channels = len(config.modes)
+        return self._capabilities(channels, resolved=channels is not None)
+
+    def _capabilities(
+        self, channels: int | None, *, resolved: bool
+    ) -> TimeConsumerCapabilities:
+        """Build the capability record for a resolved (or unresolved) count."""
         from .moment_statistics import _time_streaming_declaration
 
         config = cast(Any, self.analyser.config)
-        declaration = _time_streaming_declaration(config)
+        declaration = _time_streaming_declaration(
+            config, resolved_channels=channels
+        )
         return TimeConsumerCapabilities(
             kind="time_reduction",
             bounded_state=True,
-            channels_resolved_at_runtime=self.analyser.config.modes is None,
+            channels_resolved_at_runtime=not resolved,
             max_lookahead_samples=0,
             max_history_samples=0,
             allows_empty_chunks=True,
@@ -167,6 +189,7 @@ class MomentStatisticsTimeConsumer:
             requires_sampling_stride=None,
             state_bytes_per_trajectory=declaration.state_bytes_per_trajectory,
             state_bytes_per_point=declaration.state_bytes_per_point,
+            real_channels=channels,
         )
 
     def prepare(

@@ -81,10 +81,19 @@ class TimeStreamingDeclaration:
     an analyser: a consumer that advertises time streaming without a
     declaration leaves the node time-incapable.
 
+    A declaration has two layers. The *configuration* declaration comes from
+    ``execution_capabilities().time_streaming`` and may leave the channel count
+    unresolved (``real_channels=0`` plus a runtime-resolution capability). Once
+    the planner knows the input schema, it asks the analyser to resolve the
+    *final* declaration (:meth:`resolve_time_streaming`), which fixes the
+    channel count, the mode-pair matrix and the accumulator sizes actually
+    billed. Both layers are checked against the implementation's capabilities.
+
     ``max_lookahead_samples`` is the forward delay ``L`` in sampled signal
     units (``L = 0`` for a purely causal reduction). ``real_channels`` is the
-    number ``A`` of real observation channels the consumer materializes at
-    once; ``statistical_blocks`` is the statistical segmentation ``K``;
+    number ``A`` of channels the node materializes at once — for a transform
+    its output channels, for a reduction the channels it reads.
+    ``statistical_blocks`` is the statistical segmentation ``K``;
     ``retains_covariance`` adds the ``O(A^2)`` covariance accumulator.
     ``state_bytes_per_trajectory`` and ``state_bytes_per_point`` are the
     cross-chunk accumulators the consumer keeps alive between chunks.
@@ -92,6 +101,14 @@ class TimeStreamingDeclaration:
     ``None`` means the plan's single analysis grid. ``requires_known_length``
     marks a consumer whose segmentation needs the final record length, which
     cannot be combined with a possible early stop.
+
+    For a chunk-local transform the declaration also fixes the output stream:
+    ``output_modes`` (channel labels; empty means the input modes),
+    ``output_dtype`` (empty/None means the input dtype), ``channel_names`` and
+    ``units`` (per output channel) and ``anchor_lag_samples`` — the number of
+    trailing anchors the output cannot emit because they lack future samples
+    (a pure delivery delay of ``max_lookahead_samples`` keeps every anchor, an
+    aligned lag-1 observable has ``anchor_lag_samples=1``).
     """
 
     max_lookahead_samples: int = 0
@@ -103,6 +120,11 @@ class TimeStreamingDeclaration:
     sampling_stride: int | None = None
     supports_early_termination: bool = False
     requires_known_length: bool = False
+    anchor_lag_samples: int = 0
+    output_dtype: str | None = None
+    output_modes: tuple[int, ...] = ()
+    channel_names: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate the declared magnitudes."""
@@ -129,6 +151,19 @@ class TimeStreamingDeclaration:
                 f"sampling_stride must be a positive integer, got "
                 f"{self.sampling_stride}"
             )
+        if self.anchor_lag_samples < 0:
+            raise ValueError(
+                "anchor_lag_samples must be non-negative, got "
+                f"{self.anchor_lag_samples}"
+            )
+        for name in ("output_modes", "channel_names", "units"):
+            values = tuple(getattr(self, name))
+            if values and self.real_channels and len(values) != self.real_channels:
+                raise ValueError(
+                    f"{name} must name every one of the {self.real_channels} "
+                    f"declared channels, got {len(values)}"
+                )
+            object.__setattr__(self, name, values)
 
 
 @dataclass(frozen=True)
@@ -185,12 +220,26 @@ class AnalyserWorkspaceRequest:
 
 @dataclass(frozen=True)
 class AnalyserWorkspaceEstimate:
-    """Per-point invocation and output assembly/finalize retained memory."""
+    """Per-point invocation and output assembly/finalize retained memory.
+
+    ``device_bytes``/``host_bytes`` are the transient workspace of one
+    invocation. ``retained_*_bytes`` is the total retained estimate kept for
+    the analyser's results. ``product_*_bytes`` splits out the persistent
+    per-point product that survives until the final scan merge (it grows with
+    the number of scan points), and ``finalize_*_bytes`` the temporary
+    finalize/jackknife workspace of one point (never multiplied by the whole
+    scan). An analyser that does not split the two leaves them zero and its
+    ``retained_*_bytes`` is treated as the persistent product.
+    """
 
     device_bytes: int = 0
     host_bytes: int = 0
     retained_device_bytes: int = 0
     retained_host_bytes: int = 0
+    product_device_bytes: int = 0
+    product_host_bytes: int = 0
+    finalize_device_bytes: int = 0
+    finalize_host_bytes: int = 0
 
 
 @dataclass(frozen=True)

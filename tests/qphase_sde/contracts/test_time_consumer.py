@@ -34,6 +34,7 @@ from qphase_sde.contracts.streaming import (
     TimeConsumerContext,
     TimeConsumerContractError,
     TimeConsumerSchema,
+    TimeStreamingInputSchema,
     observer_streaming_declarations,
     owned_copy,
     time_consumer_support,
@@ -398,3 +399,81 @@ def test_context_forwards_cancellation_and_progress():
     cancellation.cancelled = True
     with pytest.raises(RuntimeError, match="cancelled"):
         context.raise_if_cancelled()
+
+
+def test_a_schema_resolved_declaration_is_checked_again_on_the_final_layer():
+    """B5: the hook resolves the declaration and the final layer is verified."""
+    from dataclasses import replace
+
+    schema = TimeStreamingInputSchema(
+        label="moments",
+        modes=(0, 1, 2),
+        channels=3,
+        dtype="complex128",
+        planned_samples=41,
+    )
+
+    class _ResolvingAnalyser(_Analyser):
+        def resolve_time_streaming(self, resolved_schema):
+            return replace(
+                self.declaration,
+                real_channels=len(resolved_schema.modes),
+                state_bytes_per_trajectory=64 * len(resolved_schema.modes),
+            )
+
+        def time_consumer(self):
+            analyser = self
+
+            class _ResolvingConsumer(_Consumer):
+                def capabilities(self):
+                    # The configuration layer cannot state the channel count.
+                    return TimeConsumerCapabilities(
+                        kind="time_reduction",
+                        bounded_state=True,
+                        channels_resolved_at_runtime=True,
+                    )
+
+                def resolve_capabilities(self, resolved_schema):
+                    return TimeConsumerCapabilities(
+                        kind="time_reduction",
+                        bounded_state=True,
+                        state_bytes_per_trajectory=64 * len(resolved_schema.modes),
+                        real_channels=len(resolved_schema.modes),
+                    )
+
+            return _ResolvingConsumer()
+
+    analyser = _ResolvingAnalyser(declaration=_declaration(real_channels=0))
+    support = time_consumer_support(analyser, label="moments", schema=schema)
+    assert support is not None
+    assert support.declaration.real_channels == 3
+    assert support.declaration.state_bytes_per_trajectory == 192
+    assert support.capabilities.real_channels == 3
+
+    class _DisagreeingAnalyser(_ResolvingAnalyser):
+        def time_consumer(self):
+            class _DisagreeingConsumer(_Consumer):
+                def capabilities(self):
+                    return TimeConsumerCapabilities(
+                        kind="time_reduction",
+                        bounded_state=True,
+                        channels_resolved_at_runtime=True,
+                    )
+
+                def resolve_capabilities(self, resolved_schema):
+                    del resolved_schema
+                    return TimeConsumerCapabilities(
+                        kind="time_reduction",
+                        bounded_state=True,
+                        state_bytes_per_trajectory=64 * 3,
+                        real_channels=2,
+                    )
+
+            return _DisagreeingConsumer()
+
+    with pytest.raises(TimeConsumerContractError, match="real_channels"):
+        time_consumer_support(
+            _DisagreeingAnalyser(declaration=_declaration(real_channels=0)),
+            label="moments",
+            schema=schema,
+        )

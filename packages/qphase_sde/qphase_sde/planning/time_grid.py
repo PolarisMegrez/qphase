@@ -32,7 +32,9 @@ __all__ = [
     "SamplingSchedule",
     "SDETimeGrid",
     "mode_columns",
+    "mode_union",
     "recorded_modes",
+    "requested_modes",
     "resolve_time_grid",
     "schedule_chunks",
 ]
@@ -367,6 +369,44 @@ def recorded_modes(record_modes: Sequence[int] | None, n_modes: int) -> tuple[in
     if outside:
         raise ValueError(f"record_modes must be within 0..{total - 1}, got {outside}")
     return modes
+
+
+def requested_modes(
+    modes: Sequence[int] | None, n_modes: int, *, label: str
+) -> tuple[int, ...]:
+    """Validate physical mode indices selected from a model of ``n_modes``."""
+    total = int(n_modes)
+    if modes is None:
+        return tuple(range(total))
+    selected = tuple(int(mode) for mode in modes)
+    if not selected:
+        raise ValueError(f"{label} must not be empty")
+    if len(set(selected)) != len(selected):
+        raise ValueError(f"{label} must not contain duplicates: {list(selected)}")
+    outside = [mode for mode in selected if mode < 0 or mode >= total]
+    if outside:
+        raise ValueError(f"{label} must be within 0..{total - 1}, got {outside}")
+    return selected
+
+
+def mode_union(
+    first: Sequence[int], second: Sequence[int]
+) -> tuple[int, ...]:
+    """Modes needed by two channel selections, in a canonical order.
+
+    The integrator carries the union of every mode its consumers need; each
+    consumer then maps its own selection out of those returned columns
+    (:func:`mode_columns`). Order is analysis order first, then extra modes in
+    their requested order, so the common case keeps the analysis prefix intact.
+    """
+    ordered: list[int] = []
+    for mode in (
+        *tuple(int(item) for item in first),
+        *tuple(int(item) for item in second),
+    ):
+        if mode not in ordered:
+            ordered.append(mode)
+    return tuple(ordered)
 
 
 def mode_columns(

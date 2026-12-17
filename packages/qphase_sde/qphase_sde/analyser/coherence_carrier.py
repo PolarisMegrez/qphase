@@ -587,14 +587,20 @@ class CoherenceCarrierAnalyser(Analyser):
             + n_measurements * 128
         )
         retained_host_bytes = 2 * trajectory_payload + batch_count * fixed_payload
+        product_host_bytes = trajectory_payload
+        finalize_host_bytes = retained_host_bytes - trajectory_payload
         if request.backend_name == "cupy":
             return AnalyserWorkspaceEstimate(
                 device_bytes=chunk_bytes + batch_correlations + measurement_matrices,
                 retained_host_bytes=retained_host_bytes,
+                product_host_bytes=product_host_bytes,
+                finalize_host_bytes=finalize_host_bytes,
             )
         return AnalyserWorkspaceEstimate(
             host_bytes=chunk_bytes,
             retained_host_bytes=retained_host_bytes,
+            product_host_bytes=product_host_bytes,
+            finalize_host_bytes=finalize_host_bytes,
         )
 
     def create_result_accumulator(self) -> CoherenceCarrierResultAccumulator:

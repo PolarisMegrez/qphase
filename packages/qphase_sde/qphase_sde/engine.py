@@ -401,16 +401,11 @@ class EngineConfig(BaseModel):
         output = self.trajectory_output
         if output is None:
             return self
-        # The two sampling grids are independent: analysis sampling and
-        # trajectory output each keep their own stride, and one integrator call
-        # returns the union of both grids with two column mappings (§5.1).
-        if self.record_modes is not None and output.modes is not None:
-            missing = [mode for mode in output.modes if mode not in self.record_modes]
-            if missing:
-                raise ValueError(
-                    f"trajectory_output.modes {missing} are not recorded; "
-                    f"record_modes is {self.record_modes}"
-                )
+        # The two sampling grids and the two mode selections are independent:
+        # one integrator call returns the union of every mode analysis and
+        # output need, and each consumer reads its own columns (§5.1). Whether
+        # the output modes fit the model is checked by the planner, which knows
+        # the model dimension.
         return self
 
 

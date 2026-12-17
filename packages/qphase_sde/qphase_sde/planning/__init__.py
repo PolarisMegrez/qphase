@@ -21,6 +21,7 @@ from .plans import (
     StreamedPlanUnavailableError,
     TimeBlocker,
     TimePlan,
+    require_derivable_output_grid,
     resolve_time_grid,
 )
 from .report import build_plan_report, plan_json
@@ -39,7 +40,9 @@ from .time_grid import (
     ChunkSampling,
     SamplingSchedule,
     mode_columns,
+    mode_union,
     recorded_modes,
+    requested_modes,
     schedule_chunks,
 )
 
@@ -68,8 +71,11 @@ __all__ = [
     "build_execution_plan",
     "build_plan_report",
     "mode_columns",
+    "mode_union",
     "plan_json",
     "recorded_modes",
+    "requested_modes",
+    "require_derivable_output_grid",
     "resolve_time_grid",
     "resolve_time_plan",
     "schedule_chunks",

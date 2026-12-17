@@ -739,6 +739,75 @@ def test_rollback_chain_survives_repeated_damage(tmp_path: Path):
     assert final["cursor"] == {"step": 1, "t": 0.5}
 
 
+def test_an_incremental_commit_refuses_when_every_base_generation_is_damaged(
+    tmp_path: Path,
+):
+    """A1: no verified base means no partial incremental commit.
+
+    Carrying nothing over would publish a generation holding only the keys of
+    the transaction (e.g. only ``cursor``) that passes storage verification yet
+    silently lost the rest of the run state. The commit fails and leaves every
+    old file untouched; recovery needs the explicit reinitialize operation.
+    """
+    store = _store(tmp_path, retain_generations=2)
+    _commit_keys(store, 1)
+    _commit_keys(store, 2)
+    _damage_blob(store, 1, "cursor")
+    _damage_blob(store, 2, "cursor")
+    with pytest.raises(CheckpointCorruptError, match="no complete checkpoint"):
+        store.load_latest()
+    before = {
+        path.relative_to(store.root): path.read_bytes()
+        for path in store.root.rglob("*")
+        if path.is_file()
+    }
+
+    transaction = store.transaction()
+    transaction.put("cursor", {"step": 9, "t": 4.5})
+    with pytest.raises(CheckpointCorruptError, match="reinitialize"):
+        transaction.commit()
+    transaction.abort()
+
+    after = {
+        path.relative_to(store.root): path.read_bytes()
+        for path in store.root.rglob("*")
+        if path.is_file()
+    }
+    # Nothing was published and no old data was silently deleted or rewritten.
+    assert after == before
+    assert store.latest_generation == 2
+
+    # The explicit reinitialize operation starts a completely new chain.
+    commit = store.reinitialize(_work_unit(9))
+    assert commit is not None
+    assert commit.generation == 3
+    assert commit.base_generation is None
+    assert commit.reclaimed_generations == (1, 2)
+    assert commit.reclaimed_blobs == ()
+    assert commit.keys() == tuple(sorted(_work_unit(9)))
+    snapshot = store.load_latest()
+    assert snapshot is not None
+    assert snapshot.generation == 3
+    assert snapshot.fallback_from is None
+    assert snapshot["cursor"] == {"step": 9, "t": 4.5}
+    assert snapshot.keys() == tuple(sorted(_work_unit(9)))
+    # The old blobs and the archived manifest are preserved, not deleted.
+    assert (store.root / "checkpoint_manifest.json.2.archive").is_file()
+    retained_paths = {path.relative_to(store.root) for path in store.root.rglob("*")}
+    assert {key for key in before if str(key).startswith("blobs")} <= retained_paths
+    # A later ordinary commit builds on the reinitialized generation.
+    with store.transaction() as transaction:
+        transaction.put("cursor", {"step": 10, "t": 5.0})
+    follow_up = store.manifest()
+    assert follow_up is not None
+    assert follow_up.latest_generation == 4
+    restored = store.load_latest()
+    assert restored is not None
+    assert restored.generation == 4
+    assert restored["cursor"] == {"step": 10, "t": 5.0}
+    np.testing.assert_array_equal(restored["arrays"]["alpha"], np.full((2, 3), 9.0))
+
+
 # -- C3: a payload must be portable, not merely picklable ----------------------
 
 

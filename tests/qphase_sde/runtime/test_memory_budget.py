@@ -286,9 +286,13 @@ def test_stages_report_simultaneous_liveness_not_a_sum():
     }
     # The chunk record is released after consumption: it is not in advance.
     assert "input_history.record" not in {entry.item for entry in advance.entries}
-    # After the chunk cycle only the retained state, the reserve and the
-    # deferred products remain.
+    # After the chunk cycle only the retained products (one copy of every
+    # point plus the concatenated output), the current-point finalize
+    # workspace, the reserve and the deferred products remain.
     assert {entry.item for entry in scan_finalize.entries} <= {
+        "products.tile_retained",
+        "products.merge_output",
+        "products.finalize_workspace",
         "products.deferred",
         "products.retained_trajectory",
         "reserve",
@@ -358,8 +362,10 @@ def test_declared_cross_chunk_state_is_itemized_per_batch():
     # Only the reducing node keeps per-scan-point state; the chunk transform
     # keeps nothing beyond its chunk.
     assert entries["statistics.declared_point_state"].device_bytes == 32
-    # history is counted separately and sized by the declared lookahead
+    # Without declared retention there is no history window, and therefore no
+    # tail-protection copy to bill.
     assert "input_history.lookahead_history" not in entries
+    assert "input_history.tail_protection" not in entries
     with_lag = _plan(
         config=config,
         analysers=_declared(real_channels=2, max_lookahead_samples=5),
@@ -367,10 +373,16 @@ def test_declared_cross_chunk_state_is_itemized_per_batch():
         memory_mib=16384,
     )
     assert with_lag.budget is not None
-    lag_entry = {
+    with_lag_entries = {
         entry.item: entry for entry in with_lag.budget.stage("chunk_analysis").entries
-    }["input_history.lookahead_history"]
-    assert lag_entry.device_bytes == 16 * 5 * 3 * 16
+    }
+    # Both declared time nodes retain history; each one is billed for its own
+    # channel selection (the transform reads the 3 recorded modes, the reducer
+    # the 2 output channels the transform declares) and its L=5 history rows.
+    lag_entry = with_lag_entries["input_history.lookahead_history"]
+    assert lag_entry.device_bytes == 16 * (5 * 3 + 5 * 2) * 16
+    tail_entry = with_lag_entries["input_history.tail_protection"]
+    assert tail_entry.device_bytes == 16 * (3 + 2) * 16
 
 
 # ---------------------------------------------------------------------------
@@ -633,6 +645,45 @@ def test_a_tight_budget_refuses_the_independent_output_grid():
         )
 
 
+def test_output_modes_outside_the_analysis_selection_are_billed_separately():
+    """A3/B2: the published record carries its own independent columns."""
+    plan = _wide_plan(
+        record_modes=[0],
+        n_traj=8,
+        analysis_stride=1,
+        output={"stride": 1, "modes": [0, 1]},
+        streaming="off",
+    )
+    assert plan.budget is not None
+    entries = {
+        entry.item: entry for entry in plan.budget.stage("chunk_analysis").entries
+    }
+    # Same sampling grid, but mode 1 is not in the analysis selection: the
+    # output record holds two columns and is a second alive record.
+    assert entries["input_history.record"].host_bytes == 8 * 21 * 1 * 16
+    assert entries["input_history.published_record"].host_bytes == 8 * 21 * 2 * 16
+    # The per-call saved block returns the union of analysis and output modes.
+    union = entries["input_history.saved_union_temporary"]
+    assert union.host_bytes == 8 * 2 * 2 * 16
+    assert "mode union" in union.note
+    # A second analysis mode makes the union add nothing extra: the output
+    # record becomes a view of the analysis record and is not billed twice.
+    derived = _wide_plan(
+        record_modes=[0, 1],
+        n_traj=8,
+        analysis_stride=1,
+        output={"stride": 1, "modes": [0, 1]},
+        streaming="off",
+    )
+    assert derived.budget is not None
+    derived_entries = {
+        entry.item: entry for entry in derived.budget.stage("chunk_analysis").entries
+    }
+    assert "input_history.published_record" not in derived_entries
+    assert "input_history.saved_union_temporary" not in derived_entries
+    assert derived_entries["input_history.record"].host_bytes == 8 * 21 * 2 * 16
+
+
 class _DeviceBackend:
     """A device backend that declares where its generator state lives."""
 
@@ -773,13 +824,13 @@ def test_the_retained_per_batch_product_is_billed_and_grows():
     large = retained(64)
     for plan, n_traj in ((small, 8), (large, 64)):
         assert plan.budget is not None
-        # Both declared time nodes contribute their retained payload, priced by
-        # the whole ensemble and not by the batch.
+        # Both declared time nodes contribute their persistent per-point
+        # product, priced by the whole ensemble and not by the batch.
         retained_bytes = sum(
             entry.host_bytes
             for stage in plan.budget.stages
             for entry in stage.entries
-            if entry.item == "analysis.analyser_workspace"
+            if entry.item == "products.tile_retained"
         )
         assert retained_bytes > 2 * n_traj * 4 * 8
 
@@ -820,3 +871,200 @@ def test_reserve_is_reported_once_and_matches_the_decision():
             entry.device_bytes for entry in stage.entries if entry.source == "reserve"
         )
         assert total == reserve.device_bytes
+
+
+def _moment_stream_budget_plan(*, scan_size, memory_mib):
+    from qphase.core.registry import discovery, registry
+    from qphase_sde.graph import compile_product_graph
+
+    discovery.discover_plugins()
+    graph = compile_product_graph(
+        plugin_config={
+            "analyser": {
+                "moments": {
+                    "plugin": "moment_statistics",
+                    "config": {
+                        "modes": [0, 1, 2],
+                        "time_blocks": 2,
+                        "min_block_samples": 2,
+                    },
+                }
+            }
+        },
+        registry=registry,
+    )
+    analyser = registry.create_plugin_instance(
+        "analyser",
+        {
+            "name": "moment_statistics",
+            "modes": [0, 1, 2],
+            "time_blocks": 2,
+            "min_block_samples": 2,
+        },
+    )
+    grid = SimpleNamespace(
+        size=int(scan_size),
+        shape=(int(scan_size),),
+        axes={},
+        combine="cartesian",
+    )
+    config = EngineConfig(
+        t0=0.0,
+        t1=0.04,
+        dt=0.01,
+        n_traj=1024,
+        seed=3,
+        rng_group_size=4,
+        analysis_stride=1,
+        time_streaming="required",
+        trajectory_batching="required",
+        trajectory_batch_size=4,
+        trajectory_output=None,
+    )
+    return build_execution_plan(
+        config=config,
+        grid=grid,
+        model=_Model(),
+        backend=NumpyBackend(),
+        integrator=SimpleNamespace(config=SimpleNamespace(chunk_steps=4)),
+        analysers={"moments": analyser},
+        resources=SimpleNamespace(memory_limit_mib=memory_mib),
+        product_graph=graph,
+        job="cross-tile",
+    )
+
+
+def test_cross_tile_products_enter_the_planning_decision():
+    """B4: persistent tile products grow with the scan and can force refusal.
+
+    Three modes, 1024 trajectories per point, two per-trajectory products at
+    eight bytes: 1024 * (3 + 3^2) * 8 = 96 KiB of product per scan point. A
+    fixed batch and fixed chunk geometry do not make that go away: every point
+    of the scan keeps its finalized product until the final merge, so the
+    retained amount scales with scan_size and a tight budget refuses the job.
+    """
+    per_point = 1024 * (3 + 3 * 3) * 8
+    small = _moment_stream_budget_plan(scan_size=8, memory_mib=8)
+    larger = _moment_stream_budget_plan(scan_size=16, memory_mib=8)
+    assert small.budget is not None and larger.budget is not None
+    small_entries = {
+        entry.item: entry for entry in small.budget.stage("chunk_analysis").entries
+    }
+    larger_entries = {
+        entry.item: entry for entry in larger.budget.stage("chunk_analysis").entries
+    }
+    assert small_entries["products.tile_retained"].host_bytes == 8 * per_point
+    assert larger_entries["products.tile_retained"].host_bytes == 16 * per_point
+    assert larger_entries["products.tile_retained"].host_bytes == 2 * (
+        small_entries["products.tile_retained"].host_bytes
+    )
+    # The node report's accumulated_bytes is the same persistent product the
+    # decision used.
+    for plan, scan_size in ((small, 8), (larger, 16)):
+        node = next(n for n in plan.node_plans if n.analyser == "moments")
+        assert node.accumulated_bytes == scan_size * per_point
+    # The final merge holds the tile inputs and the concatenated product.
+    scan_small = {
+        entry.item: entry for entry in small.budget.stage("scan_finalize").entries
+    }
+    assert scan_small["products.tile_retained"].host_bytes == 8 * per_point
+    assert scan_small["products.merge_output"].host_bytes == 8 * per_point
+    # The jackknife/finalize workspace of the current point is not multiplied
+    # by the scan size.
+    for plan in (small, larger):
+        assert plan.budget is not None
+        finalize = {
+            entry.item: entry
+            for entry in plan.budget.stage("batch_finalize").entries
+        }["products.finalize_workspace"]
+        assert finalize.host_bytes > 0
+        assert finalize.host_bytes < per_point * 8
+    assert (
+        larger.budget.host_peak_bytes > small.budget.host_peak_bytes
+    )
+    # 256 points retain 24 MiB (and 48 MiB at the merge) against an 8 MiB
+    # budget: the fixed batch/tile geometry is refused.
+    with pytest.raises(SDEMemoryPlanningError):
+        _moment_stream_budget_plan(scan_size=256, memory_mib=8)
+
+
+def _parallel_wildcard_moment_plan(labels):
+    from qphase.core.registry import discovery, registry
+    from qphase_sde.graph import compile_product_graph
+
+    discovery.discover_plugins()
+    section = {
+        label: {
+            "plugin": "moment_statistics",
+            "config": {"time_blocks": 3, "min_block_samples": 2},
+        }
+        for label in labels
+    }
+    graph = compile_product_graph(
+        plugin_config={"analyser": section}, registry=registry
+    )
+    analysers = {
+        label: registry.create_plugin_instance(
+            "analyser",
+            {"name": "moment_statistics", "time_blocks": 3, "min_block_samples": 2},
+        )
+        for label in labels
+    }
+    return build_execution_plan(
+        config=EngineConfig(
+            t0=0.0,
+            t1=0.2,
+            dt=0.01,
+            n_traj=8,
+            seed=3,
+            rng_group_size=8,
+            time_streaming="required",
+            trajectory_batching="off",
+            trajectory_output=None,
+        ),
+        grid=None,
+        model=_Model(),
+        backend=NumpyBackend(),
+        integrator=SimpleNamespace(config=SimpleNamespace(chunk_steps=4)),
+        analysers=analysers,
+        resources=SimpleNamespace(memory_limit_mib=4096),
+        product_graph=graph,
+        job="parallel",
+    )
+
+
+def test_parallel_wildcard_instances_are_billed_by_resolved_state():
+    """B5: each schema-resolved parallel instance is billed separately.
+
+    Two ``moment_statistics`` instances with ``modes=None`` resolve against the
+    three recorded modes to 3 channels each; the 3x3 joint-moment state of each
+    instance is priced with its own resolved size (no one-channel placeholder,
+    no sharing between instances).
+    """
+    single = _parallel_wildcard_moment_plan(("only",))
+    pair = _parallel_wildcard_moment_plan(("first", "second"))
+    assert single.budget is not None and pair.budget is not None
+    per_trajectory = 2 * (1 + 3) * (3 + 3 * 3) * 8
+    per_point = 3 * 8 + (3 + 1) * 8
+    batch = 8
+
+    def state_entries(plan):
+        assert plan.budget is not None
+        entries = {
+            entry.item: entry for entry in plan.budget.stage("chunk_analysis").entries
+        }
+        return entries
+
+    one = state_entries(single)
+    two = state_entries(pair)
+    assert one["statistics.declared_trajectory_state"].host_bytes == (
+        batch * per_trajectory
+    )
+    assert two["statistics.declared_trajectory_state"].host_bytes == (
+        batch * 2 * per_trajectory
+    )
+    assert one["statistics.declared_point_state"].host_bytes == per_point
+    assert two["statistics.declared_point_state"].host_bytes == 2 * per_point
+    # The resolved channel count also feeds the shared statistics accumulators.
+    assert two["statistics.per_trajectory_state"].host_bytes == batch * 3 * 3 * 8
+    assert two["statistics.covariance"].host_bytes == batch * 3 * 3 * 8

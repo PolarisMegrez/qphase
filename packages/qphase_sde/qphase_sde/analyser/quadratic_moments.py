@@ -206,14 +206,20 @@ class QuadraticMomentAnalyser(Analyser):
             + variance_temporaries
             + batch_count * fixed_payload
         )
+        product_host_bytes = trajectory_payload
+        finalize_host_bytes = retained_host_bytes - trajectory_payload
         if request.backend_name == "cupy":
             return AnalyserWorkspaceEstimate(
                 device_bytes=chunk_values + summaries + matrices + centers,
                 retained_host_bytes=retained_host_bytes,
+                product_host_bytes=product_host_bytes,
+                finalize_host_bytes=finalize_host_bytes,
             )
         return AnalyserWorkspaceEstimate(
             host_bytes=chunk_values + summaries,
             retained_host_bytes=retained_host_bytes,
+            product_host_bytes=product_host_bytes,
+            finalize_host_bytes=finalize_host_bytes,
         )
 
     def input_requirements(self) -> list[ProductRequirement]:

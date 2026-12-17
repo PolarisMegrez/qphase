@@ -1951,7 +1951,7 @@ def test_typed_allan_chain_multi_tile_matches_single_tile_batched():
         )
 
     single = run(12)
-    multi = run(3)
+    multi = run(4)
 
     assert single.metadata["execution_plan"]["tile_count"] == 1
     multi_plan = multi.metadata["execution_plan"]

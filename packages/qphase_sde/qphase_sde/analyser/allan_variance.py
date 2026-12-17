@@ -522,6 +522,7 @@ class AllanVarianceAnalyser(Analyser):
             return AnalyserWorkspaceEstimate(
                 host_bytes=host_bytes,
                 retained_host_bytes=retained_host_bytes,
+                product_host_bytes=retained_host_bytes,
             )
         mode_bytes = request.trajectory_bytes // max(request.n_record_modes, 1)
         if request.backend_name == "cupy":
@@ -537,6 +538,7 @@ class AllanVarianceAnalyser(Analyser):
                 device_bytes=device_bytes,
                 host_bytes=host_bytes,
                 retained_host_bytes=retained_host_bytes,
+                product_host_bytes=retained_host_bytes,
             )
         return AnalyserWorkspaceEstimate(
             host_bytes=5 * mode_bytes,

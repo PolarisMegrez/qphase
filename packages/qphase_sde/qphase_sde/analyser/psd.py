@@ -533,6 +533,7 @@ class PsdAnalyser(Analyser):
             return AnalyserWorkspaceEstimate(
                 host_bytes=host_bytes,
                 retained_host_bytes=retained_host_bytes,
+                product_host_bytes=retained_host_bytes,
             )
 
         chunk = getattr(
@@ -551,6 +552,7 @@ class PsdAnalyser(Analyser):
             return AnalyserWorkspaceEstimate(
                 device_bytes=workspace,
                 retained_host_bytes=retained_host_bytes,
+                product_host_bytes=retained_host_bytes,
             )
         return AnalyserWorkspaceEstimate(
             host_bytes=workspace,

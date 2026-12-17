@@ -169,6 +169,10 @@ def _analyzer_workspace_bytes(
     host_total = 0
     retained_device_total = 0
     retained_host_total = 0
+    product_device_total = 0
+    product_host_total = 0
+    finalize_device_total = 0
+    finalize_host_total = 0
     for name, analyser in analysers.items():
         workspace = _single_analyser_workspace(
             name,
@@ -182,11 +186,19 @@ def _analyzer_workspace_bytes(
         host_total += workspace.host_bytes
         retained_device_total += workspace.retained_device_bytes
         retained_host_total += workspace.retained_host_bytes
+        product_device_total += workspace.product_device_bytes
+        product_host_total += workspace.product_host_bytes
+        finalize_device_total += workspace.finalize_device_bytes
+        finalize_host_total += workspace.finalize_host_bytes
     return _AnalyserWorkspace(
         device_bytes=device_total,
         host_bytes=host_total,
         retained_device_bytes=retained_device_total,
         retained_host_bytes=retained_host_total,
+        product_device_bytes=product_device_total,
+        product_host_bytes=product_host_total,
+        finalize_device_bytes=finalize_device_total,
+        finalize_host_bytes=finalize_host_total,
     )
 
 
@@ -207,11 +219,25 @@ def _single_analyser_workspace(
         estimate = estimator_fn(request)
         if not isinstance(estimate, AnalyserWorkspaceEstimate):
             raise TypeError(f"analyser {name!r} returned an invalid workspace estimate")
+        retained_device = max(0, int(estimate.retained_device_bytes))
+        retained_host = max(0, int(estimate.retained_host_bytes))
+        product_device = max(0, int(estimate.product_device_bytes))
+        product_host = max(0, int(estimate.product_host_bytes))
+        # An analyser that does not split its retained state keeps the legacy
+        # meaning: everything retained is the persistent per-point product.
+        if not product_device:
+            product_device = retained_device
+        if not product_host:
+            product_host = retained_host
         return _AnalyserWorkspace(
             device_bytes=max(0, int(estimate.device_bytes)),
             host_bytes=max(0, int(estimate.host_bytes)),
-            retained_device_bytes=max(0, int(estimate.retained_device_bytes)),
-            retained_host_bytes=max(0, int(estimate.retained_host_bytes)),
+            retained_device_bytes=retained_device,
+            retained_host_bytes=retained_host,
+            product_device_bytes=product_device,
+            product_host_bytes=product_host,
+            finalize_device_bytes=max(0, int(estimate.finalize_device_bytes)),
+            finalize_host_bytes=max(0, int(estimate.finalize_host_bytes)),
         )
     estimator = getattr(analyser, "estimator", None)
     capability_fn = getattr(estimator, "capabilities", None)

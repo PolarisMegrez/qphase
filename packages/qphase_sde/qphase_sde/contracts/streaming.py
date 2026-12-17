@@ -63,6 +63,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 __all__ = [
     "ObserverStreamingDeclaration",
+    "ChunkHistory",
     "TimeChunk",
     "TimeChunkEnd",
     "TimeConsumer",
@@ -72,6 +73,7 @@ __all__ = [
     "TimeConsumerKind",
     "TimeConsumerSchema",
     "TimeConsumerSupport",
+    "TimeStreamingInputSchema",
     "observer_streaming_declarations",
     "owned_copy",
     "time_consumer_support",
@@ -120,16 +122,76 @@ class TimeChunkEnd:
 
 
 @dataclass(frozen=True)
+class ChunkHistory:
+    """The bounded history the runtime owns for one retaining consumer.
+
+    ``samples`` is a runtime-owned view of the last at most ``capacity``
+    samples delivered *before* the current chunk, with shape
+    ``(n_traj, n_history, n_channel)``; the container array is reused by later
+    chunks, so a consumer that keeps it beyond the call must copy it. The range
+    ``[sample_start, sample_stop)`` is contiguous with the chunk it accompanies
+    and ``t0``/``dt`` describe its sample spacing in the same signal index
+    space. ``modes`` names the channels (the consumer's own selection).
+    """
+
+    samples: Any
+    modes: tuple[int, ...]
+    sample_start: int
+    sample_stop: int
+    t0: float
+    dt: float
+
+    @property
+    def n_samples(self) -> int:
+        """Number of retained history samples."""
+        return int(self.sample_stop - self.sample_start)
+
+    @property
+    def n_traj(self) -> int:
+        """Number of trajectories in the history."""
+        return int(self.samples.shape[0])
+
+    @property
+    def n_channels(self) -> int:
+        """Number of channels in the history."""
+        return int(self.samples.shape[2])
+
+    def __post_init__(self) -> None:
+        """Reject a history whose geometry contradicts itself."""
+        shape = getattr(self.samples, "shape", None)
+        if shape is None or len(shape) != 3:
+            raise ValueError(
+                "ChunkHistory.samples must be a (n_traj, n_history, n_channel) "
+                f"view, got shape {shape}"
+            )
+        if int(shape[1]) != self.n_samples:
+            raise ValueError(
+                f"ChunkHistory holds {shape[1]} samples but declares the range "
+                f"[{self.sample_start}, {self.sample_stop})"
+            )
+        if int(shape[2]) != len(self.modes):
+            raise ValueError(
+                f"ChunkHistory holds {shape[2]} channels but declares "
+                f"{len(self.modes)} modes"
+            )
+
+
+@dataclass(frozen=True)
 class TimeChunk:
     """One ordered time segment of one realization set.
 
     ``samples`` is a borrowed view of shape ``(n_traj, n_new, n_channel)``
-    holding the states first reached by this call. ``modes`` names the physical
-    mode of each delivered channel, in column order. ``sample_start`` and
-    ``sample_stop`` are the half-open range of *sampled signal indices* first
-    reached by this chunk; ``t0`` is the physical time of sample
-    ``sample_start`` and ``dt`` the real spacing of the delivered samples (the
-    analysis sampling interval, never a nominal one).
+    holding the states first reached by this call. ``modes`` names the channel
+    of each delivered column, in column order; ``channel_names`` and ``units``
+    carry the channel metadata of the stream when its producer declares it.
+    ``sample_start`` and ``sample_stop`` are the half-open range of *sampled
+    signal indices* first reached by this chunk; ``t0`` is the physical time of
+    sample ``sample_start`` and ``dt`` the real spacing of the delivered samples
+    (never a nominal one).
+
+    ``history`` is the bounded runtime-owned history window a consumer that
+    declared retention receives (:class:`ChunkHistory`); it is ``None`` for a
+    consumer that declared none.
     """
 
     samples: Any
@@ -144,6 +206,9 @@ class TimeChunk:
     point_index: int = 0
     trajectory_start: int = 0
     step_range: tuple[int, int] = (0, 0)
+    channel_names: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
+    history: ChunkHistory | None = None
 
     @property
     def n_new(self) -> int:
@@ -178,21 +243,46 @@ class TimeChunk:
                 f"TimeChunk holds {shape[2]} channels but declares "
                 f"{len(self.modes)} modes"
             )
+        if self.channel_names and len(self.channel_names) != len(self.modes):
+            raise ValueError(
+                f"TimeChunk declares {len(self.channel_names)} channel names "
+                f"for {len(self.modes)} channels"
+            )
+        if self.units and len(self.units) != len(self.modes):
+            raise ValueError(
+                f"TimeChunk declares {len(self.units)} unit annotations for "
+                f"{len(self.modes)} channels"
+            )
         if not 0 <= self.valid_length <= self.n_new:
             raise ValueError(
                 f"TimeChunk.valid_length={self.valid_length} is outside "
                 f"[0, {self.n_new}]"
             )
+        history = self.history
+        if history is not None:
+            if history.n_traj != int(shape[0]):
+                raise ValueError(
+                    f"TimeChunk history carries {history.n_traj} trajectories "
+                    f"but the chunk carries {int(shape[0])}"
+                )
+            if history.sample_stop > self.sample_start:
+                raise ValueError(
+                    "TimeChunk history must precede the chunk: history stops at "
+                    f"{history.sample_stop}, chunk starts at {self.sample_start}"
+                )
 
 
 @dataclass(frozen=True)
 class TimeConsumerSchema:
     """Layout of the stream one consumer state is prepared for.
 
-    ``modes`` are the physical modes the chunk channels carry, ``planned_samples``
-    the number of samples the time plan expects for the whole stream (including
-    the initial state of a ``t0 = 0`` run). ``point_index`` is the absolute scan
-    point, so two points of one tile never share a state.
+    ``modes`` are the channels the consumer reads (in delivery column order),
+    ``dtype`` the sample dtype of the stream it consumes, and
+    ``planned_samples`` the number of samples the time plan propagates to this
+    node for the whole stream (including the initial state of a ``t0 = 0``
+    run). ``point_index`` is the absolute scan point, so two points of one tile
+    never share a state. ``channel_names`` and ``units`` carry the resolved
+    channel metadata of the incoming stream.
     """
 
     label: str
@@ -204,6 +294,9 @@ class TimeConsumerSchema:
     planned_samples: int
     point_index: int = 0
     statistical_blocks: int = 1
+    channel_names: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
+    history_samples: int = 0
 
 
 @dataclass(frozen=True)
@@ -238,9 +331,14 @@ class TimeConsumerCapabilities:
     ``channels_resolved_at_runtime`` marks a consumer whose channel count is
     only known from the run's recorded signal, which means its declaration could
     not state the size of its bounded state and the planner must refuse it;
+    ``real_channels`` is the channel count the implementation itself reports
+    once its input schema is known (``None`` leaves it to the declaration).
     ``max_history_samples`` is the largest number of past samples the consumer
     keeps (the declaration's ``max_lookahead_samples`` is the forward delay).
     ``requires_sampling_stride`` pins the sampling grid the consumer expects.
+    For a transform, ``anchor_lag_samples``, ``output_dtype``,
+    ``output_modes``, ``channel_names`` and ``units`` describe its output
+    stream and must agree with its final declaration.
     """
 
     kind: TimeConsumerKind = "time_reduction"
@@ -256,6 +354,12 @@ class TimeConsumerCapabilities:
     backend_requirements: tuple[str, ...] = ()
     state_bytes_per_trajectory: int = 0
     state_bytes_per_point: int = 0
+    real_channels: int | None = None
+    anchor_lag_samples: int = 0
+    output_dtype: str | None = None
+    output_modes: tuple[int, ...] = ()
+    channel_names: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate the declared magnitudes."""
@@ -269,13 +373,56 @@ class TimeConsumerCapabilities:
             "max_history_samples",
             "state_bytes_per_trajectory",
             "state_bytes_per_point",
+            "anchor_lag_samples",
         ):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be non-negative")
+        if self.real_channels is not None and self.real_channels < 0:
+            raise ValueError("real_channels must be non-negative")
         if self.requires_sampling_stride is not None and (
             self.requires_sampling_stride < 1
         ):
             raise ValueError("requires_sampling_stride must be a positive integer")
+
+
+@dataclass(frozen=True)
+class TimeStreamingInputSchema:
+    """What the planner knows about the input stream of one time node.
+
+    Passed to the final declaration/capability resolvers, so declarations that
+    depend on the input schema (``modes=None`` meaning "every recorded mode")
+    resolve against the actual stream instead of a placeholder count.
+    ``modes`` are the channel labels of the incoming stream, ``channels`` its
+    count, ``dtype`` its sample dtype and ``planned_samples`` the sample count
+    the plan propagates to this node.
+    """
+
+    label: str
+    modes: tuple[int, ...]
+    channels: int
+    dtype: str
+    n_traj: int = 1
+    dt: float = 0.0
+    t0: float = 0.0
+    planned_samples: int = 0
+    record_modes: tuple[int, ...] = ()
+    record_channels: int = 0
+    channel_names: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Normalize the channel labels and count."""
+        modes = tuple(int(mode) for mode in self.modes)
+        object.__setattr__(self, "modes", modes)
+        object.__setattr__(self, "channel_names", tuple(self.channel_names))
+        object.__setattr__(self, "units", tuple(self.units))
+        if int(self.channels) != len(modes):
+            if self.modes and self.channels:
+                raise ValueError(
+                    f"TimeStreamingInputSchema declares channels={self.channels} "
+                    f"for {len(modes)} channel modes"
+                )
+            object.__setattr__(self, "channels", len(modes))
 
 
 @runtime_checkable
@@ -399,7 +546,9 @@ class TimeConsumerSupport:
     consumer: Any
 
 
-def time_consumer_support(analyser: Any, *, label: str) -> TimeConsumerSupport | None:
+def time_consumer_support(
+    analyser: Any, *, label: str, schema: TimeStreamingInputSchema | None = None
+) -> TimeConsumerSupport | None:
     """Return both halves of the time-consumer contract of one analyser.
 
     ``None`` means the analyser does not claim time streaming at all. A claim
@@ -407,6 +556,14 @@ def time_consumer_support(analyser: Any, *, label: str) -> TimeConsumerSupport |
     declaration, raises :class:`TimeConsumerContractError`: the two halves are
     checked against each other at planning time so that a declared capability
     can never run on a missing implementation.
+
+    With ``schema`` the configuration declaration is resolved into its *final*
+    declaration through the analyser's ``resolve_time_streaming`` hook (and the
+    consumer's ``resolve_capabilities`` hook), and the contract is checked
+    again on that final layer. A declaration that depends on the input schema
+    (``modes=None`` means "all recorded modes") is therefore sized from the
+    actual stream, and a disagreement between the final declaration and the
+    implementation is still refused.
     """
     provider = getattr(analyser, "execution_capabilities", None)
     if not callable(provider):
@@ -459,11 +616,56 @@ def time_consumer_support(analyser: Any, *, label: str) -> TimeConsumerSupport |
             "TimeConsumerCapabilities"
         )
     _check_consistency(label, declaration, implementation)
+    if schema is not None:
+        declaration = _resolve_declaration(label, analyser, declaration, schema)
+        implementation = _resolve_capabilities(label, consumer, implementation, schema)
+        if not isinstance(implementation, TimeConsumerCapabilities):
+            raise TimeConsumerContractError(
+                f"time consumer of analyser {label!r} returned "
+                f"{type(implementation).__name__} from resolve_capabilities(); "
+                "expected TimeConsumerCapabilities"
+            )
+        _check_consistency(label, declaration, implementation)
     return TimeConsumerSupport(
         declaration=declaration,
         capabilities=implementation,
         consumer=consumer,
     )
+
+
+def _resolve_declaration(
+    label: str, analyser: Any, declaration: Any, schema: TimeStreamingInputSchema
+) -> Any:
+    """Resolve the configuration declaration against the actual input schema."""
+    resolver = getattr(analyser, "resolve_time_streaming", None)
+    if not callable(resolver):
+        return declaration
+    resolved = resolver(schema)
+    if not isinstance(resolved, type(declaration)):
+        raise TimeConsumerContractError(
+            f"analyser {label!r} resolved its time streaming declaration to "
+            f"{type(resolved).__name__}; expected TimeStreamingDeclaration"
+        )
+    return resolved
+
+
+def _resolve_capabilities(
+    label: str,
+    consumer: Any,
+    implementation: TimeConsumerCapabilities,
+    schema: TimeStreamingInputSchema,
+) -> TimeConsumerCapabilities:
+    """Resolve the implementation capabilities against the actual schema."""
+    resolver = getattr(consumer, "resolve_capabilities", None)
+    if not callable(resolver):
+        return implementation
+    resolved = resolver(schema)
+    if not isinstance(resolved, TimeConsumerCapabilities):
+        raise TimeConsumerContractError(
+            f"time consumer of analyser {label!r} resolved its capabilities to "
+            f"{type(resolved).__name__}; expected TimeConsumerCapabilities"
+        )
+    return resolved
 
 
 def _check_consistency(label: str, declaration: Any, implementation: Any) -> None:
@@ -518,6 +720,41 @@ def _check_consistency(label: str, declaration: Any, implementation: Any) -> Non
             f"sampling stride declared {declaration.sampling_stride}, "
             f"implemented {implementation.requires_sampling_stride}"
         )
+    if (
+        implementation.real_channels is not None
+        and int(implementation.real_channels) != int(declaration.real_channels)
+    ):
+        deltas.append(
+            f"real_channels declared {declaration.real_channels}, implemented "
+            f"{implementation.real_channels}"
+        )
+    if int(implementation.anchor_lag_samples) != int(declaration.anchor_lag_samples):
+        deltas.append(
+            "anchor_lag_samples "
+            f"declared {declaration.anchor_lag_samples}, implemented "
+            f"{implementation.anchor_lag_samples}"
+        )
+    if (
+        implementation.output_dtype is not None
+        and declaration.output_dtype is not None
+        and implementation.output_dtype != declaration.output_dtype
+    ):
+        deltas.append(
+            f"output dtype declared {declaration.output_dtype}, implemented "
+            f"{implementation.output_dtype}"
+        )
+    for name in ("output_modes", "channel_names", "units"):
+        implemented = tuple(getattr(implementation, name))
+        declared = tuple(getattr(declaration, name))
+        if implemented and declared and implemented != declared:
+            deltas.append(
+                f"{name} declared {list(declared)}, implemented {list(implemented)}"
+            )
+        if implemented and not declared and declaration.real_channels:
+            deltas.append(
+                f"{name} implemented as {list(implemented)} but the declaration "
+                "names no channels"
+            )
     if deltas:
         raise TimeConsumerContractError(
             f"time consumer of analyser {label!r} disagrees with its "

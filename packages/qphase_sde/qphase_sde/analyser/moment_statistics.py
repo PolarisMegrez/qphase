@@ -137,6 +137,24 @@ class MomentStatisticsAnalyser(Analyser):
 
         return MomentStatisticsTimeConsumer(self)
 
+    def resolve_time_streaming(self, schema: Any) -> TimeStreamingDeclaration:
+        """Resolve the declaration against the actual input stream schema.
+
+        ``modes=None`` selects every recorded mode, so only the input schema
+        fixes the channel count, the ``n_modes x n_modes`` joint-moment
+        accumulators and their bounded state size. An explicit mode list is
+        mapped onto the incoming stream's channel labels; modes the stream does
+        not carry stay a planning blocker (the consumer refuses them at run
+        time as well).
+        """
+        config = cast(MomentStatisticsConfig, self.config)
+        if config.modes is None:
+            channels = len(schema.modes)
+        else:
+            incoming = set(int(mode) for mode in schema.modes)
+            channels = sum(1 for mode in config.modes if int(mode) in incoming)
+        return _time_streaming_declaration(config, resolved_channels=channels)
+
     def workspace(self, request: AnalyserWorkspaceRequest) -> AnalyserWorkspaceEstimate:
         config = cast(MomentStatisticsConfig, self.config)
         n_modes = (
@@ -166,14 +184,19 @@ class MomentStatisticsAnalyser(Analyser):
         retained_host_bytes = (
             payload_and_concatenate + jackknife_workspace + batch_count * fixed_payload
         )
+        finalize_host_bytes = retained_host_bytes - trajectory_payload
         if request.backend_name == "cupy":
             return AnalyserWorkspaceEstimate(
                 device_bytes=backend_workspace + summaries,
                 retained_host_bytes=retained_host_bytes,
+                product_host_bytes=trajectory_payload,
+                finalize_host_bytes=finalize_host_bytes,
             )
         return AnalyserWorkspaceEstimate(
             host_bytes=backend_workspace + summaries,
             retained_host_bytes=retained_host_bytes,
+            product_host_bytes=trajectory_payload,
+            finalize_host_bytes=finalize_host_bytes,
         )
 
     def input_requirements(self) -> list[ProductRequirement]:
@@ -601,8 +624,17 @@ def _block_boundaries(n_samples: int, requested: int, minimum: int) -> np.ndarra
     return np.linspace(0, n_samples, count + 1, dtype=int)
 
 
+def _resolved_channel_count(config: MomentStatisticsConfig) -> int | None:
+    """Channel count of the configured selection, or None when unresolved."""
+    if config.modes is None:
+        return None
+    return len(config.modes)
+
+
 def _time_streaming_declaration(
     config: MomentStatisticsConfig,
+    *,
+    resolved_channels: int | None = None,
 ) -> TimeStreamingDeclaration:
     """Bounded-state facts of the moment-statistics time consumer.
 
@@ -611,26 +643,29 @@ def _time_streaming_declaration(
     the *valid* record into ``floor(k * S / K)`` samples, so it needs the final
     length: a possible early stop of the ensemble is not compatible with it and
     the declaration says so instead of segmenting a truncated record.
+
+    ``modes=None`` has no configuration channel count; the *final* declaration
+    resolved against the input schema supplies ``resolved_channels`` (every
+    incoming channel) and sizes the ``O(A^2)`` accumulators from it. Without a
+    schema the declaration stays unresolved (zero channels), so the planner
+    refuses to guess a one-channel state.
     """
     blocks = int(config.time_blocks)
-    if config.modes is None:
-        # The channel count is resolved from the recorded signal at run time;
-        # without it neither the number of moment channels nor the size of the
-        # joint-moment accumulators can be stated, so the declaration reports
-        # zero channels and the planner refuses to size it. Configuring the
-        # modes explicitly makes the bounded state declarable.
-        return TimeStreamingDeclaration(
-            max_lookahead_samples=0,
-            real_channels=0,
-            statistical_blocks=blocks,
-            retains_covariance=True,
-            state_bytes_per_trajectory=0,
-            state_bytes_per_point=0,
-            sampling_stride=None,
-            supports_early_termination=False,
-            requires_known_length=True,
-        )
-    n_modes = len(config.modes)
+    n_modes = _resolved_channel_count(config)
+    if n_modes is None:
+        n_modes = None if resolved_channels is None else int(resolved_channels)
+        if not n_modes:
+            return TimeStreamingDeclaration(
+                max_lookahead_samples=0,
+                real_channels=0,
+                statistical_blocks=blocks,
+                retains_covariance=True,
+                state_bytes_per_trajectory=0,
+                state_bytes_per_point=0,
+                sampling_stride=None,
+                supports_early_termination=False,
+                requires_known_length=True,
+            )
     # Per trajectory: the total sums and the per-segment sums of ``n_i`` and
     # ``n_i n_j``, each with its Neumaier compensation term.
     per_trajectory = 2 * (1 + blocks) * (n_modes + n_modes * n_modes) * 8
