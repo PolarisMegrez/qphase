@@ -219,6 +219,26 @@ class AnalyserWorkspaceRequest:
     estimator that sizes itself from the stream (``modes=None``) can no longer
     be billed for the pre-transform record while the run consumes the
     transformed one.
+
+    Two sample counts are kept apart because they bound different objects:
+
+    ``saved_samples``
+        the **complete** effective sample count of the node's stream (the whole
+        record length, or the whole anchor grid for a node behind a transform).
+        Only a product that really holds the whole stream — a published time
+        series — is billed by it.
+    ``chunk_samples``
+        the largest sample count **one delivery** can hand the node (the chunk
+        capacity, ``time_plan.max_chunk_samples`` for a time-streamed plan and
+        the whole stream for the materialized reference path, which delivers
+        the record in one call). Block-local temporaries of a streaming
+        consumer are billed by this bound and never by the record length.
+
+    ``time_streamed`` states that the node is planned as a time-phase consumer
+    of a streamed plan, so nothing it produces is materialized: a transform's
+    raw output is handed to its successors chunk by chunk. Together with
+    ``chunk_samples`` it lets an estimator tell a published time series from an
+    ephemeral intermediate one.
     """
 
     trajectory_bytes: int
@@ -228,6 +248,23 @@ class AnalyserWorkspaceRequest:
     real_itemsize: int
     backend_name: str
     total_n_traj: int | None = None
+    chunk_samples: int = 0
+    time_streamed: bool = False
+
+    @property
+    def delivery_samples(self) -> int:
+        """Largest sample count one call may hand this node.
+
+        ``chunk_samples`` when the planner resolved a delivery capacity (a
+        time-streamed chunk size), otherwise ``saved_samples``: the
+        materialized reference path hands over the whole stream in one call.
+        """
+        capacity = int(self.chunk_samples)
+        if capacity <= 0:
+            return int(self.saved_samples)
+        if int(self.saved_samples) > 0:
+            return min(capacity, int(self.saved_samples))
+        return capacity
 
 
 @dataclass(frozen=True)

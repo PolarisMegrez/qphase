@@ -12,6 +12,8 @@ Public API
 ----------
 coordinates
     Canonical phase-space real-coordinate conventions.
+multitime
+    Delayed field-product observables: validation, compilation and evaluation.
 observable
     Hermitian quadratic observable spec, validation and backend evaluation.
 ops
@@ -39,6 +41,7 @@ __all__ = [
     "estimate_coherence_carrier",
     "finite_delay",
     "finite_delay_carrier_from_spectrum",
+    "multitime",
     "observable",
     "ops",
     "short_delay",

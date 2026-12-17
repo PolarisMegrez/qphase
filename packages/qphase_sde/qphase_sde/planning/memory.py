@@ -149,6 +149,15 @@ def _stream_real_itemsize(dtype: str | None, fallback: int) -> int:
     return _DTYPE_REAL_ITEMSIZE.get(str(dtype or "").lower(), int(fallback))
 
 
+def _node_stream_phase(phase: Any | None) -> bool:
+    """Whether a resolved node phase is a time-phase consumer of the stream."""
+    if phase is None:
+        return False
+    from .streaming import CHUNK, TIME_REDUCTION
+
+    return str(getattr(phase, "phase", "")) in {CHUNK, TIME_REDUCTION}
+
+
 def _node_workspace_request(
     *,
     trajectory_bytes: int,
@@ -159,6 +168,8 @@ def _node_workspace_request(
     real_itemsize: int,
     backend_name: str,
     phase: Any | None,
+    chunk_samples: int = 0,
+    time_streamed: bool = False,
 ):
     """Build the workspace request of one analyser node.
 
@@ -170,18 +181,28 @@ def _node_workspace_request(
     resolved into phases. One request serves both the budget decision and the
     reported ``NodeExecutionPlan``, so a node cannot be sized from one stream
     and reported against another.
+
+    ``saved_samples`` is the *complete* effective sample count of that stream
+    and ``chunk_samples`` the largest sample count one delivery can hand the
+    node (the plan's chunk capacity). ``time_streamed`` reports whether the
+    node is a time-phase consumer, whose output is never materialized. The two
+    counts are separate parameters on purpose: an unpublished intermediate
+    transform is billed by its delivery capacity, only a product that really
+    holds the whole stream by the complete length.
     """
     from qphase_sde.contracts.analyser import AnalyserWorkspaceRequest
 
     channels = int(n_channels)
     samples = int(saved_samples)
     itemsize = int(real_itemsize)
+    streamed = bool(time_streamed)
     if phase is not None:
         if phase.input_modes:
             channels = len(phase.input_modes)
         if int(phase.planned_samples) > 0:
             samples = int(phase.planned_samples)
         itemsize = _stream_real_itemsize(phase.input_dtype, itemsize)
+        streamed = streamed and _node_stream_phase(phase)
     return AnalyserWorkspaceRequest(
         trajectory_bytes=int(trajectory_bytes),
         n_traj=int(n_traj),
@@ -190,6 +211,8 @@ def _node_workspace_request(
         real_itemsize=itemsize,
         backend_name=backend_name,
         total_n_traj=int(total_n_traj),
+        chunk_samples=int(chunk_samples),
+        time_streamed=streamed,
     )
 
 
@@ -204,6 +227,8 @@ def _analyzer_workspace_bytes(
     real_itemsize: int,
     backend_name: str,
     phases: dict[str, Any] | None = None,
+    chunk_samples: int = 0,
+    time_streamed: bool = False,
 ) -> _AnalyserWorkspace:
     """Estimate per-point analyser memory by location and lifetime.
 
@@ -235,6 +260,8 @@ def _analyzer_workspace_bytes(
             real_itemsize=real_itemsize,
             backend_name=backend_name,
             phase=resolved.get(name),
+            chunk_samples=chunk_samples,
+            time_streamed=time_streamed,
         )
         workspace = _single_analyser_workspace(
             name,
@@ -344,6 +371,8 @@ def analyser_workspace(
     real_itemsize: int,
     backend_name: str,
     phase: Any | None = None,
+    chunk_samples: int = 0,
+    time_streamed: bool = False,
 ) -> _AnalyserWorkspace:
     """Estimate one analyser's per-point workspace for a plan report.
 
@@ -360,6 +389,8 @@ def analyser_workspace(
         real_itemsize=real_itemsize,
         backend_name=backend_name,
         phase=phase,
+        chunk_samples=chunk_samples,
+        time_streamed=time_streamed,
     )
     return _single_analyser_workspace(
         name,

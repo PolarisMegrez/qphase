@@ -530,6 +530,157 @@ materializing a quadratic-observable time series. Time blocks diagnose drift
 and are not treated as independent samples. No phase-space ordering correction
 is applied.
 
+## `multitime_observable`
+
+Real sampled observables composed from delayed products of complex field
+amplitudes:
+
+```text
+y_c(t_n) = sum_terms  scale * project_part( prod_factors alpha_mode(n + lag) )
+```
+
+```yaml
+analyser:
+  multitime_observable:
+    units: "1"
+    observables:
+      phase:
+        - factors:
+            - {mode: 0, conjugate: true}
+            - {mode: 0, lag: 1}
+          part: angle
+          scale: -1
+      power:
+        - factors: [{mode: 0, conjugate: true}, {mode: 0}]
+```
+
+Every channel is a sum of real terms. A term multiplies a non-empty list of
+field samples, optionally conjugated, projects the product with `real`, `imag`,
+`abs` or `angle`, and multiplies by a finite real `scale`. `mode` is a physical
+mode index, `lag` a non-negative forward delay in sampled signal indices and
+`conjugate` whether that factor enters conjugated. Defaults: lag `0`, part
+`real`, scale `1`, units `"1"`. `angle` is the principal argument in radians
+with the branch cut on the negative real axis (`arctan2`); a phase is never
+unwrapped across anchors.
+
+**Anchor grid.** All channels of one instance share one grid: with `S` valid
+samples and a maximum lag `L` over *every* factor of *every* term of *every*
+channel, anchor `n` runs from `0` to `S - L - 1` and reads the samples
+`n .. n + L`. A left sample product and its forward difference therefore stay
+aligned sample by sample, and the trailing `L` samples of a record form no
+anchor. The output product is `sampled_observable` (`value` real, per-trajectory
+`valid_length` = `S - L`, `channel_names`, `channel_units`, `anchor_convention`).
+
+The published format keeps a channel's units in one variable, so channels of
+different physical units need separate instances. The request is compiled once
+into a fixed column selection and a vectorisable expression list; repeated
+products (for example the left product shared by a value channel and its
+difference) are evaluated once per window. Configuration is never interpreted as
+code.
+
+**Time streaming.** The transform is block-local and declares
+`anchor_lag_samples = L` and `max_lookahead_samples = L`: the planner propagates
+`S - L` anchors to its successors. The runtime owns the bounded history window
+(`L + 1` samples); the transform keeps no sample of its own, emits each anchor
+exactly once when its last needed sample arrives and needs no record-sized
+memory, so `chunk_size < L`, an empty chunk and a first chunk without an anchor
+are all legal. It does not need the final record length, so it accepts an early
+stop (a stopped stream emits the anchors it completed). The transform itself
+emits no typed product on the streamed path: its views are handed to its
+successors, and publishing the series would need an incremental writer, which
+V1 does not have — the planner refuses that and `auto` falls back to the
+materialized path.
+
+## `trajectory_statistics`
+
+Per-trajectory, per-segment and ensemble statistics of real sampled channels:
+
+```yaml
+analyser:
+  trajectory_statistics:
+    channels: [phase, power]
+    time_blocks: 4
+    time_chunk_samples: 8192
+    covariance: true
+input_bindings:
+  trajectory_statistics:
+    signal: multitime_observable.multitime_observable
+```
+
+Exactly one source must be configured:
+
+* `channels`: named real channels of an incoming `sampled_observable` time
+  series (for example the product of `multitime_observable`). The channels are
+  resolved by name, so the incoming channel order is irrelevant.
+* `observables`: the same delayed-product request as `multitime_observable`,
+  reduced directly from the field record. No time series is materialized, and
+  the reduction keeps its own share of the maximum lag: with `S` samples and
+  `L` the largest lag it reports `S - L` anchors.
+
+Both paths emit the same product for the same record: same anchor grid, same
+labels and units, same numbers.
+
+**Output variables.** `per_trajectory_sum`, `per_trajectory_mean`,
+`per_trajectory_integral` (sample sum times the *actual* sample interval `h`;
+no trapezoidal endpoint weight), `block_mean` (trajectory, block, channel),
+`block_count` (block), `ensemble_mean`, `ensemble_sem`, `n_samples`, `dt`, `t0`,
+`n_traj`, and with `covariance: true` also `time_covariance` (trajectory,
+channel, channel_2) and `ensemble_covariance` (channel, channel_2). A real scan
+prepends the `scan` axis.
+
+* **Segments** are contiguous over the whole valid sequence and cut at
+  `floor(k * S_valid / time_blocks)`; `time_blocks` larger than the valid sample
+  count leaves empty segments that report `block_count = 0` and `NaN`.
+  `sum(block_count) == n_samples` always. Segments are never averaged against a
+  neighbour of another length.
+* **Integral** = sample sum x `h`, where `h` is the real spacing of the reduced
+  stream (`dt` in the product).
+* **`time_covariance`** is the per-trajectory covariance along time with the
+  valid sample count as divisor (`ddof = 0`), accumulated by the pairwise merge
+  of §7.3 (`n = n1 + n2`, `d = m2 - m1`, `m = m1 + d n2 / n`,
+  `S = S1 + S2 + d dᵀ n1 n2 / n`) so the between-chunk mean difference is
+  preserved instead of being averaged away.
+* **`ensemble_sem`** and **`ensemble_covariance`** use the per-trajectory mean
+  as one observation and `ddof = 1`; a single trajectory keeps `NaN` — an
+  undefined ensemble error is never a zero.
+* Sample counts are 64-bit integers, every accumulator is `float64` whatever
+  precision the integrator runs in, and the accumulators are compensated sums
+  (Neumaier) so a large DC offset with small fluctuations stays stable.
+
+**Trajectory batching.** Batches are merged by global trajectory order; only the
+per-trajectory rows are retained and the ensemble moments are recomputed on the
+complete set after merging. Per-batch standard errors, covariances or nonlinear
+ratios are never averaged.
+
+**Checking a product.** Read `n_samples`, `block_count`, `channel_names` and
+`dt` first, then compare with the record you reduced:
+
+```python
+stats = bundle.products["trajectory_statistics"]
+samples = int(stats.handle("n_samples").materialize())
+counts = stats.handle("block_count").materialize()
+assert int(counts.sum()) == samples          # segment counts sum to the anchors
+assert stats.handle("per_trajectory_sum").shape[1] == len(
+    stats.attributes["channel_names"]
+)
+```
+
+(`per_trajectory_sum` has dims `(trajectory, channel)`; the channel count is
+`shape[1]` and the anchor count is `n_samples`.) For a transform product,
+`valid_length` is the anchor count (`S - L`) and `channel_names` names each
+channel; for one record, `per_trajectory_sum` of the reduction equals the
+transform's `value` summed over time.
+
+**Time streaming.** The reduction folds each chunk into the bounded sufficient
+statistics of one trajectory batch (sums, per-segment sums and counts, optional
+mean and scatter matrix) and emits its product once at the end. Two deliveries
+counts are kept apart: the workspace of a block is bounded by
+`time_chunk_samples` and the delivery capacity, not by the record length.
+Segmentation needs the final record length, so the reduction declares
+`requires_known_length`: an observer that may stop the batch early is a planning
+blocker, and a stream that ends before its planned length is refused instead of
+being published with segments that never matched it.
+
 ## `dist`
 
 Computes marginal distributions of selected modes.

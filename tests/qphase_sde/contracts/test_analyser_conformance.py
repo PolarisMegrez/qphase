@@ -38,6 +38,12 @@ MINIMAL_CONFIGS = {
         "observables": {"n": {"matrix": [[1.0]]}},
         "units": "occupation",
     },
+    "multitime_observable": {
+        "observables": {"power": [{"factors": [{"mode": 0}]}]},
+    },
+    "trajectory_statistics": {
+        "observables": {"power": [{"factors": [{"mode": 0}]}]},
+    },
 }
 
 
@@ -116,6 +122,7 @@ def test_all_production_reducers_declare_retained_workspace():
         "moment_statistics",
         "psd",
         "quadratic_moments",
+        "trajectory_statistics",
     }
     retained: dict[str, AnalyserWorkspaceEstimate] = {}
     request = AnalyserWorkspaceRequest(

@@ -33,7 +33,7 @@ from ..contracts.quantities import SDEQuantity
 from .base import select_mode_columns
 from .observable_transform import validate_mode_indices
 
-__all__ = ["SampledSignal", "read_sampled_signal"]
+__all__ = ["SampledSignal", "read_sampled_signal", "recorded_mode_labels"]
 
 
 @dataclass(frozen=True)
@@ -175,6 +175,29 @@ def _observable_channel_names(point: Dataset, n_channel: int) -> list[str]:
     if len(set(names)) != len(names):
         raise ValueError(f"channel_names must be unique, got {names}")
     return names
+
+
+def recorded_mode_labels(
+    point: Dataset, n_channel: int | None = None
+) -> tuple[int, ...]:
+    """Return the recorded physical mode of each channel column.
+
+    A sampled-observable or trajectory product records its channel labels in
+    the ``mode_indices`` attribute; without it the columns are the identity
+    ``0 .. n_channel - 1``. The labels are validated against the channel axis,
+    so a malformed or non-unique attribute fails here instead of mislabelling
+    a mode. ``n_channel`` defaults to the declared channel axis size, which
+    needs no materialization of the payload.
+    """
+    if n_channel is None:
+        axis = _axis(point, "channel")
+        if axis.size is None:
+            raise ValueError(
+                "sampled-signal product has an open channel axis; the recorded "
+                "mode labels cannot be resolved against it"
+            )
+        n_channel = int(axis.size)
+    return validate_mode_indices(point.attributes.get("mode_indices"), n_channel)
 
 
 def read_sampled_signal(

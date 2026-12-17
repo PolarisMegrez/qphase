@@ -715,18 +715,31 @@ class TimeConsumerSchedule:
         previous one, so comparing the delivered length with the real stream
         length proves every sample arrived once. A normal end must reach both
         the length the stream really produced and the length the plan
-        propagates; an early stop (or a stream of unknown length) only requires
-        the delivered samples to be a prefix of the real ones.
+        propagates; an early stop only requires the delivered samples to be a
+        real prefix of that stream — never more than the upstream produced and
+        never more than the plan propagated.
         """
         delivered = int(self._delivered_stop.get((compiled.node_id, point), 0))
         planned = int(compiled.input_samples)
         if compiled.predecessor is None:
             expected = int(end.valid_samples)
         else:
-            # A transform emits its own stream length; the plan propagates it
-            # as the node's input sample count (a trailing anchor lag included).
+            # A downstream node receives every anchor its predecessor emits, so
+            # the real length of its own stream is exactly what was delivered:
+            # a transform that was stopped before its first anchor delivered
+            # nothing and the node's stream has length zero.
             expected = planned if planned > 0 else delivered
         if end.stopped_early:
+            if compiled.predecessor is not None:
+                # The prefix is real by construction (it is what the
+                # predecessor emitted); it still cannot exceed the plan.
+                if planned <= 0 or delivered <= planned:
+                    return
+                raise StreamedPlanUnavailableError(
+                    f"analyser {compiled.label!r} at scan point {point} received "
+                    f"{delivered} samples from its predecessor, more than the "
+                    f"{planned} the plan propagates for this stopped stream"
+                )
             if delivered <= expected:
                 return
             raise StreamedPlanUnavailableError(
@@ -750,15 +763,23 @@ class TimeConsumerSchedule:
     ) -> TimeChunkEnd:
         """Stream-end facts of one node's own stream.
 
-        A transform can drop trailing anchors, so a successor's stream carries
-        its own valid sample count; the runtime tracks the last sample stop
-        really delivered to the node and reports that instead of the upstream
-        count.
+        A root node's stream *is* the record, whose real length the loop
+        reports in ``end``. A downstream node's stream is what its predecessor
+        emitted: a transform can drop trailing anchors, so the node's valid
+        length is the last anchor stop really delivered — and zero when the
+        upstream stream stopped before emitting any anchor. The upstream record
+        length is never inherited by a downstream node (it would tell a
+        reduction that received no data at all that it saw a whole record).
         """
         delivered = self._delivered_stop.get((compiled.node_id, point))
-        if delivered is None or int(delivered) == int(end.valid_samples):
+        if compiled.predecessor is None:
+            if delivered is None or int(delivered) == int(end.valid_samples):
+                return end
+            return replace(end, valid_samples=int(delivered))
+        length = 0 if delivered is None else int(delivered)
+        if length == int(end.valid_samples):
             return end
-        return replace(end, valid_samples=int(delivered))
+        return replace(end, valid_samples=length)
 
     def finalize(self, end: TimeChunkEnd) -> dict[str, list[dict[str, Any]]]:
         """Drain every transform, then finalize every reducing consumer.

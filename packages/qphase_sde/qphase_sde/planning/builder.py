@@ -303,6 +303,13 @@ def build_execution_plan(
     # The per-trajectory record buffer holds one chunk when the run is
     # time-streamed and the whole record on the materialized reference path.
     record_samples = time_plan.record_samples
+    # The largest sample count one delivery hands a node: the planned chunk
+    # capacity on a streamed plan, and the whole stream (``0``, i.e. "same as
+    # the complete length") on the materialized reference path, which delivers
+    # the record in one call. Every node is billed for block-local temporaries
+    # by this capacity and only for a real whole-stream product by its
+    # complete effective sample count.
+    delivery_samples = int(time_plan.max_chunk_samples) if streamed else 0
 
     trajectory_per_point = _checked_product(
         n_traj,
@@ -512,6 +519,8 @@ def build_execution_plan(
             real_itemsize=real_itemsize,
             backend_name=backend_name,
             phases=node_phases,
+            chunk_samples=delivery_samples,
+            time_streamed=streamed,
         )
         workspace_cache[batch_size] = estimate
         return estimate
@@ -891,6 +900,8 @@ def build_execution_plan(
                 real_itemsize=real_itemsize,
                 backend_name=backend_name,
                 phases=node_phases,
+                chunk_samples=delivery_samples,
+                time_streamed=streamed,
             )
             deferred_device_bytes = final_workspace.device_bytes
             deferred_host_bytes = merged_bytes + final_workspace.host_bytes
@@ -988,6 +999,8 @@ def build_execution_plan(
         real_itemsize=real_itemsize,
         backend_name=backend_name,
         scan_size=scan_size,
+        chunk_samples=delivery_samples,
+        time_streamed=streamed,
     )
     return SDEExecutionPlan(
         scan_size=scan_size,
@@ -1049,6 +1062,8 @@ def _node_plans(
     real_itemsize: int,
     backend_name: str,
     scan_size: int,
+    chunk_samples: int = 0,
+    time_streamed: bool = False,
 ) -> tuple[NodeExecutionPlan, ...]:
     """Describe the phase, lifetimes and bytes of every analyser node."""
     phases = {node.node_id: node for node in scope_phases}
@@ -1097,6 +1112,8 @@ def _node_plans(
                 real_itemsize=real_itemsize,
                 backend_name=backend_name,
                 phase=phases.get(node_id),
+                chunk_samples=chunk_samples,
+                time_streamed=time_streamed,
             )
             if analyser is not None
             else _AnalyserWorkspace()

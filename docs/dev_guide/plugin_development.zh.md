@@ -180,6 +180,82 @@ workspace 时，应使用 `AnalyserExecutionCapabilities` 覆盖
 `workspace()` 中给出主机/设备字节估算。在真正实现公开 accumulator/stream
 协议之前不得声明支持 batching/streaming；这些声明会直接参与内存规划，并非仅作文档。
 
+### 时间流式分析器的最小接口
+
+时间相位分析器必须同时具备契约的**两半**；只有声明没有实现在规划期即被拒绝
+（`TimeConsumerContractError` 转为带定位的 `TimeBlocker`），只有实现没有声明则
+永远不会进入时间相位。
+
+```python
+class MyAnalyser(Analyser):
+    name: ClassVar[str] = "my_analyser"
+    config_schema: ClassVar[type] = MyConfig
+
+    def execution_capabilities(self):
+        return AnalyserExecutionCapabilities(
+            preferred_location="backend",
+            supports_trajectory_batching=True,
+            supports_time_streaming=True,
+            supports_scan_tiling=True,
+            time_streaming=TimeStreamingDeclaration(
+                max_lookahead_samples=1,      # 前向延迟 L（采样单位）
+                real_channels=12,             # 一次物化的通道数 A
+                statistical_blocks=4,         # 统计段数 K
+                retains_covariance=True,      # O(A^2) 累加量
+                state_bytes_per_trajectory=…, # 逐轨迹跨块状态
+                state_bytes_per_point=…,      # 每点跨块状态
+                requires_known_length=True,   # 分段依赖最终长度
+                supports_early_termination=False,
+                sampling_stride=None,         # None 表示使用计划的单一分析网格
+            ),
+        )
+
+    def time_consumer(self):                  # 契约的实现一半
+        return MyTimeConsumer(self)           # capabilities/prepare/consume/
+                                              # finalize/checkpoint/restore
+```
+
+可选钩子：`resolve_time_streaming(schema)` 与消费者的 `resolve_capabilities(schema)`
+按真实输入流（通道数、dtype、样本数）解析**最终**声明，并在最终层再次互检。
+
+**变换**（`kind="transform"`，输出 `TimeSeriesDataset`）从 `consume`/`finalize`
+返回 `TimeChunk` 视图，并声明其输出契约：`anchor_lag_samples`（因缺少未来样本而
+无法产生的尾部锚点数）、`output_modes`、`output_dtype`、`channel_names`、`units`。
+**归约**（`kind="time_reduction"`，输出统计产品）的 `consume` 返回 `None`，
+`finalize` 返回其 typed 产品。两者都必须声明是否保留历史
+（`retains_history` / `max_history_samples`）、能否处理空块、能否接受更短的记录。
+
+#### 所有权与计费规则
+
+* 块的 `samples` 是**借用视图**：下一次融合积分调用就会覆写它。任何在 `consume`
+  之后仍需保留的内容都必须复制（`contracts.streaming.owned_copy`）或折叠进累加量。
+* `sample_start`/`sample_stop` 是本次调用**首次到达**的样本半开区间；已交付过的
+  样本不会再次计入。`ChunkHistory` 携带运行时为保留历史的消费者持有的最近 `L`
+  个样本（容量 `L + 1`）。
+* 跨块状态按 `(node id, 扫描点)` 隔离：不同参数点、批次或 job 之间不得共享，
+  也不得保留块数组的引用。
+* `AnalyserWorkspaceRequest` 区分两个样本数量：`saved_samples` 是该节点流的**完整**
+  有效样本数（只有真正持有整段流的产品——例如已发布的时序——才按它计费），
+  `delivery_samples` 是单次调用最多交付的样本数。块内临时区按后者计费，因此 5000 万
+  步的任务与短记录占用同等工作区。
+* 累加使用 `float64`（或 `complex128`），样本计数至少 64 位；长记录叠加
+  大偏置时使用补偿求和或成对合并。累加量留在样本所在的后端，只在 `finalize`
+  把小摘要回传主机。
+
+#### 必测边界
+
+每个新的时间相位分析器至少要覆盖：
+
+1. 每个统计量的**独立**全记录 NumPy 表达式（§15.1），不能只比较自身的两条路径；
+2. 同一记录在多种分块下结果一致——含单样本块、大于记录的块、空块与素数长度块；
+3. 所有边界：首个锚点、最后一个锚点、不构成锚点的尾部样本、`time_blocks`
+   大于有效样本数；
+4. 单轨迹（集合误差为 `NaN`，不是 `0`）与计数恒等式 `sum(block_count) == n_samples`；
+5. 大偏置叠加小波动，并记录实际达到的精度；
+6. 声明与实现不一致会被拒绝，以及早停被接受（长度无关的消费者）或被拒绝
+   （依赖分段的消费者）；
+7. 超长记录的**仅规划**运行，证明该节点的工作区不随总步数增长。
+
 ### Analyser 实例标签
 
 `analyser` namespace 支持同一注册 implementation 的多个实例。mapping key 是

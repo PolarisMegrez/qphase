@@ -34,7 +34,8 @@ orientation_sign
     rejects ``unsigned`` for phase-signed consumers.
 SDEMomentFamilySchema
     SDE-private, versioned moment family descriptor.
-SPECTRUM_PRODUCT, ALLAN_PRODUCT, MOMENT_FAMILY_PRODUCT, SAMPLED_OBSERVABLE_PRODUCT
+SPECTRUM_PRODUCT, ALLAN_PRODUCT, MOMENT_FAMILY_PRODUCT, SAMPLED_OBSERVABLE_PRODUCT,
+TRAJECTORY_STATISTICS_PRODUCT
     Open product schema templates referenced by the resource manifest.
 """
 
@@ -62,6 +63,7 @@ __all__ = [
     "MOMENT_FAMILY_PRODUCT",
     "SAMPLED_OBSERVABLE_PRODUCT",
     "SPECTRUM_PRODUCT",
+    "TRAJECTORY_STATISTICS_PRODUCT",
     "FrequencyOrientation",
     "SDEMomentFamilySchema",
     "SDEQuantity",
@@ -332,5 +334,101 @@ MOMENT_FAMILY_PRODUCT = ProductSchema(
     ],
     attributes={
         "moment_family": DEFAULT_MOMENT_FAMILY.model_dump(mode="json"),
+    },
+)
+
+#: Open schema of the sampled-channel trajectory statistics product (§7.3):
+#: per-trajectory sums, per-segment means with their real sample counts and the
+#: ensemble moments of the per-trajectory means. The ``trajectory``,
+#: ``block``, ``channel`` and ``channel_2`` axes are the explicit reduction
+#: axes of one parameter point; a real scan prepends ``scan``. A single
+#: trajectory keeps every ensemble uncertainty as ``NaN`` (``ddof = 1`` on one
+#: observation is undefined), and the time covariance divides by the valid
+#: sample count (``ddof = 0``).
+TRAJECTORY_STATISTICS_PRODUCT = ProductSchema(
+    kind=DataKind.STATISTICS,
+    axes=[
+        AxisSchema(name="scan", role=AxisRole.PARAMETER),
+        AxisSchema(name="trajectory", role=AxisRole.REALIZATION),
+        AxisSchema(name="block", role=AxisRole.COMPONENT),
+        AxisSchema(name="channel", role=AxisRole.COMPONENT),
+        AxisSchema(name="channel_2", role=AxisRole.COMPONENT),
+    ],
+    sampling_bases=[SamplingBasisSchema(name="trajectory")],
+    variables=[
+        VariableSchema(
+            name="per_trajectory_sum",
+            dtype="float64",
+            value_domain="real",
+            dims=("scan", "trajectory", "channel"),
+            quantity="trajectory_statistics",
+        ),
+        VariableSchema(
+            name="per_trajectory_mean",
+            dtype="float64",
+            value_domain="real",
+            dims=("scan", "trajectory", "channel"),
+            quantity="trajectory_statistics",
+        ),
+        VariableSchema(
+            name="per_trajectory_integral",
+            dtype="float64",
+            value_domain="real",
+            dims=("scan", "trajectory", "channel"),
+            quantity="trajectory_statistics",
+        ),
+        VariableSchema(
+            name="block_mean",
+            dtype="float64",
+            value_domain="real",
+            dims=("scan", "trajectory", "block", "channel"),
+            quantity="trajectory_statistics",
+        ),
+        VariableSchema(
+            name="ensemble_mean",
+            dtype="float64",
+            value_domain="real",
+            dims=("scan", "channel"),
+            quantity="trajectory_statistics",
+        ),
+        VariableSchema(
+            name="ensemble_sem",
+            dtype="float64",
+            value_domain="real",
+            dims=("scan", "channel"),
+            quantity="trajectory_statistics",
+        ),
+        VariableSchema(
+            name="time_covariance",
+            dtype="float64",
+            value_domain="real",
+            dims=("scan", "trajectory", "channel", "channel_2"),
+            quantity="trajectory_statistics",
+        ),
+        VariableSchema(
+            name="ensemble_covariance",
+            dtype="float64",
+            value_domain="real",
+            dims=("scan", "channel", "channel_2"),
+            quantity="trajectory_statistics",
+        ),
+    ],
+    uncertainties=[
+        UncertaintySchema(
+            target="ensemble_mean",
+            kind="sem",
+            sampling_basis="trajectory",
+            covariance="real",
+            scope="sampling",
+            data_variable="ensemble_sem",
+        )
+    ],
+    attributes={
+        "integral": "sample sum times the actual sample interval",
+        "segment_boundaries": "floor(k * n_samples / time_blocks)",
+        "time_ddof": 0,
+        "ensemble_ddof": 1,
+        "accumulation_dtype": "float64",
+        "sample_count_dtype": "int64",
     },
 )

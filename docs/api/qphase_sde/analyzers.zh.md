@@ -455,6 +455,127 @@ analyser:
 不会物化完整二次型时序。时间块只用于平稳性诊断，不视为独立样本；插件也不
 自动进行相空间排序修正。
 
+## `multitime_observable`
+
+由复振幅的延迟乘积合成的实采样可观测量：
+
+```text
+y_c(t_n) = sum_terms  scale * project_part( prod_factors alpha_mode(n + lag) )
+```
+
+```yaml
+analyser:
+  multitime_observable:
+    units: "1"
+    observables:
+      phase:
+        - factors:
+            - {mode: 0, conjugate: true}
+            - {mode: 0, lag: 1}
+          part: angle
+          scale: -1
+      power:
+        - factors: [{mode: 0, conjugate: true}, {mode: 0}]
+```
+
+每个通道是若干实项之和。一项把非空的因子列表相乘（可按需共轭），用 `real`、
+`imag`、`abs` 或 `angle` 投影，再乘有限实系数 `scale`。`mode` 是物理模式编号，
+`lag` 是采样序号上的非负前向延迟，`conjugate` 表示该因子是否取共轭。默认值：
+lag 为 `0`、part 为 `real`、scale 为 `1`、units 为 `"1"`。`angle` 是主值辐角，
+单位为弧度，支切在负实轴上（`arctan2`）；不会跨锚点展开相位。
+
+**锚点网格。** 一个实例的全部通道共用同一网格：设有效样本数为 `S`、所有通道
+所有项所有因子的最大延迟为 `L`，则锚点 `n` 取 `0 .. S - L - 1`，读取样本
+`n .. n + L`。因此左端乘积与其一步增量逐样本对齐，记录末尾的 `L` 个样本不构成
+锚点。输出产品为 `sampled_observable`（实变量 `value`、逐轨迹
+`valid_length = S - L`、`channel_names`、`channel_units`、`anchor_convention`）。
+
+已发布产品的变量只带一个 units 字段，因此不同物理单位的通道应使用不同实例。
+请求在编译期解析为固定列选择和可向量化的表达式列表；重复乘积（例如值通道与其
+差分共用的左端乘积）在每个窗口只求值一次。配置永远不会被当成代码执行。
+
+**时间流式。** 该变换是块内变换，声明 `anchor_lag_samples = L` 与
+`max_lookahead_samples = L`，规划器向下游传播 `S - L` 个锚点。运行时拥有有界的
+历史窗口（`L + 1` 个样本）；变换自身不保存任何样本，在锚点所需最后一个样本到达
+时恰好输出一次，不需要与记录等长的内存，因此 `chunk_size < L`、空块以及首个
+尚无锚点的块都合法。它不依赖最终记录长度，故接受早停（被提前终止的流输出已经
+完成的锚点）。流式路径上该变换本身不产出 typed 产品：视图直接交给后继；若要发布
+该时序产品需要增量 writer，V1 没有生产级实现，规划期会拒绝该请求，`auto` 回退到
+物化参照路径。
+
+## `trajectory_statistics`
+
+实采样通道的逐轨迹、逐统计段与集合统计：
+
+```yaml
+analyser:
+  trajectory_statistics:
+    channels: [phase, power]
+    time_blocks: 4
+    time_chunk_samples: 8192
+    covariance: true
+input_bindings:
+  trajectory_statistics:
+    signal: multitime_observable.multitime_observable
+```
+
+必须且只能指定一种来源：
+
+* `channels`：来自输入 `sampled_observable` 时序的具名实通道（例如
+  `multitime_observable` 的产品）。通道按名称解析，输入通道顺序无关。
+* `observables`：与 `multitime_observable` 相同的延迟乘积请求，直接从场记录
+  归约。该路径不物化时序，并自带最大滞后：设样本数 `S`、最大延迟 `L`，则报告的
+  锚点数为 `S - L`。
+
+对同一条记录，两条路径产出同一产品：同一锚点网格、同样的标签与单位、同样的数值。
+
+**输出变量。** `per_trajectory_sum`、`per_trajectory_mean`、
+`per_trajectory_integral`（采样和乘以**实际**采样间隔 `h`，不含首末半权）、
+`block_mean`（trajectory、block、channel）、`block_count`（block）、
+`ensemble_mean`、`ensemble_sem`、`n_samples`、`dt`、`t0`、`n_traj`；设置
+`covariance: true` 时另有 `time_covariance`（trajectory、channel、channel_2）
+与 `ensemble_covariance`（channel、channel_2）。真实扫描任务在最前面加 `scan` 轴。
+
+* **统计段**按整个有效序列连续划分，边界为 `floor(k * S_valid / time_blocks)`；
+  `time_blocks` 大于有效样本数时会留下空段，其 `block_count = 0`、均值为 `NaN`。
+  始终满足 `sum(block_count) == n_samples`。不会把不等长的段无权平均。
+* **积分** = 采样和 × `h`，`h` 为被归约流的真实采样间隔（即产品中的 `dt`）。
+* **`time_covariance`** 是沿时间的逐轨迹协方差，分母为有效时间样本数
+  （`ddof = 0`），按 §7.3 的成对合并累计（`n = n1 + n2`、`d = m2 - m1`、
+  `m = m1 + d n2 / n`、`S = S1 + S2 + d dᵀ n1 n2 / n`），从而保留块间均值差，
+  而不是把它平均掉。
+* **`ensemble_sem`** 与 **`ensemble_covariance`** 把每条轨迹的均值作为一个观测、
+  使用 `ddof = 1`；只有一条轨迹时保持 `NaN`——未定义的集合误差不是 0。
+* 样本计数使用 64 位整数，全部累加量为 `float64`（无论积分精度如何），且使用
+  补偿求和（Neumaier），因此大直流偏置叠加小波动时仍稳定。
+
+**轨迹分批。** 各批次按全局轨迹顺序合并；只保留逐轨迹行，合并完成后在完整集合上
+重新计算集合矩。绝不平均各批次的 SEM、协方差或非线性比值。
+
+**核对产品。** 先读 `n_samples`、`block_count`、`channel_names` 与 `dt`，再与被归约的
+记录对照：
+
+```python
+stats = bundle.products["trajectory_statistics"]
+samples = int(stats.handle("n_samples").materialize())
+counts = stats.handle("block_count").materialize()
+assert int(counts.sum()) == samples          # 段计数之和等于有效样本数
+assert stats.handle("per_trajectory_sum").shape[1] == len(
+    stats.attributes["channel_names"]
+)
+```
+
+（`per_trajectory_sum` 的维度是 `(trajectory, channel)`，通道数在 `shape[1]`，
+锚点数在 `n_samples`。）若是变换产品，`valid_length` 即锚点数（`S - L`），
+`channel_names` 逐个命名通道；同一条记录下，归约的 `per_trajectory_sum` 等于变换
+产品 `value` 沿时间求和的结果。
+
+**时间流式。** 归约把每个块折叠进一个轨迹批次的有界充分统计量（和、逐段和与计数、
+可选的均值与散布矩阵），结束时一次性产出产品。两个样本数量彼此分开：块内工作区
+由 `time_chunk_samples` 与单次交付容量决定，不随记录长度增长。分段依赖最终记录
+长度，因此该归约声明 `requires_known_length`：可能提前终止批次的 observer 会在
+规划期被阻断，提前结束的流在运行期被明确拒绝，而不会按从未匹配的分段发布。
+
 ## `dist`
 
 计算所选模式的边缘分布。

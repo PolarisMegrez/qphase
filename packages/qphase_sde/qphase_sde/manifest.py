@@ -145,6 +145,15 @@ MANIFEST = ResourcePackageManifest(
             "joint covariance.",
         ),
         DataProductDeclaration(
+            name="trajectory_statistics",
+            kind="statistics",
+            schema_ref=(
+                "qphase_sde.contracts.quantities:TRAJECTORY_STATISTICS_PRODUCT"
+            ),
+            description="Per-trajectory sums, per-segment means with their "
+            "sample counts and the ensemble moments of sampled real channels.",
+        ),
+        DataProductDeclaration(
             name="peak_candidates",
             kind="statistics",
             schema_ref="qphase_sde.contracts.peaks:PEAK_PRODUCT",
@@ -163,9 +172,13 @@ MANIFEST = ResourcePackageManifest(
     backend_capabilities=BackendCapabilities(
         backends=["numpy", "cupy"],
         devices=["cpu", "cuda"],
-        # No time-streaming reducer exists: trajectory batching is not
-        # streaming, so the package must not claim it.
-        streaming=False,
+        # Time streaming exists: the SDE runtime drives compiled time consumers
+        # chunk by chunk (task book §6), and the manifest must claim what the
+        # package really does. A streamed run still needs a plan whose blockers
+        # are empty — a consumer without the contract, a published chunk-local
+        # product without an incremental writer or an unbounded observer keeps
+        # the job on the materialized reference path.
+        streaming=True,
     ),
     optional_dependencies=[
         OptionalDependencyDeclaration(

@@ -183,6 +183,97 @@ workspace. Do not advertise batching/streaming until the corresponding public
 accumulator/stream protocol is implemented; these declarations control memory
 planning, not only documentation.
 
+### Minimum Interface of a Time-Streaming Analyser
+
+A time-phase analyser needs **both halves** of the contract; a declaration
+without an implementation is refused at planning time
+(`TimeConsumerContractError` → a located `TimeBlocker`), and an implementation
+without a declaration is never time-phase.
+
+```python
+class MyAnalyser(Analyser):
+    name: ClassVar[str] = "my_analyser"
+    config_schema: ClassVar[type] = MyConfig
+
+    def execution_capabilities(self):
+        return AnalyserExecutionCapabilities(
+            preferred_location="backend",
+            supports_trajectory_batching=True,
+            supports_time_streaming=True,
+            supports_scan_tiling=True,
+            time_streaming=TimeStreamingDeclaration(
+                max_lookahead_samples=1,      # forward delay L in samples
+                real_channels=12,             # channels it materializes at once
+                statistical_blocks=4,         # segments K
+                retains_covariance=True,      # O(A^2) accumulator
+                state_bytes_per_trajectory=…, # cross-chunk state per trajectory
+                state_bytes_per_point=…,      # cross-chunk state per point
+                requires_known_length=True,   # segmentation needs the final length
+                supports_early_termination=False,
+                sampling_stride=None,         # None: the plan's analysis grid
+            ),
+        )
+
+    def time_consumer(self):                  # the implementation half
+        return MyTimeConsumer(self)           # capabilities/prepare/consume/
+                                              # finalize/checkpoint/restore
+```
+
+Optional hooks: `resolve_time_streaming(schema)` and the consumer's
+`resolve_capabilities(schema)` resolve the *final* declaration against the
+actual input stream (channel count, dtype, sample count) and are checked again
+against each other.
+
+A **transform** (``kind="transform"``, output a `TimeSeriesDataset`) returns
+`TimeChunk` views from `consume`/`finalize` and declares its output contract:
+`anchor_lag_samples` (trailing anchors that lack future samples),
+`output_modes`, `output_dtype`, `channel_names`, `units`. A **reduction**
+(``kind="time_reduction"``, output a statistics product) returns `None` from
+`consume` and its typed products from `finalize`. Both must state whether they
+retain history (`retains_history` / `max_history_samples`), whether they
+survive an empty chunk, and whether they accept a shorter record.
+
+#### Ownership and accounting rules
+
+* A chunk's `samples` is a **borrowed view**: the next fused integrator call
+  overwrites it. Anything kept beyond `consume` must be copied
+  (`contracts.streaming.owned_copy`) or folded into an accumulator.
+* `sample_start`/`sample_stop` are the half-open range of samples **first
+  reached** by the call; samples already delivered are never counted again.
+  `ChunkHistory` carries the last `L` samples the runtime owns for a retaining
+  consumer (capacity `L + 1`).
+* Cross-chunk state lives per `(node id, scan point)`. Never share it between
+  points, batches or jobs, and never keep a reference to a chunk array.
+* `AnalyserWorkspaceRequest` separates the two sample counts:
+  `saved_samples` is the complete effective sample count of the node's stream
+  (bill only products that really hold the whole stream by it, for example a
+  published time series) and `delivery_samples` the largest count one call
+  hands the node. Block-local temporaries are billed by the latter, so a
+  50-million-step job costs the same workspace as a short one.
+* Accumulate in `float64` (or `complex128`) and count samples in 64-bit
+  integers; use compensated sums or a pairwise merge for a long record with a
+  large offset. Keep the accumulators on the samples' backend and move only the
+  small summaries to the host at `finalize`.
+
+#### Required test boundaries
+
+Every new time analyser must cover at least:
+
+1. an independent full-record NumPy expression of each statistic (§15.1), not
+   only a comparison between two of its own paths;
+2. the same record under several chunkings — including a chunk of one sample,
+   a chunk larger than the record, an empty chunk and a prime length — giving
+   identical results;
+3. every boundary: the first anchor, the last anchor, the trailing samples that
+   form no anchor, and `time_blocks` larger than the valid sample count;
+4. a single trajectory (`NaN` ensemble error, never `0`) and the sample-count
+   identity `sum(block_count) == n_samples`;
+5. a large offset with small fluctuations, with the achieved accuracy recorded;
+6. a declaration/implementation mismatch being refused, and an early stop being
+   accepted (a length-independent consumer) or refused (a segmented one);
+7. a planning-only run of a very long record showing that the node's workspace
+   does not grow with the number of steps.
+
 ### Analyser Instance Labels
 
 The analyser namespace supports multiple instances of one registered

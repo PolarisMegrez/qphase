@@ -63,6 +63,8 @@ dependencies = [
 "analyser.moment_statistics" = "qphase_sde.analyser.moment_statistics:MomentStatisticsAnalyser"
 "analyser.quadratic_moments" = "qphase_sde.analyser.quadratic_moments:QuadraticMomentAnalyser"
 "analyser.observable_transform" = "qphase_sde.analyser.observable_transform:ObservableTransformAnalyser"
+"analyser.multitime_observable" = "qphase_sde.analyser.multitime_observable:MultitimeObservableAnalyser"
+"analyser.trajectory_statistics" = "qphase_sde.analyser.trajectory_statistics:TrajectoryStatisticsAnalyser"
 # Observer plugin
 "observer.first_passage" = "qphase_sde.observer.first_passage:FirstPassageObserver"
 # PSD estimator subplugins

@@ -432,13 +432,19 @@ def test_real_channel_contract_mismatch_is_located():
 
 
 def test_real_readout_plugins_satisfy_the_channel_contract():
-    """The project readouts declare real channels; only their missing time
-    streaming capability blocks them, never a declaration mismatch.
-    """
-    from qphase_sde.planning.streaming import typed_time_scope as scope_of
+    """The migrated readouts declare real channels and are time-streamable.
 
-    from readouts.multitime import MultitimeObservable
-    from readouts.statistics import TrajectoryStatistics
+    The two plugins now come from the SDE package: the channel contract holds
+    and the ``transform -> reduction`` chain has no blocker at all, so the pair
+    of §7.2 is a legal streamed plan instead of a fallback.
+    """
+    from qphase_sde.analyser.multitime_observable import (
+        MultitimeObservableAnalyser as MultitimeObservable,
+    )
+    from qphase_sde.analyser.trajectory_statistics import (
+        TrajectoryStatisticsAnalyser as TrajectoryStatistics,
+    )
+    from qphase_sde.planning.streaming import typed_time_scope as scope_of
 
     transform = MultitimeObservable(
         observables={"lag": [{"factors": [{"mode": 0, "lag": 1}], "part": "real"}]},
@@ -480,10 +486,18 @@ def test_real_readout_plugins_satisfy_the_channel_contract():
     scope = scope_of(
         graph, {"lagged": transform, "summary": reducer}, analysis_stride=1
     )
-    codes = {blocker.code for blocker in scope.blockers}
-    assert codes == {"no_time_streaming"}
+    assert scope.blockers == ()
     assert scope.phase_of("analyser.lagged") == CHUNK
     assert scope.phase_of("analyser.summary") == TIME_REDUCTION
+    lagged = scope.node_phase("analyser.lagged")
+    assert lagged is not None
+    assert lagged.anchor_lag_samples == 1
+    assert lagged.channel_names == ("lag",)
+    assert lagged.units == ("occupation",)
+    summary = scope.node_phase("analyser.summary")
+    assert summary is not None
+    assert summary.input_channel_names == ("lag",)
+    assert summary.input_units == ("occupation",)
 
 
 # ---------------------------------------------------------------------------
