@@ -727,7 +727,7 @@ def test_planner_tiles_production_shape_from_resource_object():
 
     assert plan.scan_tile_size == 1
     assert plan.tile_count == 31
-    assert plan.stream_analysis is True
+    assert plan.analysis_scope == "per_tile"
     assert plan.gpu_memory_fraction == 0.75
     assert plan.memory.full_scan_trajectory_bytes > 20 * 1024**3
     assert plan.budget_bytes == 3 * 1024**3

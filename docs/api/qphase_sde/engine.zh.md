@@ -103,9 +103,11 @@ engine:
 | `"required"` | 只接受时间有界的内存计划。 |
 
 PyYAML 会把裸写的 `off` 解析为布尔 `False`，因此枚举会拒绝布尔值并提示写成
-`time_streaming: "off"`。当前版本把请求的策略记录在执行计划里
-（`time_streaming_requested`、`time_streaming_resolved`、`streaming_blockers`），
-并在 `required` 时明确拒绝，因为时间分块运行时尚未实现。
+`time_streaming: "off"`。执行计划记录请求的策略、解析出的策略以及每一条阻断原因
+（`time_streaming_requested`、`time_streaming_resolved`、`streaming_blockers`，
+以及完整的 `time_plan` 与 `budget` 段）。若不存在时间有界的计划，`required`
+会在规划期、任何分配之前失败。若计划确实解析为流式策略，执行入口会以明确错误
+拒绝，因为本构建尚未接入时间分块运行时；物化参照路径永远不会被拒绝。
 
 ## `mode: analyze`
 

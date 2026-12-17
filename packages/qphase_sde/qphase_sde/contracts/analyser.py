@@ -22,6 +22,8 @@ Public API
 ----------
 AnalyserExecutionCapabilities
     Planner-visible execution capabilities.
+TimeStreamingDeclaration
+    Bounded-state facts of a time-streaming consumer.
 AnalyserWorkspaceRequest
     Shape/dtype facts for workspace estimation.
 AnalyserWorkspaceEstimate
@@ -45,10 +47,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AnalyserDeclarationContract",
-    "AnalyserExecutionContract",
     "AnalyserExecutionCapabilities",
+    "AnalyserExecutionContract",
     "AnalyserWorkspaceEstimate",
     "AnalyserWorkspaceRequest",
+    "TimeStreamingDeclaration",
     "WorkEstimate",
 ]
 
@@ -69,8 +72,74 @@ WorkUnit = Literal[
 
 
 @dataclass(frozen=True)
+class TimeStreamingDeclaration:
+    """Bounded-state facts of one time-streaming consumer.
+
+    The planner reads these declarations to size the time chunk, align
+    multi-time anchors by global sample index and account the working set of a
+    chunk. They are the *only* source of the numbers the time plan reports for
+    an analyser: a consumer that advertises time streaming without a
+    declaration leaves the node time-incapable.
+
+    ``max_lookahead_samples`` is the forward delay ``L`` in sampled signal
+    units (``L = 0`` for a purely causal reduction). ``real_channels`` is the
+    number ``A`` of real observation channels the consumer materializes at
+    once; ``statistical_blocks`` is the statistical segmentation ``K``;
+    ``retains_covariance`` adds the ``O(A^2)`` covariance accumulator.
+    ``state_bytes_per_trajectory`` and ``state_bytes_per_point`` are the
+    cross-chunk accumulators the consumer keeps alive between chunks.
+    ``sampling_stride`` declares the sampling grid the consumer expects;
+    ``None`` means the plan's single analysis grid. ``requires_known_length``
+    marks a consumer whose segmentation needs the final record length, which
+    cannot be combined with a possible early stop.
+    """
+
+    max_lookahead_samples: int = 0
+    real_channels: int = 0
+    statistical_blocks: int = 1
+    retains_covariance: bool = False
+    state_bytes_per_trajectory: int = 0
+    state_bytes_per_point: int = 0
+    sampling_stride: int | None = None
+    supports_early_termination: bool = False
+    requires_known_length: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate the declared magnitudes."""
+        if self.max_lookahead_samples < 0:
+            raise ValueError(
+                "max_lookahead_samples must be non-negative, got "
+                f"{self.max_lookahead_samples}"
+            )
+        if self.real_channels < 0:
+            raise ValueError(
+                f"real_channels must be non-negative, got {self.real_channels}"
+            )
+        if self.statistical_blocks < 1:
+            raise ValueError(
+                f"statistical_blocks must be at least 1, got {self.statistical_blocks}"
+            )
+        if self.state_bytes_per_trajectory < 0 or self.state_bytes_per_point < 0:
+            raise ValueError(
+                "time streaming state sizes must be non-negative, got "
+                f"{self.state_bytes_per_trajectory} and {self.state_bytes_per_point}"
+            )
+        if self.sampling_stride is not None and self.sampling_stride < 1:
+            raise ValueError(
+                f"sampling_stride must be a positive integer, got "
+                f"{self.sampling_stride}"
+            )
+
+
+@dataclass(frozen=True)
 class AnalyserExecutionCapabilities:
-    """Planner-visible execution capabilities of an analyser."""
+    """Planner-visible execution capabilities of an analyser.
+
+    ``supports_time_streaming`` and ``time_streaming`` are checked against each
+    other: a consumer that advertises time streaming must state the bounded
+    state it needs, and one that states a declaration must advertise the
+    capability. Neither half alone enables the time phase.
+    """
 
     preferred_location: Literal["host", "backend", "either"] = "either"
     requires_materialized_time_axis: bool = False
@@ -79,6 +148,26 @@ class AnalyserExecutionCapabilities:
     supports_scan_tiling: bool = False
     supports_masked_or_ragged: bool = False
     deterministic_merge: bool = True
+    time_streaming: TimeStreamingDeclaration | None = None
+
+    def __post_init__(self) -> None:
+        """Require the capability flag and its declaration to agree."""
+        declared = self.time_streaming is not None
+        if declared and not self.supports_time_streaming:
+            raise ValueError(
+                "an analyser that declares a time streaming contract must also "
+                "report supports_time_streaming=True"
+            )
+        if self.supports_time_streaming and not declared:
+            raise ValueError(
+                "supports_time_streaming=True requires a TimeStreamingDeclaration: "
+                "the planner sizes the time chunk and the chunk working set from "
+                "the declared bounded state"
+            )
+        if self.supports_time_streaming and self.requires_materialized_time_axis:
+            raise ValueError(
+                "a time-streaming analyser cannot require the materialized time axis"
+            )
 
 
 @dataclass(frozen=True)

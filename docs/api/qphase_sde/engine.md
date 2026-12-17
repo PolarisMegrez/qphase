@@ -117,10 +117,14 @@ engine:
 | `"required"` | Only accept a time-bounded streaming plan. |
 
 PyYAML parses a bare `off` as boolean `False`, so the enum rejects booleans and
-asks for `time_streaming: "off"`. This build records the requested policy in the
-execution plan (`time_streaming_requested`, `time_streaming_resolved`,
-`streaming_blockers`), and rejects `required` because the time-chunked runtime
-is not implemented yet.
+asks for `time_streaming: "off"`. The execution plan records the requested
+policy, the resolved strategy and every blocker (`time_streaming_requested`,
+`time_streaming_resolved`, `streaming_blockers`, plus the full `time_plan` and
+`budget` sections). `required` fails at planning time, before anything is
+allocated, when no bounded time plan exists. A plan that does resolve to the
+streaming strategy is refused by the execution entry point with an explicit
+error, because this build does not yet wire the time-chunked runtime; the
+materialized reference path is never refused.
 
 ## `mode: analyze`
 

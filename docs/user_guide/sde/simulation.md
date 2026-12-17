@@ -200,7 +200,9 @@ reduces the number of integration steps.
 jobs should leave it unset so current host/device resources determine the batch.
 
 The selected tile size, estimated byte counts, resource budget, and random
-stream strategy are recorded in result metadata under `execution_plan`.
+stream strategy are recorded in result metadata under `execution_plan`, together
+with the time dimension (`time_plan`), the per-node execution phases
+(`node_plans`) and the device/host memory decomposition (`budget`).
 
 ## Online Observers
 

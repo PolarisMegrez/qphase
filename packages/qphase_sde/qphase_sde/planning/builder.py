@@ -1,9 +1,11 @@
 """Assemble an :class:`~..plans.SDEExecutionPlan` for one SDE run.
 
-``build_execution_plan`` combines the resolved time grid, the analyser
-requirements and the memory budget into tiles, trajectory batches and the
-deferred-analyser frontier; the scope helpers classify a compiled product
-graph for tile-phase and batch-phase execution.
+``build_execution_plan`` combines the resolved time grid, the time phase of the
+analyser graph, the memory budget and the execution policy into the three
+independent dimensions of a plan — scan tile, trajectory batch and time chunk.
+The scope helpers classify a compiled product graph for the scan-tile,
+trajectory-batch and time phases; no decision in this module depends on a
+plugin name.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from typing import Any
 from qphase.data import DataKind
 
 from ..contracts.quantities import SDEQuantity
+from .budget import MemoryEntry, build_memory_budget, chunk_working_entries
 from .memory import (
     _MIB,
     _analyzer_capabilities,
@@ -27,15 +30,44 @@ from .memory import (
     _reserve_bytes,
     _tile_capacity,
     _validate_analyser_sampling,
+    analyser_workspace,
 )
 from .plans import (
+    PLANNER_VERSION,
+    NodeExecutionPlan,
     SDEExecutionPlan,
     SDEMemoryEstimate,
     SDEMemoryPlanningError,
     _AnalyserWorkspace,
     resolve_time_grid,
 )
-from .time_grid import mode_columns, recorded_modes
+from .streaming import (
+    CHUNK,
+    SCAN_FINALIZE,
+    TIME_REDUCTION,
+    TRAJECTORY_REDUCTION,
+    NodePhase,
+    typed_time_scope,
+)
+from .streaming import resolve_time_plan as _resolve_time_plan
+from .time_grid import SamplingSchedule, mode_columns, recorded_modes
+
+#: Default persistence provider whose incremental-write capability the planner
+#: checks before promising a streamed product.
+DEFAULT_STORAGE_PROVIDER = "npz/3"
+
+_INPUT_LIFETIME = {
+    CHUNK: "chunk",
+    TIME_REDUCTION: "chunk",
+    TRAJECTORY_REDUCTION: "trajectory",
+    SCAN_FINALIZE: "complete_products",
+}
+_OUTPUT_LIFETIME = {
+    CHUNK: "chunk",
+    TIME_REDUCTION: "trajectory",
+    TRAJECTORY_REDUCTION: "parameter_point",
+    SCAN_FINALIZE: "job_product",
+}
 
 
 def _observer_check_interval(observers: dict[str, Any] | None) -> int | None:
@@ -51,6 +83,27 @@ def _observer_check_interval(observers: dict[str, Any] | None) -> int | None:
             intervals.append(int(interval))
     return min(intervals) if intervals else None
 
+
+def _writer_capability(storage_provider: Any) -> tuple[bool, str, str]:
+    """Return ``(production_ready, provider_id, reason)`` of a writer provider."""
+    from qphase.data import incremental_capabilities
+
+    try:
+        capabilities = incremental_capabilities(storage_provider)
+    except Exception as exc:  # noqa: BLE001 - a missing adapter is a blocker
+        return False, str(storage_provider), f"capability query failed: {exc}"
+    return (
+        capability_available(capabilities),
+        capabilities.provider_id,
+        capabilities.reason,
+    )
+
+
+def capability_available(capabilities: Any) -> bool:
+    """Whether a writer capability record may be relied on in production."""
+    return bool(capabilities.incremental_write and capabilities.production_ready)
+
+
 def build_execution_plan(
     *,
     config: Any,
@@ -63,20 +116,20 @@ def build_execution_plan(
     resources: Any | None,
     device_memory: tuple[int, int] | None = None,
     product_graph: Any | None = None,
+    job: str | None = None,
+    storage_provider: Any = DEFAULT_STORAGE_PROVIDER,
+    writer_capability: Any | None = None,
 ) -> SDEExecutionPlan:
-    """Validate a job and choose an SDE-internal scan tile size.
+    """Validate a job and choose the three execution dimensions of its plan.
 
-    With the compiler-frozen ``product_graph``, a resource-driven multi-tile
-    scan splits the graph into tile-scope nodes (executed per tile) and
-    final-scope nodes (deferred to one post-merge execution on the full-scan
-    products); the plan reports the deferred analysers and accounts their
-    full-scan retention honestly.
+    With the compiler-frozen ``product_graph``, the planner classifies the
+    nodes into the scan-tile, trajectory-batch and time phases and resolves the
+    ``time_streaming`` policy into a :class:`~.plans.TimePlan`. ``required``
+    raises before anything is allocated when the time plan cannot be
+    satisfied; ``auto`` falls back to the materialized record and records every
+    blocker.
     """
-    time_grid = resolve_time_grid(
-        t0=config.t0,
-        t1=config.t1,
-        dt=config.dt,
-    )
+    time_grid = resolve_time_grid(t0=config.t0, t1=config.t1, dt=config.dt)
     steps = time_grid.total_steps
     _validate_analyser_sampling(config, analysers)
 
@@ -108,18 +161,11 @@ def build_execution_plan(
             f"time_streaming must be 'off', 'auto' or 'required', got "
             f"{streaming_requested!r}"
         )
-    streaming_blockers: tuple[str, ...] = ()
-    if streaming_requested != "off":
-        streaming_blockers = (
-            "this build executes the materialized path only: the time-chunked "
-            "runtime (planning of time consumers and chunk delivery) is not "
-            "implemented yet",
-        )
-    if streaming_requested == "required":
-        raise SDEMemoryPlanningError(
-            "time_streaming='required' cannot be satisfied: "
-            f"{streaming_blockers[0]}. Use time_streaming='auto' or 'off'."
-        )
+    schedule = SamplingSchedule(
+        grid=time_grid,
+        analysis_stride=analysis_stride,
+        output_stride=trajectory_stride,
+    )
     real_dtype, real_itemsize = _real_dtype(backend)
     complex_itemsize = real_itemsize * 2
     chunk_steps = max(
@@ -131,10 +177,79 @@ def build_execution_plan(
         # Observers only run at chunk boundaries, so the engine clamps fused
         # chunks to the check cadence; the plan reports the fusion cost.
         effective_chunk_steps = max(1, min(chunk_steps, observer_check_interval_steps))
+    time_chunk_steps = effective_chunk_steps or chunk_steps
+
+    # The logical RNG group size is numerical provenance: per-point streams
+    # are derived per (scan point, absolute group index), so it is fixed by
+    # configuration and never by the memory budget. Physical batches must
+    # cover whole groups to keep results independent of the batch size.
+    logical_rng_group = min(int(config.rng_group_size), n_traj)
+    # Adaptive stepping shares one error-controlled time grid across the
+    # fused array, so any resource partitioning (trajectory batches, scan
+    # tiles or time chunks) would change the numerical result; the planner
+    # rejects it.
+    supports_adaptive = getattr(integrator, "supports_adaptive_step", None)
+    adaptive_active = bool(
+        getattr(config, "adaptive", False)
+        and callable(supports_adaptive)
+        and supports_adaptive()
+    )
+
+    backend_name = _backend_name(backend)
+    analysis_enabled = bool(analysers)
+    # ``trajectory_output`` is the single switch that publishes trajectories.
+    should_keep = output is not None
+    if not analysis_enabled and not should_keep and not observers:
+        raise ValueError(
+            "the SDE job produces nothing: it configures no analyser, no "
+            "observer and no trajectory output. Add an analyser or set "
+            "trajectory_output: {stride: <integration steps>}."
+        )
+
+    # -- time dimension ------------------------------------------------------
+    scope = (
+        typed_time_scope(
+            product_graph,
+            analysers,
+            analysis_stride=analysis_stride,
+            sample_dt=float(config.dt) * analysis_stride,
+            observers_present=bool(observers),
+            job=job,
+        )
+        if product_graph is not None
+        else None
+    )
+    if writer_capability is not None:
+        writer_available = capability_available(writer_capability)
+        writer_provider = str(getattr(writer_capability, "provider_id", "custom"))
+        writer_reason = str(getattr(writer_capability, "reason", ""))
+    else:
+        writer_available, writer_provider, writer_reason = _writer_capability(
+            storage_provider
+        )
+    time_plan = _resolve_time_plan(
+        requested=streaming_requested,
+        schedule=schedule,
+        chunk_steps=time_chunk_steps,
+        total_steps=steps,
+        scope=scope,
+        analysers_present=analysis_enabled,
+        adaptive=adaptive_active,
+        trajectory_output_published=should_keep,
+        writer_available=writer_available,
+        writer_provider=writer_provider,
+        writer_reason=writer_reason,
+        job=job,
+    )
+    streamed = time_plan.streaming
+    # The per-trajectory record buffer holds one chunk when the run is
+    # time-streamed and the whole record on the materialized reference path.
+    record_samples = time_plan.record_samples
+    history_samples = time_plan.max_lag_samples
 
     trajectory_per_point = _checked_product(
         n_traj,
-        saved_samples,
+        record_samples,
         n_record_modes,
         complex_itemsize,
         label="trajectory",
@@ -153,7 +268,13 @@ def build_execution_plan(
         real_itemsize,
         label="noise workspace",
     )
-    backend_name = _backend_name(backend)
+    materialized_per_point = _checked_product(
+        n_traj,
+        saved_samples,
+        n_record_modes,
+        complex_itemsize,
+        label="materialized trajectory",
+    )
     trajectory_analysers = _trajectory_analysers(analysers)
     batch_local: frozenset[str] = frozenset()
     batch_frontier: frozenset[str] = frozenset()
@@ -161,16 +282,35 @@ def build_execution_plan(
         batch_local, batch_frontier = typed_batch_scope(
             product_graph, analysers, validate=False
         )
-    workspace_analysers = (
-        {
-            node_id.removeprefix("analyser."): analysers[
-                node_id.removeprefix("analyser.")
-            ]
-            for node_id in batch_local
-        }
-        if batch_local
-        else trajectory_analysers
+    time_node_labels = (
+        frozenset(
+            node_id.removeprefix("analyser.") for node_id in scope.time_nodes
+        )
+        if scope is not None
+        else frozenset()
     )
+    if product_graph is not None:
+        if streamed:
+            # A time-streaming node declares its bounded state; the analyser
+            # workspace estimate covers the nodes that run on complete
+            # products (trajectory and scan phases).
+            workspace_analysers = {
+                name: analyser
+                for name, analyser in analysers.items()
+                if name not in time_node_labels
+            }
+        elif batch_local:
+            workspace_analysers = {
+                node_id.removeprefix("analyser."): analysers[
+                    node_id.removeprefix("analyser.")
+                ]
+                for node_id in batch_local
+                if node_id.removeprefix("analyser.") in analysers
+            }
+        else:
+            workspace_analysers = trajectory_analysers
+    else:
+        workspace_analysers = trajectory_analysers
     budget_kind, budget, available, total, fraction = _memory_budget(
         backend_name,
         resources,
@@ -181,15 +321,7 @@ def build_execution_plan(
     host_reserve = _reserve_bytes(host_budget)
     device_budget = budget if backend_name == "cupy" else None
     device_reserve = reserve if backend_name == "cupy" else 0
-    analysis_enabled = bool(analysers)
-    # ``trajectory_output`` is the single switch that publishes trajectories.
-    should_keep = output is not None
-    if not analysis_enabled and not should_keep and not observers:
-        raise ValueError(
-            "the SDE job produces nothing: it configures no analyser, no "
-            "observer and no trajectory output. Add an analyser or set "
-            "trajectory_output: {stride: <integration steps>}."
-        )
+
     if product_graph is not None:
         incremental = bool(batch_local and batch_frontier)
     else:
@@ -206,25 +338,56 @@ def build_execution_plan(
         )
     batching_mode = str(getattr(config, "trajectory_batching", "auto"))
     requested_batch = getattr(config, "trajectory_batch_size", None)
-    # The logical RNG group size is numerical provenance: per-point streams
-    # are derived per (scan point, absolute group index), so it is fixed by
-    # configuration and never by the memory budget. Physical batches must
-    # cover whole groups to keep results independent of the batch size.
-    logical_rng_group = min(int(config.rng_group_size), n_traj)
-    # Adaptive stepping shares one error-controlled time grid across the
-    # fused array, so any resource partitioning (trajectory batches or scan
-    # tiles) would change the numerical result; the planner rejects it.
-    supports_adaptive = getattr(integrator, "supports_adaptive_step", None)
-    adaptive_active = bool(
-        getattr(config, "adaptive", False)
-        and callable(supports_adaptive)
-        and supports_adaptive()
-    )
     trajectory_batch = n_traj
-    per_trajectory_work = (
-        trajectory_per_point + state_per_point + noise_per_point
-    ) // n_traj
     workspace_cache: dict[int, _AnalyserWorkspace] = {}
+    working_cache: dict[int, tuple[MemoryEntry, ...]] = {}
+
+    def working_entries(batch_size: int) -> tuple[MemoryEntry, ...]:
+        """Simultaneously live working objects of one point at a batch size."""
+        cached = working_cache.get(batch_size)
+        if cached is not None:
+            return cached
+        entries = chunk_working_entries(
+            backend_name=backend_name,
+            batch_size=batch_size,
+            time_chunk_steps=(time_chunk_steps if streamed else chunk_steps),
+            record_samples=record_samples,
+            n_record_modes=n_record_modes,
+            noise_dim=int(model.noise_dim),
+            complex_itemsize=complex_itemsize,
+            real_itemsize=real_itemsize,
+            group_size=logical_rng_group,
+            streamed=streamed,
+            history_samples=history_samples if streamed else 0,
+            chunk_real_channels=(
+                0 if scope is None or not streamed else scope.chunk_real_channels
+            ),
+            statistics_channels=(
+                0 if scope is None or not streamed else scope.statistics_channels
+            ),
+            statistical_blocks=(
+                1 if scope is None or not streamed else scope.statistical_blocks
+            ),
+            retains_covariance=bool(
+                scope is not None and streamed and scope.retains_covariance
+            ),
+            state_bytes_per_trajectory=(
+                0 if scope is None or not streamed else scope.state_bytes_per_trajectory
+            ),
+            state_bytes_per_point=(
+                0 if scope is None or not streamed else scope.state_bytes_per_point
+            ),
+        )
+        working_cache[batch_size] = entries
+        return entries
+
+    def working_for(batch_size: int) -> tuple[int, int]:
+        """Return the ``(device, host)`` working bytes of one scan point."""
+        entries = working_entries(batch_size)
+        return (
+            sum(entry.device_bytes for entry in entries),
+            sum(entry.host_bytes for entry in entries),
+        )
 
     def workspace_for(batch_size: int) -> _AnalyserWorkspace:
         cached = workspace_cache.get(batch_size)
@@ -235,7 +398,7 @@ def build_execution_plan(
             workspace_analysers,
             n_traj=batch_size,
             total_n_traj=n_traj,
-            saved_samples=saved_samples,
+            saved_samples=record_samples,
             n_record_modes=n_record_modes,
             real_itemsize=real_itemsize,
             backend_name=backend_name,
@@ -247,12 +410,10 @@ def build_execution_plan(
         estimate = workspace_for(batch_size)
         device_analyser = estimate.device_bytes + estimate.retained_device_bytes
         host_analyser = estimate.host_bytes + estimate.retained_host_bytes
-        work = per_trajectory_work * batch_size
+        work_device, work_host = working_for(batch_size)
         return (
-            device_reserve
-            + device_analyser
-            + (work if backend_name == "cupy" else 0),
-            host_reserve + host_analyser + (work if backend_name != "cupy" else 0),
+            device_reserve + device_analyser + work_device,
+            host_reserve + host_analyser + work_host,
         )
 
     def batch_fits(batch_size: int) -> bool:
@@ -357,31 +518,20 @@ def build_execution_plan(
             "stepping"
         )
     trajectory_batch_count = math.ceil(n_traj / trajectory_batch)
-    stream_analysis = (
-        analysis_enabled
-        and not should_keep
-        and (scan_size > 1 or trajectory_batch_count > 1)
-    )
 
     batch_workspace = workspace_for(trajectory_batch)
     retained_device_per_point = batch_workspace.retained_device_bytes
     retained_host_per_point = batch_workspace.retained_host_bytes
-    working_per_point = per_trajectory_work * trajectory_batch
+    working_device_per_point, working_host_per_point = working_for(trajectory_batch)
     analyzer_device_per_point = (
         batch_workspace.device_bytes + retained_device_per_point
     )
     analyzer_host_per_point = batch_workspace.host_bytes + retained_host_per_point
-    device_per_point = analyzer_device_per_point + (
-        working_per_point if backend_name == "cupy" else 0
-    )
-    host_per_point = analyzer_host_per_point + (
-        working_per_point if backend_name != "cupy" else 0
-    )
-    can_tile = trajectory_batch_count > 1 or stream_analysis
+    device_per_point = analyzer_device_per_point + working_device_per_point
+    host_per_point = analyzer_host_per_point + working_host_per_point
+    can_tile = trajectory_batch_count > 1 or (analysis_enabled and not should_keep)
 
-    device_capacity = _tile_capacity(
-        device_budget, device_reserve, device_per_point
-    )
+    device_capacity = _tile_capacity(device_budget, device_reserve, device_per_point)
     host_capacity = _tile_capacity(host_budget, host_reserve, host_per_point)
     capacity = min(scan_size, device_capacity, host_capacity)
     if capacity < 1:
@@ -402,9 +552,7 @@ def build_execution_plan(
         tile_size = scan_size
         required_device = device_reserve + device_per_point * scan_size
         required_host = host_reserve + host_per_point * scan_size
-        device_exceeded = (
-            device_budget is not None and required_device > device_budget
-        )
+        device_exceeded = device_budget is not None and required_device > device_budget
         host_exceeded = host_budget is not None and required_host > host_budget
         if device_exceeded or host_exceeded:
             required = required_device if device_exceeded else required_host
@@ -491,7 +639,7 @@ def build_execution_plan(
                 {name: analysers[name] for name in deferred_analysers},
                 n_traj=n_traj,
                 total_n_traj=n_traj,
-                saved_samples=saved_samples,
+                saved_samples=record_samples,
                 n_record_modes=n_record_modes,
                 real_itemsize=real_itemsize,
                 backend_name=backend_name,
@@ -500,8 +648,8 @@ def build_execution_plan(
             deferred_host_bytes = merged_bytes + final_workspace.host_bytes
 
     retained_host_trajectory = (
-        trajectory_per_point * scan_size
-        if backend_name == "cupy" and should_keep
+        materialized_per_point * scan_size
+        if backend_name == "cupy" and should_keep and not streamed
         else 0
     )
     device_fixed = device_reserve + deferred_device_bytes
@@ -534,9 +682,7 @@ def build_execution_plan(
         tile_count = math.ceil(scan_size / tile_size)
 
     device_peak = (
-        device_fixed + device_per_point * tile_size
-        if backend_name == "cupy"
-        else 0
+        device_fixed + device_per_point * tile_size if backend_name == "cupy" else 0
     )
     host_peak = host_fixed + host_per_point * tile_size
     peak = device_peak if backend_name == "cupy" else host_peak
@@ -564,6 +710,29 @@ def build_execution_plan(
             "trajectory_output: null, or use analysers that support "
             "trajectory batching."
         )
+    analysis_scope = (
+        "per_tile"
+        if analysis_enabled
+        and not should_keep
+        and (tile_count > 1 or trajectory_batch_count > 1)
+        else "full_scan"
+    )
+    budget_report = build_memory_budget(
+        backend_name=backend_name,
+        working_entries=working_entries(trajectory_batch),
+        tile_size=tile_size,
+        analyser_device_bytes=analyzer_device_per_point * tile_size,
+        analyser_host_bytes=analyzer_host_per_point * tile_size,
+        deferred_device_bytes=deferred_device_bytes,
+        deferred_host_bytes=deferred_host_bytes,
+        retained_host_trajectory_bytes=retained_host_trajectory,
+        device_reserve_bytes=device_reserve,
+        host_reserve_bytes=host_reserve,
+        device_budget_bytes=device_budget,
+        host_budget_bytes=host_budget,
+        materialized_record_bytes=materialized_per_point,
+        materialized_scan_bytes=materialized_per_point * scan_size,
+    )
     memory = SDEMemoryEstimate(
         trajectory_bytes_per_point=trajectory_per_point,
         state_bytes_per_point=state_per_point,
@@ -576,10 +745,23 @@ def build_execution_plan(
         analyzer_host_workspace_bytes=analyzer_host_per_point * tile_size,
         reserve_bytes=reserve,
         host_reserve_bytes=host_reserve,
-        full_scan_trajectory_bytes=trajectory_per_point * scan_size,
+        full_scan_trajectory_bytes=materialized_per_point * scan_size,
         estimated_peak_bytes=peak,
         estimated_device_peak_bytes=device_peak,
         estimated_host_peak_bytes=host_peak,
+    )
+    node_plans = _node_plans(
+        product_graph=product_graph,
+        analysers=analysers,
+        scope_phases=scope.phases if scope is not None else (),
+        trajectory_bytes=trajectory_per_point,
+        trajectory_batch=trajectory_batch,
+        n_traj=n_traj,
+        record_samples=record_samples,
+        n_record_modes=n_record_modes,
+        real_itemsize=real_itemsize,
+        backend_name=backend_name,
+        scan_size=scan_size,
     )
     return SDEExecutionPlan(
         scan_size=scan_size,
@@ -605,12 +787,16 @@ def build_execution_plan(
         available_host_bytes=host_available,
         host_total_bytes=host_total,
         gpu_memory_fraction=fraction,
-        stream_analysis=stream_analysis,
+        analysis_scope=analysis_scope,
+        time_plan=time_plan,
+        budget=budget_report,
+        node_plans=node_plans,
+        planner_version=PLANNER_VERSION,
         # Every execution path derives per-point streams from
-        # (master seed, scan point, logical group index): fused, tiled, and
-        # trajectory-batched runs of the same configuration draw identical
-        # streams, including a short tail group when the group size does not
-        # divide n_traj.
+        # (master seed, scan point, logical group index): fused, tiled,
+        # trajectory-batched and time-chunked runs of the same configuration
+        # draw identical streams, including a short tail group when the group
+        # size does not divide n_traj.
         rng_strategy="logical_trajectory_group_seedsequence_v1",
         memory=memory,
         observer_check_interval_steps=observer_check_interval_steps,
@@ -618,10 +804,129 @@ def build_execution_plan(
         deferred_analysers=deferred_analysers,
         trajectory_stride=trajectory_stride,
         trajectory_samples=trajectory_samples,
-        time_streaming_requested=streaming_requested,
-        time_streaming_resolved="materialized",
-        streaming_blockers=streaming_blockers,
+        time_streaming_requested=time_plan.requested,
+        time_streaming_resolved=time_plan.strategy,
+        streaming_blockers=tuple(
+            blocker.describe() for blocker in time_plan.blockers
+        ),
     )
+
+
+def _node_plans(
+    *,
+    product_graph: Any | None,
+    analysers: dict[str, Any],
+    scope_phases: tuple[NodePhase, ...],
+    trajectory_bytes: int,
+    trajectory_batch: int,
+    n_traj: int,
+    record_samples: int,
+    n_record_modes: int,
+    real_itemsize: int,
+    backend_name: str,
+    scan_size: int,
+) -> tuple[NodeExecutionPlan, ...]:
+    """Describe the phase, lifetimes and bytes of every analyser node."""
+    phases = {node.node_id: node for node in scope_phases}
+    plans: list[NodeExecutionPlan] = []
+    if product_graph is not None:
+        sources: dict[str, dict[str, str]] = {}
+        for binding in product_graph.external_inputs:
+            sources.setdefault(binding.consumer, {})[binding.requirement] = (
+                f"{binding.source}.{binding.product}"
+            )
+        for edge in product_graph.edges:
+            sources.setdefault(edge.consumer, {})[edge.requirement] = (
+                f"analyser.{edge.producer.removeprefix('analyser.')}:{edge.product}"
+            )
+        published: dict[str, set[str]] = {
+            node.node_id: set(node.publish_outputs) for node in product_graph.nodes
+        }
+        for node_id, names in product_graph.terminal_outputs().items():
+            published[node_id].update(names)
+        nodes = list(product_graph.nodes)
+    else:
+        sources = {}
+        published = {}
+        nodes = []
+
+    def record(
+        node_id: str,
+        label: str,
+        phase: str,
+        inputs: tuple[str, ...],
+        outputs: tuple[str, ...],
+        names: tuple[str, ...],
+    ) -> None:
+        analyser = analysers.get(label)
+        workspace = (
+            analyser_workspace(
+                label,
+                analyser,
+                trajectory_bytes=max(
+                    1, trajectory_bytes * trajectory_batch // max(1, n_traj)
+                ),
+                n_traj=trajectory_batch,
+                total_n_traj=n_traj,
+                saved_samples=record_samples,
+                n_record_modes=n_record_modes,
+                real_itemsize=real_itemsize,
+                backend_name=backend_name,
+            )
+            if analyser is not None
+            else _AnalyserWorkspace()
+        )
+        source = phases.get(node_id)
+        cross_chunk = 0
+        if source is not None:
+            cross_chunk = (
+                source.state_bytes_per_trajectory * trajectory_batch
+                + source.state_bytes_per_point
+            )
+        retained = workspace.retained_device_bytes + workspace.retained_host_bytes
+        plans.append(
+            NodeExecutionPlan(
+                node_id=node_id,
+                analyser=label,
+                phase=phase,
+                inputs=inputs,
+                outputs=outputs,
+                published=names,
+                input_lifetime=_INPUT_LIFETIME.get(phase, "complete_products"),
+                output_lifetime=_OUTPUT_LIFETIME.get(phase, "job_product"),
+                cross_chunk_state_bytes=cross_chunk,
+                workspace_device_bytes=workspace.device_bytes,
+                workspace_host_bytes=workspace.host_bytes,
+                retained_device_bytes=workspace.retained_device_bytes,
+                retained_host_bytes=workspace.retained_host_bytes,
+                accumulated_bytes=retained * scan_size,
+                final_product_bytes=retained,
+            )
+        )
+
+    for node in nodes:
+        label = node.node_id.removeprefix("analyser.")
+        source = phases.get(node.node_id)
+        record(
+            node.node_id,
+            label,
+            "scan_finalize" if source is None else source.phase,
+            tuple(sorted(sources.get(node.node_id, {}).values())),
+            tuple(output.name for output in node.outputs),
+            tuple(sorted(published.get(node.node_id, set()))),
+        )
+    if not nodes:
+        for label in sorted(analysers):
+            record(
+                f"analyser.{label}",
+                label,
+                SCAN_FINALIZE,
+                (),
+                (label,),
+                (),
+            )
+    return tuple(plans)
+
 
 def typed_scan_scope(
     graph: Any, analysers: dict[str, Any]
@@ -650,6 +955,7 @@ def typed_scan_scope(
             tile_scope.add(node.node_id)
     all_nodes = {node.node_id for node in graph.nodes}
     return frozenset(tile_scope), frozenset(all_nodes - tile_scope)
+
 
 def typed_batch_scope(
     graph: Any,
@@ -730,6 +1036,7 @@ def typed_batch_scope(
             )
         return frozenset(), frozenset()
     return frozenset(local), frozenset(frontier)
+
 
 def _trajectory_analysers(analysers: dict[str, Any]) -> dict[str, Any]:
     """Select graph-frontier analysers that consume trajectory products."""

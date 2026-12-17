@@ -28,6 +28,7 @@ from qphase_sde.integrator.base import Integrator
 from qphase_sde.model import model_params
 from qphase_sde.planning import (
     SDEExecutionPlan,
+    StreamedPlanUnavailableError,
     build_execution_plan,
     resolve_time_grid,
 )
@@ -553,6 +554,11 @@ class Engine(EngineBase):
             observers=observers,
             resources=getattr(context, "resources", None),
             product_graph=graph,
+            job=(
+                None
+                if context is None
+                else getattr(context, "metadata", {}).get("job_name")
+            ),
         )
         plan_payload = plan.to_dict()
         log.info("SDE execution plan: %s", plan_payload)
@@ -567,13 +573,25 @@ class Engine(EngineBase):
                 metadata={"execution_plan": plan_payload},
                 importance="normal",
             )
+        if plan.time_plan is not None and plan.time_plan.streaming:
+            # The planner resolves a time-streamed plan as soon as the
+            # analyser declarations allow it; the chunked runtime that would
+            # execute such a plan arrives with M3. Planning and execution may
+            # only disagree in this direction: an explicit refusal, never a
+            # silent materialized run of a streamed plan.
+            raise StreamedPlanUnavailableError(
+                "the plan resolved to a time-streamed strategy, but this build "
+                "does not wire the time-chunked runtime yet: the SDE execution "
+                "entry point cannot run a time-streamed plan. Set "
+                'time_streaming: "off" to ask for the materialized reference '
+                "path explicitly, or use analysers that do not declare time "
+                "streaming."
+            )
         if grid is not None:
             from qphase_sde.runtime.scan import SDEParameterGridAdapter
 
             adapter = SDEParameterGridAdapter(self, grid)
-            if plan.stream_analysis and (
-                plan.tile_count > 1 or plan.trajectory_batch_count > 1
-            ):
+            if plan.analysis_scope == "per_tile":
                 return _run_scan_tiled_typed(
                     self,
                     data,

@@ -153,7 +153,6 @@ def _analyzer_workspace_bytes(
     declared explicitly.
     """
     from qphase_sde.contracts.analyser import (
-        AnalyserWorkspaceEstimate,
         AnalyserWorkspaceRequest,
     )
 
@@ -171,56 +170,111 @@ def _analyzer_workspace_bytes(
     retained_device_total = 0
     retained_host_total = 0
     for name, analyser in analysers.items():
-        estimator_fn = getattr(analyser, "workspace", None)
-        if callable(estimator_fn):
-            estimate = estimator_fn(request)
-            if not isinstance(estimate, AnalyserWorkspaceEstimate):
-                raise TypeError(
-                    f"analyser {name!r} returned an invalid workspace estimate"
-                )
-            device_total += max(0, int(estimate.device_bytes))
-            host_total += max(0, int(estimate.host_bytes))
-            retained_device_total += max(
-                0, int(estimate.retained_device_bytes)
-            )
-            retained_host_total += max(0, int(estimate.retained_host_bytes))
-            continue
-        estimator = getattr(analyser, "estimator", None)
-        capability_fn = getattr(estimator, "capabilities", None)
-        capabilities = capability_fn() if callable(capability_fn) else None
-        if (
-            capabilities is not None
-            and not getattr(capabilities, "backend_native", True)
-            and backend_name == "cupy"
-        ):
-            host_total += 2 * trajectory_per_point
-            continue
-        chunk = getattr(
-            getattr(estimator, "config", None), "fft_chunk_trajectories", None
+        workspace = _single_analyser_workspace(
+            name,
+            analyser,
+            request,
+            trajectory_per_point=trajectory_per_point,
+            n_traj=n_traj,
+            backend_name=backend_name,
         )
-        if chunk is not None and 0 < int(chunk) < n_traj:
-            # Chunked trajectory FFT: workspace scales with the chunk size.
-            workspace = max(1, 2 * trajectory_per_point * int(chunk) // n_traj)
-            if backend_name == "cupy":
-                device_total += workspace
-            else:
-                host_total += workspace
-            continue
-        # One complex FFT, one real power array, and a conservative cuFFT margin.
-        workspace = (
-            trajectory_per_point * 2
-            if estimator is not None
-            else trajectory_per_point // 2
-        )
-        if backend_name == "cupy":
-            device_total += workspace
-        else:
-            host_total += workspace
+        device_total += workspace.device_bytes
+        host_total += workspace.host_bytes
+        retained_device_total += workspace.retained_device_bytes
+        retained_host_total += workspace.retained_host_bytes
     return _AnalyserWorkspace(
         device_bytes=device_total,
         host_bytes=host_total,
         retained_device_bytes=retained_device_total,
         retained_host_bytes=retained_host_total,
+    )
+
+
+def _single_analyser_workspace(
+    name: str,
+    analyser: Any,
+    request: Any,
+    *,
+    trajectory_per_point: int,
+    n_traj: int,
+    backend_name: str,
+) -> _AnalyserWorkspace:
+    """Estimate one analyser's per-point memory by location and lifetime."""
+    from qphase_sde.contracts.analyser import AnalyserWorkspaceEstimate
+
+    estimator_fn = getattr(analyser, "workspace", None)
+    if callable(estimator_fn):
+        estimate = estimator_fn(request)
+        if not isinstance(estimate, AnalyserWorkspaceEstimate):
+            raise TypeError(f"analyser {name!r} returned an invalid workspace estimate")
+        return _AnalyserWorkspace(
+            device_bytes=max(0, int(estimate.device_bytes)),
+            host_bytes=max(0, int(estimate.host_bytes)),
+            retained_device_bytes=max(0, int(estimate.retained_device_bytes)),
+            retained_host_bytes=max(0, int(estimate.retained_host_bytes)),
+        )
+    estimator = getattr(analyser, "estimator", None)
+    capability_fn = getattr(estimator, "capabilities", None)
+    capabilities = capability_fn() if callable(capability_fn) else None
+    if (
+        capabilities is not None
+        and not getattr(capabilities, "backend_native", True)
+        and backend_name == "cupy"
+    ):
+        return _AnalyserWorkspace(host_bytes=2 * trajectory_per_point)
+    chunk = getattr(getattr(estimator, "config", None), "fft_chunk_trajectories", None)
+    if chunk is not None and 0 < int(chunk) < n_traj:
+        # Chunked trajectory FFT: workspace scales with the chunk size.
+        workspace = max(1, 2 * trajectory_per_point * int(chunk) // n_traj)
+        return (
+            _AnalyserWorkspace(device_bytes=workspace)
+            if backend_name == "cupy"
+            else _AnalyserWorkspace(host_bytes=workspace)
+        )
+    # One complex FFT, one real power array, and a conservative cuFFT margin.
+    workspace = (
+        trajectory_per_point * 2
+        if estimator is not None
+        else trajectory_per_point // 2
+    )
+    return (
+        _AnalyserWorkspace(device_bytes=workspace)
+        if backend_name == "cupy"
+        else _AnalyserWorkspace(host_bytes=workspace)
+    )
+
+
+def analyser_workspace(
+    name: str,
+    analyser: Any,
+    *,
+    trajectory_bytes: int,
+    n_traj: int,
+    total_n_traj: int,
+    saved_samples: int,
+    n_record_modes: int,
+    real_itemsize: int,
+    backend_name: str,
+) -> _AnalyserWorkspace:
+    """Estimate one analyser's per-point workspace for a plan report."""
+    from qphase_sde.contracts.analyser import AnalyserWorkspaceRequest
+
+    request = AnalyserWorkspaceRequest(
+        trajectory_bytes=trajectory_bytes,
+        n_traj=n_traj,
+        saved_samples=saved_samples,
+        n_record_modes=n_record_modes,
+        real_itemsize=real_itemsize,
+        backend_name=backend_name,
+        total_n_traj=total_n_traj,
+    )
+    return _single_analyser_workspace(
+        name,
+        analyser,
+        request,
+        trajectory_per_point=trajectory_bytes,
+        n_traj=n_traj,
+        backend_name=backend_name,
     )
 
 def _analyzer_capabilities(analyser: Any) -> Any:
