@@ -53,6 +53,7 @@ desktop.ini
 
 # User Data
 scripts/
+plans/
 reports/
 skills/
 .qphase_cleanup/
