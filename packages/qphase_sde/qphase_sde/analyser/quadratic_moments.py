@@ -198,35 +198,49 @@ class QuadraticMomentAnalyser(Analyser):
             * request.real_itemsize
             * 2
         )
-        block_payload = (
-            config.time_blocks
-            * n_observables
-            * config.max_order
-            * request.real_itemsize
-        )
         total_n_traj = request.total_n_traj or request.n_traj
         batch_count = math.ceil(total_n_traj / request.n_traj)
-        trajectory_payload = (
-            total_n_traj
-            * n_observables
-            * config.max_order
-            * request.real_itemsize
+        # The published product is counted leaf by leaf at the precision it is
+        # published in — float64 and complex128, never the record precision:
+        # the raw-moment accumulators are float64 by contract.
+        itemsize = 8
+        complex_itemsize = 16
+        order = int(config.max_order)
+        blocks = int(config.time_blocks)
+        moment_row = n_observables * order * itemsize
+        trajectory_payload = total_n_traj * moment_row
+        # The compiled definition carried by the product: the mode labels, the
+        # order, the Hermitian matrices, the centres and the reference matrices.
+        compiled_payload = (n_modes + 1) * itemsize + n_observables * (
+            2 * n_modes * n_modes * complex_itemsize + itemsize
         )
-        fixed_payload = (
-            2 * matrices
-            + centers
+        # The ensemble rows: raw moments, their sem, central moments, cumulants
+        # and the cumulant sem.
+        ensemble_payload = 5 * moment_row + 5 * itemsize
+        # One row per segment: raw moments, central moments, cumulants, the
+        # start/stop index and start/stop time, and the distance of the segment
+        # mean to the ensemble mean.
+        block_payload = blocks * (3 * moment_row + 5 * itemsize)
+        # The segment count, the first/last segment distance and the
+        # uncertainty block (two boolean leaves and the independent-sample
+        # count).
+        scalar_payload = 2 * itemsize + itemsize + 2
+        product_host_bytes = (
+            trajectory_payload
+            + compiled_payload
+            + ensemble_payload
             + block_payload
-            + 2 * config.time_blocks * 8
-            + n_modes * 8
-            + n_observables * 64
+            + scalar_payload
         )
-        # Finalize holds payloads plus concatenate, then creates leave_raw,
-        # cumulant values, and full-shape subtraction/square temporaries. The
-        # extra construction-sized term covers the leave_raw expression peak.
+        # Finalize holds the published payload plus the concatenation, then
+        # creates ``leave_raw``, the cumulant values and full-shape
+        # subtraction/square temporaries. The extra construction-sized term
+        # covers the ``leave_raw`` expression peak.
         payload_and_concatenate = 2 * trajectory_payload
         leave_raw_and_construction = 2 * trajectory_payload
         cumulant_values = trajectory_payload
         variance_temporaries = 2 * trajectory_payload
+        fixed_payload = product_host_bytes - trajectory_payload
         retained_host_bytes = (
             payload_and_concatenate
             + leave_raw_and_construction
@@ -234,7 +248,6 @@ class QuadraticMomentAnalyser(Analyser):
             + variance_temporaries
             + batch_count * fixed_payload
         )
-        product_host_bytes = trajectory_payload
         finalize_host_bytes = retained_host_bytes - trajectory_payload
         if request.backend_name == "cupy":
             return AnalyserWorkspaceEstimate(
@@ -748,9 +761,18 @@ def _time_streaming_declaration(
     incoming channel) because the observable matrices are validated against
     that count. Without a schema the declaration stays unresolved (zero
     channels), so the planner refuses to guess such a consumer's state.
+
+    The state is counted array by array from
+    :class:`~.quadratic_moments_stream.QuadraticMomentTimeState`: on the
+    backend the raw-moment sums and their Neumaier partners for the whole
+    record and for every segment (``2*(1 + K)*O*order*8`` per trajectory) and
+    the staged observable definition (``O*(A*A*16 + 8)`` per point, a
+    complex128 matrix and a float64 centre); on the host the per-trajectory
+    sample count and the per-segment counts and boundaries of the point.
     """
     blocks = int(config.time_blocks)
     order = int(config.max_order)
+    count_itemsize = int(np.dtype(np.int64).itemsize)
     n_observables = len(config.observables)
     n_modes = _resolved_channel_count(config)
     if n_modes is None:
@@ -763,26 +785,31 @@ def _time_streaming_declaration(
                 retains_covariance=False,
                 state_bytes_per_trajectory=0,
                 state_bytes_per_point=0,
+                host_state_bytes_per_trajectory=0,
+                host_state_bytes_per_point=0,
                 sampling_stride=None,
                 supports_early_termination=False,
                 requires_known_length=True,
             )
     # Per trajectory: the raw-moment sums and their compensation terms
-    # (float64) for the whole record and for every statistical segment, plus
-    # the 64-bit sample count.
-    per_trajectory = 2 * (1 + blocks) * n_observables * order * 8 + 8
-    # Per point: the per-segment sample counts and the segment boundaries, plus
-    # the staged observable definition (matrices and centers, complex128).
-    per_point = blocks * 8 + (blocks + 1) * 8 + n_observables * (
-        n_modes * n_modes + 1
-    ) * 16
+    # (float64) for the whole record and for every statistical segment.
+    per_trajectory = 2 * (1 + blocks) * n_observables * order * 8
+    # Per point: the staged observable definition (complex128 matrices and
+    # float64 centres); the host side holds the segment boundaries, the
+    # per-segment counts and the per-trajectory sample counts.
+    per_point = n_observables * (
+        n_modes * n_modes * int(np.dtype(np.complex128).itemsize)
+        + int(np.dtype(np.float64).itemsize)
+    )
     return TimeStreamingDeclaration(
         max_lookahead_samples=0,
         real_channels=n_modes,
         statistical_blocks=blocks,
         retains_covariance=False,
-        state_bytes_per_trajectory=per_trajectory,
-        state_bytes_per_point=per_point,
+        state_bytes_per_trajectory=int(per_trajectory),
+        state_bytes_per_point=int(per_point),
+        host_state_bytes_per_trajectory=count_itemsize,
+        host_state_bytes_per_point=count_itemsize * (2 * blocks + 1),
         sampling_stride=None,
         supports_early_termination=False,
         requires_known_length=True,

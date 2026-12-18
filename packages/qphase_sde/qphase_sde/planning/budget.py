@@ -202,6 +202,8 @@ def chunk_working_entries(
     retains_covariance: bool = False,
     state_bytes_per_trajectory: int = 0,
     state_bytes_per_point: int = 0,
+    host_state_bytes_per_trajectory: int = 0,
+    host_state_bytes_per_point: int = 0,
     rng_handle_host_bytes: int = 0,
     rng_handle_device_bytes: int = 0,
     rng_handle_note: str = "",
@@ -424,6 +426,29 @@ def chunk_working_entries(
                 "statistics.declared_point_state",
                 STATISTICS,
                 "cross-chunk state declared per scan point",
+            )
+        )
+    # The counters and segment boundaries a consumer keeps as host int64
+    # arrays stay on the host whatever backend the samples live on.
+    if host_state_bytes_per_trajectory:
+        entries.append(
+            MemoryEntry(
+                source=STATISTICS,
+                item="statistics.declared_trajectory_counters",
+                device_bytes=0,
+                host_bytes=batch * host_state_bytes_per_trajectory,
+                note="host-resident per-trajectory counters declared by the consumer",
+            )
+        )
+    if host_state_bytes_per_point:
+        entries.append(
+            MemoryEntry(
+                source=STATISTICS,
+                item="statistics.declared_point_counters",
+                device_bytes=0,
+                host_bytes=host_state_bytes_per_point,
+                note="host-resident per-point counters and segment boundaries "
+                "declared by the consumer",
             )
         )
     return tuple(entries)

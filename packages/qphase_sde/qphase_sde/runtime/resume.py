@@ -99,6 +99,7 @@ __all__ = [
     "build_snapshot_meta",
     "decode_product",
     "encode_product",
+    "scan_grid_payload",
     "source_fingerprint",
     "staged_tile_ref",
     "verify_snapshot_meta",
@@ -194,6 +195,54 @@ def _ic_payload(ic: Any) -> list[Any]:
     return [repr(ic)]
 
 
+def _array_digest(values: Any) -> str:
+    """Return the SHA-256 of the *contents* of one array.
+
+    The values, not their shape: two scan axes of the same length with
+    different parameter values produce different work points, and a scan axis
+    whose values changed must not be accepted as the same scientific setup. The
+    digest is taken over the canonical JSON of the element list, so it depends
+    on the values, their order and their floating-point representation and not
+    on the memory layout of the array.
+    """
+    array = np.asarray(values)
+    return _digest({"dtype": str(array.dtype), "values": array.tolist()})
+
+
+def scan_grid_payload(grid: Any) -> dict[str, Any]:
+    """Return the full parameter identity of one scan grid.
+
+    The identity of a parameter scan is not its size: the axes are recorded in
+    declaration order (which is the Cartesian flattening order), each with the
+    parameter it targets, its length and a content digest of its values, next
+    to ``combine`` and the resulting ``shape``. Two grids that agree in shape
+    but differ in an axis value, in the order of two equal-length axes or in a
+    target therefore get different records, and a resume computed on other
+    work points is refused instead of being attributed the committed products.
+    An empty record means "no scan": a single-point job.
+    """
+    if grid is None:
+        return {}
+    axes: list[dict[str, Any]] = []
+    for name, values in grid.axes.items():
+        array = np.asarray(values)
+        axes.append(
+            {
+                "name": str(name),
+                "target": str(grid.targets.get(name, "")),
+                "length": int(array.size),
+                "dtype": str(array.dtype),
+                "values_sha256": _array_digest(array),
+            }
+        )
+    return {
+        "combine": str(grid.combine),
+        "shape": [int(size) for size in grid.shape],
+        "size": int(grid.size),
+        "axes": axes,
+    }
+
+
 def scientific_config(
     *,
     config: Any,
@@ -209,7 +258,10 @@ def scientific_config(
     This is the record the resume compares: every field the simulated numbers
     depend on, normalized to plain values, and nothing else. Reporting,
     logging, retention and storage settings are deliberately outside it (see
-    :data:`NON_SCIENTIFIC_WHITELIST`).
+    :data:`NON_SCIENTIFIC_WHITELIST`). ``grid_axes`` is the record
+    :func:`scan_grid_payload` builds (the ordered, content-addressed identity
+    of the parameter sweep), never a bare axis table: the ordering of the axes
+    and their values decide which parameters a committed point belongs to.
     """
     t0 = float(config.t0)
     t1 = float(config.t1)
@@ -242,7 +294,7 @@ def scientific_config(
             "noise_basis": str(getattr(model, "noise_basis", "")),
             "params": _jsonable(getattr(model, "params", {})),
         },
-        "grid_axes": _jsonable(dict(grid_axes or {})),
+        "grid_axes": dict(grid_axes or {}),
         "steps": int(getattr(plan, "steps", 0)),
         "warmup_steps": int(getattr(plan, "warmup_steps", 0)),
     }
@@ -263,7 +315,14 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, np.ndarray):
-        return {"shape": list(value.shape), "dtype": str(value.dtype)}
+        # A model parameter carried as an array (a coupling matrix, a drift
+        # vector) changes the numbers when its values change, so the record
+        # keeps a content digest next to the shape, not only the shape.
+        return {
+            "shape": list(value.shape),
+            "dtype": str(value.dtype),
+            "values_sha256": _array_digest(value),
+        }
     return str(value)
 
 

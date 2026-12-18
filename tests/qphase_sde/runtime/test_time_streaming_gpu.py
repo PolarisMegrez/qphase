@@ -224,6 +224,8 @@ class _RecordingConsumer:
             retains_history=True,
             state_bytes_per_trajectory=inner.state_bytes_per_trajectory,
             state_bytes_per_point=inner.state_bytes_per_point,
+            host_state_bytes_per_trajectory=inner.host_state_bytes_per_trajectory,
+            host_state_bytes_per_point=inner.host_state_bytes_per_point,
         )
 
     def prepare(self, schema, plan, backend):

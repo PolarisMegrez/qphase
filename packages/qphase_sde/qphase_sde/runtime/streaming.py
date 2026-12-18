@@ -85,6 +85,7 @@ from qphase_sde.runtime.resume import (
     build_snapshot_meta,
     decode_product,
     encode_product,
+    scan_grid_payload,
     staged_tile_ref,
     verify_snapshot_meta,
     verify_staged_refs,
@@ -810,8 +811,16 @@ class TimeConsumerSchedule:
             expected = planned if planned > 0 else delivered
         if end.stopped_early:
             if compiled.predecessor is not None:
-                # The prefix is real by construction (it is what the
-                # predecessor emitted); it still cannot exceed the plan.
+                # The prefix is real by construction: it is exactly the range
+                # the predecessor delivered, so a stop can only shorten a
+                # stream. What the generic layer cannot check is its
+                # *completeness* — a third-party transform that emitted fewer
+                # anchors than its declaration promises (or emitted them
+                # elsewhere) would pass here, because only that transform knows
+                # which anchors its lookahead permits. The built-in transforms
+                # implement the anchor grid and are covered by
+                # test_early_stop_anchors.py; all the scheduler adds is that
+                # the delivered prefix never exceeds the planned length.
                 if planned <= 0 or delivered <= planned:
                     return
                 raise StreamedPlanUnavailableError(
@@ -1457,6 +1466,39 @@ class _SdeResume:
         return 0 if unit is None else int(unit["batch_index"])
 
 
+def _recovered_master_seed(store: Any) -> int | None:
+    """Return the master seed a committed snapshot of this job recorded.
+
+    A job configured with ``seed: null`` draws a fresh master seed on every
+    launch and that seed enters the scientific fingerprint, so a restart used
+    to generate a different one and have its own committed snapshot refused as
+    a different scientific setup. The seed of the interrupted run travels
+    inside its snapshot (``sde.meta`` carries it under ``rng.master_seed``), so
+    it is read back from the newest complete generation of this job — the store
+    is scoped to one logical job. ``None`` means there is nothing to recover
+    and the launch draws a new seed. A configured seed never passes through
+    here: replacing it stays a refused change of the scientific setup.
+    """
+    if store is None or not getattr(store, "enabled", False):
+        return None
+    snapshot = store.load_latest()
+    if snapshot is None:
+        return None
+    meta = snapshot.get(KEY_META)
+    if not isinstance(meta, Mapping):
+        return None
+    rng = meta.get("rng")
+    if not isinstance(rng, Mapping):
+        return None
+    seed = rng.get("master_seed")
+    if seed is None:
+        return None
+    try:
+        return int(seed)
+    except (TypeError, ValueError):
+        return None
+
+
 def _load_resume(store: Any, meta: Mapping[str, Any]) -> _SdeResume | None:
     """Load and validate the newest complete generation of this job.
 
@@ -1762,11 +1804,19 @@ def run_streamed_job(
     tile_size = max(1, int(plan.scan_tile_size))
     batch_size = max(1, int(plan.trajectory_batch_size))
     group_size = max(1, int(plan.logical_rng_group_size))
-    master_seed = (
-        config.seed
-        if config.seed is not None
-        else (int(np.random.SeedSequence().generate_state(1, dtype=np.uint64)[0]))
-    )
+    store = getattr(context, "checkpoints", None)
+    master_seed = config.seed
+    seed_recovered = False
+    if master_seed is None:
+        # A job without a configured seed draws one per launch, and that seed
+        # enters the scientific fingerprint. A restart of an interrupted run
+        # therefore continues with the seed the committed snapshot recorded
+        # instead of drawing a new one and being refused as a different setup.
+        master_seed = _recovered_master_seed(store)
+        seed_recovered = master_seed is not None
+    if master_seed is None:
+        drawn = np.random.SeedSequence().generate_state(1, dtype=np.uint64)
+        master_seed = int(drawn[0])
     master_seed = int(master_seed) % (1 << 64)
     chunk_steps = max(1, int(time_plan.time_chunk_steps))
     flat_coordinates = grid.parameter_arrays(flatten=True) if grid is not None else {}
@@ -1810,7 +1860,6 @@ def run_streamed_job(
     batches_per_tile = max(1, -(-point_n_traj // batch_size))
 
     # -- resume state (§10) --------------------------------------------------
-    store = getattr(context, "checkpoints", None)
     checkpoint_plan = plan.checkpoint_plan
     checkpoint_level = "off" if checkpoint_plan is None else str(checkpoint_plan.level)
     store_enabled = bool(store is not None and getattr(store, "enabled", False))
@@ -1843,7 +1892,7 @@ def run_streamed_job(
             group_size=group_size,
             master_seed=master_seed,
             sample_dtype=_sample_dtype(backend),
-            grid_axes=None if grid is None else dict(grid.axes),
+            grid_axes=scan_grid_payload(grid),
             graph_digest=_graph_digest(graph),
             level=checkpoint_level,
         )
@@ -2279,6 +2328,11 @@ def run_streamed_job(
         {
             "params": dict(getattr(model, "params", {})),
             "rng_master_seed": master_seed,
+            "rng_master_seed_source": (
+                "configured"
+                if config.seed is not None
+                else ("recovered" if seed_recovered else "drawn")
+            ),
             "rng_strategy": plan.rng_strategy,
             "drop_trajectory_reason": "time_streamed_record",
             "trajectory_batch_size": batch_size,

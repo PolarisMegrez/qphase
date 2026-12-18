@@ -181,12 +181,23 @@ def test_coherence_matrix_retained_workspace_covers_ensemble_and_batches():
             backend_name="numpy",
         )
     )
-    matrix_payload = 100 * 3 * 3 * 2 * 8
-    amplitude_payload = 100 * 3 * 2 * 8
-    payload_and_concatenate = 2 * (matrix_payload + amplitude_payload)
+    modes, blocks = 3, 5
+    trajectory_payload = 100 * modes * modes * 16 + 100 * modes * 16 + 100 * 8
+    ensemble_payload = modes * modes * (4 * 16 + 3 * 8) + modes * (16 + 2 * 8)
+    block_payload = blocks * (modes * modes * 16 + 7 * 8)
+    scalar_payload = (modes + 19) * 8
+    product = trajectory_payload + ensemble_payload + block_payload + scalar_payload
+    product += 2 * 8 + 2  # the uncertainty block
+    # The persistent product is the per-trajectory matrices, amplitudes and
+    # purities, the ensemble matrices and their standard errors, every segment
+    # row and the point scalars — at complex128/float64, the published
+    # precision. The published product is checked against the real product in
+    # tests/qphase_sde/analysers/test_product_accounting.py.
+    assert estimate.product_host_bytes == product
+    matrix_payload = 100 * modes * modes * 16
+    payload_and_concatenate = 2 * trajectory_payload
     finalize_matrix_workspace = 3 * matrix_payload
-    fixed_payload = 5 * 3 * 3 * 2 * 8 + 2 * 5 * 8 + 3 * 8
-
+    fixed_payload = product - trajectory_payload
     assert estimate.retained_host_bytes == (
         payload_and_concatenate + finalize_matrix_workspace + 4 * fixed_payload
     )

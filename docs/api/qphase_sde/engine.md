@@ -137,6 +137,20 @@ advances (the trajectory record, or a chunk-local transform output) needs an
 incremental writer, and a chunk-local transform that feeds no successor would
 be dropped silently. The materialized reference path is never refused.
 
+**What the scheduler guarantees on an early stop.** A consumer only ever
+receives the ranges the loop really produced, in order and contiguously, and an
+early stop hands a downstream node a *prefix* of its stream: the scheduler
+checks that the prefix is the one the predecessor delivered and that it does
+not exceed the length the plan propagates. It cannot check the *completeness*
+of that prefix against a transform's declaration: whether a third-party
+chunk-local transform emits every anchor its `max_lookahead_samples` /
+`anchor_lag_samples` promises when the batch stops before the planned end is
+the transform's own contract. The built-in transformations
+(`multitime_observable`, `observable_transform`) implement it and are covered
+by `tests/qphase_sde/runtime/test_early_stop_anchors.py`; a reduction that
+needs the final record length refuses an early stop outright instead of
+segmenting a truncated record.
+
 ### Capabilities, limits and memory magnitudes
 
 | Consumer or feature | Time streaming | Behaviour when it is not available |
@@ -185,11 +199,14 @@ silently redoing the whole job.
 | `time` | a safe integration boundary inside a batch, after every consumer processed it | Also holds the physical step, the state, every RNG handle state, the observer states, both sample cursors and every node's consumer state and bounded history per scan point. Capability gate: the backend must export an exact RNG state (NumPy), every time-phase consumer must declare `supports_restore`, every observer `exact_state`. CuPy reports `replay_only`, so an explicit `time` request is refused at planning time and points at batch replay. |
 
 `time_interval_steps` is counted in **integration steps** (never in progress
-refresh intervals). The plan's `checkpoint_plan` lists the safe boundaries
-aligned upward (`snapshot_boundaries`) and the largest number of steps a
-restart may have to redo (`max_redo_steps`); observer checks and the state-norm
-guard can only shorten a chunk, so a snapshot moves earlier, never past the
-declared bound.
+refresh intervals). The plan's `checkpoint_plan` describes the safe boundaries
+aligned upward as a constant-size arithmetic grid (`snapshot_grid`: first
+boundary, stride, count and last boundary — never an expanded per-chunk list,
+so planning memory does not grow with the record length) and the largest
+number of steps a restart may have to redo (`max_redo_steps`, `min(N, I + C - 1)`
+for a requested interval `I` and the largest chunk `C`). Observer checks and the
+state-norm guard can only shorten a chunk, so a snapshot moves earlier, never
+past the declared bound.
 
 One snapshot holds the protocol and algorithm version, the normalized
 scientific configuration and its fingerprint, the graph, plugin and model

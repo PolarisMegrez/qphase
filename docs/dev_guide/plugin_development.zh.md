@@ -202,8 +202,10 @@ class MyAnalyser(Analyser):
                 real_channels=12,             # 一次物化的通道数 A
                 statistical_blocks=4,         # 统计段数 K
                 retains_covariance=True,      # O(A^2) 累加量
-                state_bytes_per_trajectory=…, # 逐轨迹跨块状态
-                state_bytes_per_point=…,      # 每点跨块状态
+                state_bytes_per_trajectory=…, # 逐轨迹跨块状态（样本后端上的累加器）
+                state_bytes_per_point=…,      # 每点跨块状态（样本后端上的累加器）
+                host_state_bytes_per_trajectory=…,  # 逐轨迹 host 计数器
+                host_state_bytes_per_point=…,       # 逐点 host 计数器
                 requires_known_length=True,   # 分段依赖最终长度
                 supports_early_termination=False,
                 sampling_stride=None,         # None 表示使用计划的单一分析网格

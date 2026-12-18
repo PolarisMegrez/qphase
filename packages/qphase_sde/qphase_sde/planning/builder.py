@@ -504,6 +504,16 @@ def build_execution_plan(
             state_bytes_per_point=(
                 0 if scope is None or not streamed else scope.state_bytes_per_point
             ),
+            host_state_bytes_per_trajectory=(
+                0
+                if scope is None or not streamed
+                else scope.host_state_bytes_per_trajectory
+            ),
+            host_state_bytes_per_point=(
+                0
+                if scope is None or not streamed
+                else scope.host_state_bytes_per_point
+            ),
             rng_handle_host_bytes=rng_footprint.host_bytes,
             rng_handle_device_bytes=rng_footprint.device_bytes,
             rng_handle_note=rng_footprint.note,
@@ -1132,9 +1142,14 @@ def _node_plans(
         source = phases.get(node_id)
         cross_chunk = 0
         if source is not None:
+            per_trajectory = (
+                source.state_bytes_per_trajectory
+                + source.host_state_bytes_per_trajectory
+            )
             cross_chunk = (
-                source.state_bytes_per_trajectory * trajectory_batch
+                per_trajectory * trajectory_batch
                 + source.state_bytes_per_point
+                + source.host_state_bytes_per_point
             )
         retained = workspace.product_device_bytes + workspace.product_host_bytes
         plans.append(

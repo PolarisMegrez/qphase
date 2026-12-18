@@ -124,9 +124,13 @@ def test_the_carrier_resolves_its_recorded_mode_count_from_the_stream():
     assert support.declaration.real_channels == 5
     assert support.declaration.max_lookahead_samples == 6
     assert support.capabilities.retains_history is True
-    # The state is a fixed per-trajectory table of the lag grid, not `O(N)`.
-    assert support.declaration.state_bytes_per_trajectory == 2 * 2 * 7 * 16 + 8
-    assert support.declaration.state_bytes_per_point == 7 * 8 + 2 * 2 * 5 * 5 * 16
+    # The state is a fixed per-trajectory table of the lag grid, not `O(N)`:
+    # the correlation sums and their compensation partners on the backend, the
+    # sample count, the pair counts and the readout-matrix copy on the host.
+    assert support.declaration.state_bytes_per_trajectory == 2 * 2 * 7 * 16
+    assert support.declaration.state_bytes_per_point == 2 * 5 * 5 * 16
+    assert support.declaration.host_state_bytes_per_trajectory == 8
+    assert support.declaration.host_state_bytes_per_point == 7 * 8 + 2 * 5 * 5 * 16
 
 
 def test_the_declared_state_bytes_match_the_allocated_accumulators():
@@ -184,14 +188,19 @@ def test_the_declared_state_bytes_match_the_allocated_accumulators():
                 continue
             total += int(np.prod(shape)) * itemsize
         declared = (
-            n_traj * declaration.state_bytes_per_trajectory
+            n_traj
+            * (
+                declaration.state_bytes_per_trajectory
+                + declaration.host_state_bytes_per_trajectory
+            )
             + declaration.state_bytes_per_point
+            + declaration.host_state_bytes_per_point
         )
         # The declared bound covers every accumulator with its compensation
-        # term, and it is not a padded guess: the real state is within 10% of
-        # the number the planner bought.
-        assert total <= declared, label
-        assert declared < total * 1.1 + 64, label
+        # term and every counter, and it is not a padded guess: the real state
+        # is the declared number (byte for byte; the device/host split is
+        # checked in tests/qphase_sde/analysers/test_state_declaration_accounting.py).
+        assert total == declared, label
 
 
 def test_an_output_precision_the_declaration_cannot_state_is_resolved_from_the_stream():

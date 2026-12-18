@@ -2434,7 +2434,8 @@ def test_a_transform_may_change_channels_dtype_and_effective_samples():
         assert node["final_product_bytes"] == (
             n_traj * (n_modes + n_modes * n_modes) * 8
             + blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8
-            + (4 * n_modes + 5 * n_modes * n_modes) * 8
+            + (n_modes + 5 + 4 * n_modes + 5 * n_modes * n_modes + 3) * 8
+            + 2
         )
 
     # One shared transform call per delivered chunk, not one per successor.
@@ -2612,6 +2613,12 @@ class _ChunkRecorder:
             kind=self.kind,
             bounded_state=True,
             supports_early_termination=self.declaration.supports_early_termination,
+            state_bytes_per_trajectory=self.declaration.state_bytes_per_trajectory,
+            state_bytes_per_point=self.declaration.state_bytes_per_point,
+            host_state_bytes_per_trajectory=(
+                self.declaration.host_state_bytes_per_trajectory
+            ),
+            host_state_bytes_per_point=self.declaration.host_state_bytes_per_point,
         )
 
     def prepare(self, schema, plan, backend):

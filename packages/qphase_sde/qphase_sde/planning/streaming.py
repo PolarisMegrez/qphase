@@ -57,6 +57,7 @@ from .plans import (
     CheckpointPlan,
     CheckpointRequest,
     SDEMemoryPlanningError,
+    SnapshotGrid,
     TimeBlocker,
     TimePlan,
 )
@@ -105,6 +106,8 @@ class NodePhase:
     retains_covariance: bool = False
     state_bytes_per_trajectory: int = 0
     state_bytes_per_point: int = 0
+    host_state_bytes_per_trajectory: int = 0
+    host_state_bytes_per_point: int = 0
     sampling_stride: int | None = None
     fan_in: int = 0
     fan_out: int = 0
@@ -151,6 +154,8 @@ class NodePhase:
             "retains_covariance": self.retains_covariance,
             "state_bytes_per_trajectory": self.state_bytes_per_trajectory,
             "state_bytes_per_point": self.state_bytes_per_point,
+            "host_state_bytes_per_trajectory": self.host_state_bytes_per_trajectory,
+            "host_state_bytes_per_point": self.host_state_bytes_per_point,
             "sampling_stride": self.sampling_stride,
             "fan_in": self.fan_in,
             "fan_out": self.fan_out,
@@ -193,6 +198,8 @@ class TimeScope:
     retains_covariance: bool
     state_bytes_per_trajectory: int
     state_bytes_per_point: int
+    host_state_bytes_per_trajectory: int = 0
+    host_state_bytes_per_point: int = 0
     retaining_nodes: tuple[str, ...] = ()
     history_rows_per_point: int = 0
     history_tail_channels_per_point: int = 0
@@ -232,6 +239,10 @@ class TimeScope:
             "chunk_real_channels": self.chunk_real_channels,
             "statistics_channels": self.statistics_channels,
             "retains_covariance": self.retains_covariance,
+            "state_bytes_per_trajectory": self.state_bytes_per_trajectory,
+            "state_bytes_per_point": self.state_bytes_per_point,
+            "host_state_bytes_per_trajectory": self.host_state_bytes_per_trajectory,
+            "host_state_bytes_per_point": self.host_state_bytes_per_point,
             "retaining_nodes": list(self.retaining_nodes),
             "history_rows_per_point": self.history_rows_per_point,
         }
@@ -603,6 +614,14 @@ def typed_time_scope(
             state_bytes_per_point=(
                 0 if declaration is None else declaration.state_bytes_per_point
             ),
+            host_state_bytes_per_trajectory=(
+                0
+                if declaration is None
+                else declaration.host_state_bytes_per_trajectory
+            ),
+            host_state_bytes_per_point=(
+                0 if declaration is None else declaration.host_state_bytes_per_point
+            ),
             sampling_stride=(
                 None if declaration is None else declaration.sampling_stride
             ),
@@ -954,6 +973,16 @@ def typed_time_scope(
         ),
         state_bytes_per_point=sum(
             node.state_bytes_per_point
+            for node in ordered
+            if node.phase in {TIME_REDUCTION, TRAJECTORY_REDUCTION}
+        ),
+        host_state_bytes_per_trajectory=sum(
+            node.host_state_bytes_per_trajectory
+            for node in ordered
+            if node.phase in {CHUNK, TIME_REDUCTION}
+        ),
+        host_state_bytes_per_point=sum(
+            node.host_state_bytes_per_point
             for node in ordered
             if node.phase in {TIME_REDUCTION, TRAJECTORY_REDUCTION}
         ),
@@ -1373,7 +1402,7 @@ def resolve_checkpoint_plan(
             work_unit="none",
             time_interval_steps=None,
             chunk_steps=max(1, int(chunk_steps)),
-            snapshot_boundaries=(),
+            snapshot_grid=SnapshotGrid(),
             max_redo_steps=0,
             rng_recoverability=recoverability,
             rng_algorithm=algorithm,
@@ -1401,7 +1430,7 @@ def resolve_checkpoint_plan(
             "time_streaming: required with a streamable analyser set, or set "
             "engine.sde.checkpoint.level: 'off'."
         )
-    boundaries: tuple[int, ...] = ()
+    grid = SnapshotGrid()
     # A batch commit happens when a whole trajectory batch of one scan tile is
     # integrated and merged, so a restart redoes that batch: every step of it.
     max_redo = int(total_steps)
@@ -1441,7 +1470,7 @@ def resolve_checkpoint_plan(
                 "ObserverStreamingDeclaration.exact_state=True. Use "
                 "checkpoint.level: 'batch', or export the observer state."
             )
-        boundaries = _snapshot_boundaries(
+        grid = _snapshot_grid(
             total_steps=int(total_steps),
             chunk_steps=max(1, int(chunk_steps)),
             interval=request.time_interval_steps,
@@ -1450,7 +1479,6 @@ def resolve_checkpoint_plan(
             total_steps=int(total_steps),
             chunk_steps=max(1, int(chunk_steps)),
             interval=request.time_interval_steps,
-            boundaries=boundaries,
         )
     return CheckpointPlan(
         level=level,
@@ -1458,7 +1486,7 @@ def resolve_checkpoint_plan(
         work_unit="trajectory_batch" if level == "batch" else "integration_boundary",
         time_interval_steps=request.time_interval_steps,
         chunk_steps=max(1, int(chunk_steps)),
-        snapshot_boundaries=boundaries,
+        snapshot_grid=grid,
         max_redo_steps=max_redo,
         rng_recoverability=recoverability,
         rng_algorithm=algorithm,
@@ -1468,64 +1496,64 @@ def resolve_checkpoint_plan(
     )
 
 
-def _nominal_chunk_ends(total_steps: int, chunk_steps: int) -> list[int]:
-    """Chunk end steps of an observer-free run of uniform fixed-size chunks."""
-    total = max(0, int(total_steps))
-    step = max(1, int(chunk_steps))
-    return list(range(min(step, total), total + 1, step))
-
-
-def _snapshot_boundaries(
+def _snapshot_grid(
     *, total_steps: int, chunk_steps: int, interval: int | None
-) -> tuple[int, ...]:
+) -> SnapshotGrid:
     """Safe integration-step boundaries the runtime may snapshot at.
 
     A safe boundary is the end of an integration chunk: every consumer has
     processed the chunk, every transform has delivered its views and the next
-    chunk has not started. The nominal boundaries are aligned *upward* to
-    ``interval`` integration steps (the first chunk end at or after the
-    previous snapshot plus the interval), which is what bounds the redo work.
-    The final chunk end is not a snapshot point: the trajectory batch is
-    complete there and commits at the batch level instead.
+    chunk has not started. The nominal chunk ends of an observer-free run are
+    the multiples ``k * C`` of the chunk size up to ``N``; the final one is not
+    a snapshot point (the trajectory batch is complete there and commits at the
+    batch level instead), so the stream stops one chunk end earlier.
+
+    Those ends are then aligned *upward* to ``interval`` integration steps (the
+    first chunk end at or after the previous snapshot plus the interval), which
+    is what bounds the redo work. Alignment of an arithmetic progression is
+    again an arithmetic progression: every boundary is a multiple of
+    ``ceil(I / C) * C``. The plan therefore stores four numbers instead of
+    expanding a boundary per chunk end — a fifty-million-step job with
+    one-step chunks keeps its plan at a fixed size.
     """
-    ends = _nominal_chunk_ends(total_steps, chunk_steps)
-    if not ends:
-        return ()
-    stream = ends[:-1] if ends[-1] >= int(total_steps) else ends
-    if interval is None:
-        return tuple(stream)
-    chosen: list[int] = []
-    last = 0
-    for end in stream:
-        if end - last >= int(interval):
-            chosen.append(end)
-            last = end
-    return tuple(chosen)
+    total = max(0, int(total_steps))
+    step = max(1, int(chunk_steps))
+    # Multiples of ``step`` that are chunk ends of the run; a run shorter than
+    # one chunk ends at ``total`` itself, which is the batch commit, not a
+    # snapshot.
+    ends = total // step
+    if ends <= 0:
+        return SnapshotGrid()
+    if total % step == 0:
+        ends -= 1
+    if ends <= 0:
+        return SnapshotGrid()
+    stride = step if interval is None else -(-int(interval) // step) * step
+    count = (ends * step) // stride
+    if count <= 0:
+        return SnapshotGrid()
+    return SnapshotGrid(
+        first=stride, stride=stride, count=count, last=count * stride
+    )
 
 
-def _max_redo_steps(
-    *,
-    total_steps: int,
-    chunk_steps: int,
-    interval: int | None,
-    boundaries: tuple[int, ...],
-) -> int:
+def _max_redo_steps(*, total_steps: int, chunk_steps: int, interval: int | None) -> int:
     """Largest number of integration steps a restart may have to redo.
 
-    Observer checks and the state-norm guard only *shorten* a chunk, so the
-    executed chunk ends are never further apart than ``chunk_steps``. The
-    nominal gaps of the planned boundaries are the bound for the planned grid
-    and are reported here; the requested interval plus one chunk bounds any
-    executed grid the plan admits.
+    The runtime snapshots at the *first safe boundary at least* ``I`` steps
+    after the previous snapshot; that boundary is at most ``I + C - 1`` steps
+    away, because a safe boundary is a chunk end and consecutive chunk ends are
+    never more than ``C`` apart. Observer checks and the state-norm guard only
+    *shorten* a chunk, so they move a safe boundary earlier and never push the
+    next snapshot further away: the bound holds for the executed grid, not only
+    for the nominal one. Without a requested interval every safe boundary may
+    snapshot, so ``C`` bounds the redo; either way the redo cannot exceed the
+    record itself.
     """
-    del chunk_steps
     total = max(0, int(total_steps))
     if total == 0:
         return 0
-    nominal = 0
-    previous = 0
-    for boundary in (*boundaries, total):
-        nominal = max(nominal, int(boundary) - previous)
-        previous = int(boundary)
-    spacing = 0 if interval is None else int(interval)
-    return min(total, max(nominal, spacing, 1))
+    step = max(1, int(chunk_steps))
+    if interval is None:
+        return min(total, step)
+    return min(total, max(1, int(interval)) + step - 1)

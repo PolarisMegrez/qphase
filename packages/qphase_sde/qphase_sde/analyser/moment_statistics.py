@@ -195,6 +195,7 @@ class MomentStatisticsAnalyser(Analyser):
         batch_count = math.ceil(total_n_traj / request.n_traj)
 
         # -- the persistent product of one parameter point --------------------
+        # Counted leaf by leaf against what the product publishes, at float64:
         occupation_payload = total_n_traj * n_modes * product_itemsize
         product_payload = total_n_traj * n_modes * n_modes * product_itemsize
         trajectory_payload = occupation_payload + product_payload
@@ -204,9 +205,15 @@ class MomentStatisticsAnalyser(Analyser):
         block_payload = (
             blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * product_itemsize
         )
-        # Point summary arrays: occupation and fourth moment with their sems,
-        # occupation product, its sem and covariance, g2 and its jackknife sem.
-        summary_payload = (4 * n_modes + 5 * n_modes * n_modes) * product_itemsize
+        # Point summary arrays and scalars: the mode labels, ``n_traj``,
+        # ``n_samples``, ``t0``, ``dt`` and ``observation_duration``; occupation
+        # and fourth moment with their sems; occupation product, its sem and
+        # covariance, g2 and its jackknife sem; the segment count, the
+        # first/last segment distance and the independent-sample counter, plus
+        # the two boolean leaves of the uncertainty block.
+        summary_payload = (
+            n_modes + 5 + 4 * n_modes + 5 * n_modes * n_modes + 3
+        ) * product_itemsize + 2
         product_host_bytes = trajectory_payload + block_payload + summary_payload
 
         # -- the finalize region of one point ---------------------------------
@@ -692,8 +699,16 @@ def _time_streaming_declaration(
     incoming channel) and sizes the ``O(A^2)`` accumulators from it. Without a
     schema the declaration stays unresolved (zero channels), so the planner
     refuses to guess a one-channel state.
+
+    The state is counted array by array from
+    :class:`~.moment_statistics_stream.MomentStatisticsTimeState`: on the
+    backend one ``n_i`` sum, one ``n_i n_j`` product sum and their Neumaier
+    partners per trajectory and segment (``2*(1 + K)*(A + A^2)*8``), on the
+    host the per-trajectory sample count (``8``) and the per-segment counts
+    and boundaries of the point (``8*(2*K + 1)``).
     """
     blocks = int(config.time_blocks)
+    count_itemsize = int(np.dtype(np.int64).itemsize)
     n_modes = _resolved_channel_count(config)
     if n_modes is None:
         n_modes = None if resolved_channels is None else int(resolved_channels)
@@ -705,6 +720,8 @@ def _time_streaming_declaration(
                 retains_covariance=True,
                 state_bytes_per_trajectory=0,
                 state_bytes_per_point=0,
+                host_state_bytes_per_trajectory=0,
+                host_state_bytes_per_point=0,
                 sampling_stride=None,
                 supports_early_termination=False,
                 requires_known_length=True,
@@ -712,8 +729,10 @@ def _time_streaming_declaration(
     # Per trajectory: the total sums and the per-segment sums of ``n_i`` and
     # ``n_i n_j``, each with its Neumaier compensation term.
     per_trajectory = 2 * (1 + blocks) * (n_modes + n_modes * n_modes) * 8
-    # Per point: the sample counts and the segment boundaries.
-    per_point = blocks * 8 + (blocks + 1) * 8
+    # Per point: the segment boundaries; the host side adds the per-segment
+    # counts and the per-trajectory sample counts.
+    per_point = 0
+    host_per_point = count_itemsize * (blocks + (blocks + 1))
     return TimeStreamingDeclaration(
         max_lookahead_samples=0,
         real_channels=n_modes,
@@ -721,6 +740,8 @@ def _time_streaming_declaration(
         retains_covariance=True,
         state_bytes_per_trajectory=per_trajectory,
         state_bytes_per_point=per_point,
+        host_state_bytes_per_trajectory=count_itemsize,
+        host_state_bytes_per_point=host_per_point,
         sampling_stride=None,
         supports_early_termination=False,
         requires_known_length=True,

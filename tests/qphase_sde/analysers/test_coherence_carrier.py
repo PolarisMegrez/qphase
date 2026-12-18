@@ -204,9 +204,34 @@ def test_coherence_carrier_retained_workspace_covers_ensemble_and_batches():
             backend_name="numpy",
         )
     )
-    trajectory_payload = 100 * 4 * 11 * 2 * 8
-    fixed_payload = 4 * 3 * 3 * 2 * 8 + 3 * 8 + 4 * 128
-
+    # M modes 0, 1 plus the trace readout and the balanced channel: 4 readouts
+    # on 11 lags (0..10) with 7 candidate lags (4..10, the default minimum).
+    measurements, lags, candidates, channels = 4, 11, 7, 3
+    trajectory_payload = 100 * measurements * lags * 16
+    measurement_matrices = measurements * channels * channels * 16
+    measurement_rows = measurements * 11 * 8
+    candidate_rows = candidates * 8 + measurements * candidates * 3 * 8
+    correlation_rows = measurements * lags * (16 + 2 * 8)
+    lag_labels = lags * 8
+    scalar_payload = (channels + 6) * 8
+    product = (
+        trajectory_payload
+        + measurement_matrices
+        + measurement_rows
+        + candidate_rows
+        + correlation_rows
+        + lag_labels
+        + scalar_payload
+        + 2 * 8
+        + 2
+    )
+    # The persistent product is the per-trajectory correlations, the readout
+    # matrices, the per-readout and per-candidate rows, the ensemble
+    # correlation with its sem and the scalars — at complex128/float64, the
+    # published precision. The published product is checked against the real
+    # product in tests/qphase_sde/analysers/test_product_accounting.py.
+    assert estimate.product_host_bytes == product
+    fixed_payload = product - trajectory_payload
     assert estimate.retained_host_bytes == 2 * trajectory_payload + 4 * fixed_payload
     assert estimate.retained_device_bytes == 0
 

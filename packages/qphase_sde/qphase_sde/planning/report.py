@@ -334,6 +334,10 @@ def _analyser_capability_report(analyser: Any) -> dict[str, Any]:
             "retains_covariance": bool(declaration.retains_covariance),
             "state_bytes_per_trajectory": declaration.state_bytes_per_trajectory,
             "state_bytes_per_point": declaration.state_bytes_per_point,
+            "host_state_bytes_per_trajectory": (
+                declaration.host_state_bytes_per_trajectory
+            ),
+            "host_state_bytes_per_point": declaration.host_state_bytes_per_point,
             "sampling_stride": declaration.sampling_stride,
             "supports_early_termination": bool(declaration.supports_early_termination),
             "requires_known_length": bool(declaration.requires_known_length),

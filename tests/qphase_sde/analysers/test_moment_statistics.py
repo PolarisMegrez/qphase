@@ -200,7 +200,14 @@ def test_moment_statistics_retained_workspace_covers_ensemble_and_batches():
     product_payload = 100 * n_modes * n_modes * 8
     trajectory_payload = occupation_payload + product_payload
     block_payload = blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8
-    summary_payload = (4 * n_modes + 5 * n_modes * n_modes) * 8
+    # The point summary, leaf by leaf: the mode labels, ``n_traj``,
+    # ``n_samples``, ``t0``, ``dt``, ``observation_duration``; occupation and
+    # fourth moment with their sems; the occupation-product block with its sem
+    # and covariance, g2 with its sem; the segment count, the first/last
+    # distance and the independent-sample counter, plus two boolean leaves.
+    summary_payload = (
+        (n_modes + 5 + 4 * n_modes + 5 * n_modes * n_modes + 3) * 8 + 2
+    )
     payload_and_concatenate = 2 * trajectory_payload
     jackknife_workspace = occupation_payload + 5 * product_payload
     batch_fragments = 4 * (block_payload + summary_payload)
@@ -234,7 +241,8 @@ def test_moment_statistics_retained_workspace_covers_ensemble_and_batches():
     assert small.product_host_bytes == (
         16 * (n_modes + n_modes * n_modes) * 8
         + segment_bytes
-        + (4 * n_modes + 5 * n_modes * n_modes) * 8
+        + (n_modes + 5 + 4 * n_modes + 5 * n_modes * n_modes + 3) * 8
+        + 2
     )
 
 
@@ -267,7 +275,8 @@ def test_moment_statistics_products_are_billed_at_float64_regardless_of_backend(
     assert single.product_host_bytes == (
         16 * (n_modes + n_modes * n_modes) * 8
         + 4 * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8
-        + (4 * n_modes + 5 * n_modes * n_modes) * 8
+        + (n_modes + 5 + 4 * n_modes + 5 * n_modes * n_modes + 3) * 8
+        + 2
     )
 
 

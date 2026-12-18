@@ -96,7 +96,16 @@ class TimeStreamingDeclaration:
     ``statistical_blocks`` is the statistical segmentation ``K``;
     ``retains_covariance`` adds the ``O(A^2)`` covariance accumulator.
     ``state_bytes_per_trajectory`` and ``state_bytes_per_point`` are the
-    cross-chunk accumulators the consumer keeps alive between chunks.
+    cross-chunk accumulators the consumer keeps alive between chunks *on the
+    sample backend* (the device of a CuPy job), including every Neumaier
+    compensation partner and every per-segment accumulator;
+    ``host_state_bytes_per_trajectory`` and ``host_state_bytes_per_point`` are
+    the counters and segment boundaries it keeps on the host (``numpy`` int64
+    arrays, one per trajectory and per point), which are billed to the host
+    however the samples are placed. A consumer that keeps its accumulators on
+    the host declares them on the host side instead, so the sum of the four
+    numbers is the whole cross-chunk state and the split is where the arrays
+    really live.
     ``sampling_stride`` declares the sampling grid the consumer expects;
     ``None`` means the plan's single analysis grid. ``requires_known_length``
     marks a consumer whose segmentation needs the final record length, which
@@ -117,6 +126,8 @@ class TimeStreamingDeclaration:
     retains_covariance: bool = False
     state_bytes_per_trajectory: int = 0
     state_bytes_per_point: int = 0
+    host_state_bytes_per_trajectory: int = 0
+    host_state_bytes_per_point: int = 0
     sampling_stride: int | None = None
     supports_early_termination: bool = False
     requires_known_length: bool = False
@@ -145,6 +156,15 @@ class TimeStreamingDeclaration:
             raise ValueError(
                 "time streaming state sizes must be non-negative, got "
                 f"{self.state_bytes_per_trajectory} and {self.state_bytes_per_point}"
+            )
+        if (
+            self.host_state_bytes_per_trajectory < 0
+            or self.host_state_bytes_per_point < 0
+        ):
+            raise ValueError(
+                "time streaming host state sizes must be non-negative, got "
+                f"{self.host_state_bytes_per_trajectory} and "
+                f"{self.host_state_bytes_per_point}"
             )
         if self.sampling_stride is not None and self.sampling_stride < 1:
             raise ValueError(

@@ -593,24 +593,40 @@ def _declaration(config: StatisticsConfig) -> TimeStreamingDeclaration:
     that may stop the batch, a stream that ends before its planned length —
     cannot be segmented by the planned boundaries and is refused instead of
     being published with wrong segments.
+
+    The state is counted array by array from
+    :class:`StatisticsAccumulatorCore`, with ``A`` channels, ``K`` statistical
+    segments and ``G`` the accumulation float64 itemsize:
+
+    ``backend`` (where the samples live, the device of a CuPy job)
+        the channel sum and its Neumaier partner ``2*T*A*G``, the per-segment
+        sums and their partners ``2*K*T*A*G``, and with ``covariance`` the
+        running mean ``T*A*G`` and the scatter matrix ``T*A*A*G`` — per
+        trajectory ``16*A*(1 + K)`` plus ``8*A*(1 + A)`` with covariance.
+    ``host``
+        the per-trajectory sample count ``8`` (``numpy`` int64), the
+        per-segment counts ``8*K`` and the segment boundaries ``8*(K + 1)`` of
+        the point.
     """
     channels = len(config.observables or config.channels)
     lag = max_multitime_lag(config.observables) if config.observables else 0
     blocks = int(config.time_blocks)
     covariance = bool(config.covariance)
-    per_trajectory = (channels + channels * channels) * PRODUCT_ITEMSIZE * 2 + (
-        channels * channels * PRODUCT_ITEMSIZE if covariance else 0
+    count_itemsize = int(np.dtype(COUNT_DTYPE).itemsize)
+    per_trajectory = 2 * PRODUCT_ITEMSIZE * channels * (1 + blocks) + (
+        (channels + channels * channels) * PRODUCT_ITEMSIZE if covariance else 0
     )
-    per_point = (blocks + 4) * int(np.dtype(COUNT_DTYPE).itemsize) + blocks * (
-        channels * PRODUCT_ITEMSIZE
-    )
+    host_per_trajectory = count_itemsize
+    host_per_point = count_itemsize * (2 * blocks + 1)
     return TimeStreamingDeclaration(
         max_lookahead_samples=lag,
         real_channels=channels,
         statistical_blocks=blocks,
         retains_covariance=covariance,
         state_bytes_per_trajectory=int(per_trajectory),
-        state_bytes_per_point=int(per_point),
+        state_bytes_per_point=0,
+        host_state_bytes_per_trajectory=int(host_per_trajectory),
+        host_state_bytes_per_point=int(host_per_point),
         sampling_stride=None,
         supports_early_termination=False,
         requires_known_length=True,
@@ -646,15 +662,27 @@ class TrajectoryStatisticsAnalyser(Analyser):
 
         The folded window of one invocation is bounded by the delivery capacity
         (``request.delivery_samples``) and ``time_chunk_samples``, so it does
-        not grow with the record length. The persistent product of one point —
-        the per-trajectory sums, the per-segment means, the point summary and
-        the optional time covariance — is what survives until the scan merge
-        and grows with the trajectory and segment counts; it is billed at
-        float64 (the streaming accumulators publish float64 whatever precision
-        the integrator runs in). Concatenation, the ensemble summary of a
-        full ensemble and the batch fragments an accumulator holds until its
-        point finalizes are the finalize region of one point and are never
-        multiplied by the scan size.
+        not grow with the record length. The persistent product of one point is
+        counted leaf by leaf against what :func:`build_statistics_product`
+        publishes, at float64 (the streaming accumulators publish float64
+        whatever precision the integrator runs in):
+
+        ``per_trajectory_sum``, ``per_trajectory_mean``,
+        ``per_trajectory_integral``
+            three ``(trajectory, channel)`` arrays — the mean and the integral
+            are published next to the sum, not derived on demand;
+        ``block_mean``
+            the ``(trajectory, block, channel)`` per-segment means;
+        ``time_covariance`` / ``ensemble_covariance``
+            the ``(trajectory, channel, channel)`` per-trajectory covariance
+            and the ``(channel, channel)`` ensemble covariance, with
+            ``covariance`` on;
+        ``block_count``, ``ensemble_mean``, ``ensemble_sem`` and the four
+            scalars ``n_samples``, ``dt``, ``t0``, ``n_traj``.
+
+        Concatenation, the ensemble summary of a full ensemble and the batch
+        fragments an accumulator holds until its point finalizes are the
+        finalize region of one point and are never multiplied by the scan size.
         """
         config = cast(StatisticsConfig, self.config)
         channels = len(config.observables or config.channels)
@@ -670,16 +698,24 @@ class TrajectoryStatisticsAnalyser(Analyser):
             + chunk * channels * PRODUCT_ITEMSIZE
             + channels * channels * PRODUCT_ITEMSIZE * (4 if covariance else 1)
         )
+        count_itemsize = int(np.dtype(COUNT_DTYPE).itemsize)
+        # One (trajectory, channel) array of the published float64 payload.
         trajectory_payload = total_n_traj * channels * PRODUCT_ITEMSIZE
         block_payload = blocks * total_n_traj * channels * PRODUCT_ITEMSIZE
         covariance_payload = (
             total_n_traj * channels * channels * PRODUCT_ITEMSIZE if covariance else 0
         )
         summary_payload = (
-            blocks + 6 + 2 * channels + (channels * channels if covariance else 0)
-        ) * PRODUCT_ITEMSIZE
+            blocks * count_itemsize
+            + 2 * channels * PRODUCT_ITEMSIZE
+            + 4 * PRODUCT_ITEMSIZE
+            + (channels * channels * PRODUCT_ITEMSIZE if covariance else 0)
+        )
         product_host_bytes = (
-            trajectory_payload + block_payload + covariance_payload + summary_payload
+            3 * trajectory_payload
+            + block_payload
+            + covariance_payload
+            + summary_payload
         )
         finalize_host_bytes = (
             2 * trajectory_payload

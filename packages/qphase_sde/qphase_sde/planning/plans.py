@@ -14,6 +14,7 @@ one plan by simultaneously live objects.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -29,6 +30,7 @@ __all__ = [
     "CheckpointPlan",
     "CheckpointRequest",
     "NodeExecutionPlan",
+    "SnapshotGrid",
     "StreamedPlanUnavailableError",
     "TimeBlocker",
     "TimePlan",
@@ -308,6 +310,48 @@ class CheckpointRequest:
 
 
 @dataclass(frozen=True)
+class SnapshotGrid:
+    """The safe snapshot boundaries of one job as an arithmetic grid.
+
+    The safe boundaries of a uniform chunk grid aligned upward to a requested
+    interval form an arithmetic progression, so four numbers describe the whole
+    grid: ``first`` is the first safe boundary, ``stride`` the distance between
+    two consecutive boundaries, ``count`` how many there are and ``last`` the
+    final one (``0`` when the plan has none). Planning therefore costs O(1)
+    memory in the number of integration steps: a job of fifty million steps
+    with one-step chunks has ~48 million safe boundaries and no plan array to
+    build. :meth:`__iter__` walks them lazily when a small plan is inspected.
+    """
+
+    first: int = 0
+    stride: int = 0
+    count: int = 0
+    last: int = 0
+
+    def __len__(self) -> int:
+        """Return the number of safe boundaries in the grid."""
+        return self.count
+
+    def __bool__(self) -> bool:
+        """Return whether the grid holds any boundary."""
+        return self.count > 0
+
+    def __iter__(self) -> Iterator[int]:
+        """Yield the boundaries in ascending order, one at a time."""
+        first, stride, count = self.first, self.stride, self.count
+        return (first + index * stride for index in range(count))
+
+    def to_dict(self) -> dict[str, int]:
+        """Return the constant-size summary of the grid."""
+        return {
+            "first": self.first,
+            "stride": self.stride,
+            "count": self.count,
+            "last": self.last,
+        }
+
+
+@dataclass(frozen=True)
 class CheckpointPlan:
     """The resolved resume plan of one job.
 
@@ -316,12 +360,15 @@ class CheckpointPlan:
     level the runtime really implements for this job — the planner refuses an
     explicit request it cannot honour instead of downgrading it.
 
-    For the ``time`` level the plan lists the *safe boundaries* the runtime may
-    snapshot at (nominal chunk ends aligned upward to ``time_interval_steps``
-    integration steps) and ``max_redo_steps``: the largest number of
-    integration steps that has to be redone when the job stops right after a
-    snapshot. Observer checks and the state-norm guard can only shorten a
-    chunk, so the bound holds for the executed run as well.
+    For the ``time`` level ``snapshot_grid`` describes the *safe boundaries*
+    the runtime may snapshot at (nominal chunk ends aligned upward to
+    ``time_interval_steps`` integration steps) as an arithmetic grid instead of
+    an expanded tuple, and ``max_redo_steps`` bounds the integration steps a
+    restart may have to redo: ``min(N, I + C - 1)`` for a requested interval
+    ``I`` and the largest chunk ``C``, ``min(N, C)`` when every safe boundary
+    may snapshot. An executed chunk is never longer than ``C`` (observer checks
+    and the state-norm guard only shorten it), so the bound holds for the
+    executed grid, not only for the nominal one.
     """
 
     level: str
@@ -329,7 +376,7 @@ class CheckpointPlan:
     work_unit: str
     time_interval_steps: int | None
     chunk_steps: int
-    snapshot_boundaries: tuple[int, ...]
+    snapshot_grid: SnapshotGrid
     max_redo_steps: int
     rng_recoverability: str
     rng_algorithm: str
@@ -346,7 +393,7 @@ class CheckpointPlan:
         """Return JSON-compatible checkpoint-plan metadata."""
         payload = asdict(self)
         payload["enabled"] = self.enabled
-        payload["snapshot_boundaries"] = list(self.snapshot_boundaries)
+        payload["snapshot_grid"] = self.snapshot_grid.to_dict()
         payload["restorable_nodes"] = list(self.restorable_nodes)
         return payload
 

@@ -951,7 +951,9 @@ def test_cross_tile_products_enter_the_planning_decision():
     per_point = (
         1024 * (n_modes + n_modes * n_modes) * 8  # per-trajectory moments
         + blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8  # segments
-        + (4 * n_modes + 5 * n_modes * n_modes) * 8  # point summary arrays
+        # the point summary arrays and scalars (two boolean leaves included)
+        + (n_modes + 5 + 4 * n_modes + 5 * n_modes * n_modes + 3) * 8
+        + 2
     )
     small = _moment_stream_budget_plan(scan_size=8, memory_mib=8)
     larger = _moment_stream_budget_plan(scan_size=16, memory_mib=8)
@@ -1073,8 +1075,9 @@ def test_parallel_wildcard_instances_are_billed_by_resolved_state():
     assert two["statistics.declared_trajectory_state"].host_bytes == (
         batch * 2 * per_trajectory
     )
-    assert one["statistics.declared_point_state"].host_bytes == per_point
-    assert two["statistics.declared_point_state"].host_bytes == 2 * per_point
+    # The per-segment counts and boundaries stay host int64 arrays.
+    assert one["statistics.declared_point_counters"].host_bytes == per_point
+    assert two["statistics.declared_point_counters"].host_bytes == 2 * per_point
     # The resolved channel count also feeds the shared statistics accumulators.
     assert two["statistics.per_trajectory_state"].host_bytes == batch * 3 * 3 * 8
     assert two["statistics.covariance"].host_bytes == batch * 3 * 3 * 8
@@ -1179,7 +1182,9 @@ def test_transformed_channels_are_billed_by_each_node_and_grow_with_the_scan():
     per_consumer_product = (
         n_traj * (n_modes + n_modes * n_modes) * 8  # per-trajectory moments
         + blocks * (2 * n_modes + 2 * n_modes * n_modes + 5) * 8  # segments
-        + (4 * n_modes + 5 * n_modes * n_modes) * 8  # point summary arrays
+        # the point summary arrays and scalars (two boolean leaves included)
+        + (n_modes + 5 + 4 * n_modes + 5 * n_modes * n_modes + 3) * 8
+        + 2
     )
     per_point_product = 2 * per_consumer_product
     record_product = n_traj * (3 + 3 * 3) * 8
@@ -1203,7 +1208,7 @@ def test_transformed_channels_are_billed_by_each_node_and_grow_with_the_scan():
     assert scan_stage["products.tile_retained"].host_bytes == scan * per_point_product
     assert scan_stage["products.merge_output"].host_bytes == scan * per_point_product
     # Both copies of the scan's product at the final merge, in bytes.
-    assert 2 * scan * per_point_product == 41_740_288
+    assert 2 * scan * per_point_product == 41_745_472
 
     # Every consumer's accumulator state carries the twelve-channel, per-segment
     # compensator pair the declaration fixes.
@@ -1213,7 +1218,7 @@ def test_transformed_channels_are_billed_by_each_node_and_grow_with_the_scan():
         == n_traj * 2 * per_trajectory_state
     )
     assert (
-        entries["statistics.declared_point_state"].host_bytes
+        entries["statistics.declared_point_counters"].host_bytes
         == 2 * (blocks * 8 + (blocks + 1) * 8)
     )
 

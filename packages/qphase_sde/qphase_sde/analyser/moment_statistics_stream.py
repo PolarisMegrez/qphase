@@ -180,6 +180,8 @@ class MomentStatisticsTimeConsumer:
             requires_sampling_stride=None,
             state_bytes_per_trajectory=declaration.state_bytes_per_trajectory,
             state_bytes_per_point=declaration.state_bytes_per_point,
+            host_state_bytes_per_trajectory=declaration.host_state_bytes_per_trajectory,
+            host_state_bytes_per_point=declaration.host_state_bytes_per_point,
             real_channels=channels,
         )
 

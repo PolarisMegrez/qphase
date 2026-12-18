@@ -521,6 +521,8 @@ def test_plan_json_exports_the_section_4_2_manifest():
         "retains_covariance": False,
         "state_bytes_per_trajectory": 0,
         "state_bytes_per_point": 0,
+        "host_state_bytes_per_trajectory": 0,
+        "host_state_bytes_per_point": 0,
         "sampling_stride": None,
         "supports_early_termination": False,
         "requires_known_length": False,

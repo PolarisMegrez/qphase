@@ -206,8 +206,10 @@ class MyAnalyser(Analyser):
                 real_channels=12,             # channels it materializes at once
                 statistical_blocks=4,         # segments K
                 retains_covariance=True,      # O(A^2) accumulator
-                state_bytes_per_trajectory=…, # cross-chunk state per trajectory
-                state_bytes_per_point=…,      # cross-chunk state per point
+                state_bytes_per_trajectory=…, # backend accumulators per trajectory
+                state_bytes_per_point=…,      # backend accumulators per point
+                host_state_bytes_per_trajectory=…,  # host counters per trajectory
+                host_state_bytes_per_point=…,       # host counters per point
                 requires_known_length=True,   # segmentation needs the final length
                 supports_early_termination=False,
                 sampling_stride=None,         # None: the plan's analysis grid

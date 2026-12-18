@@ -324,7 +324,12 @@ def test_batch_level_plan_names_the_work_unit_and_needs_no_rng_state():
     assert checkpoint["level"] == "batch"
     assert checkpoint["enabled"] is True
     assert checkpoint["work_unit"] == "trajectory_batch"
-    assert checkpoint["snapshot_boundaries"] == []
+    assert checkpoint["snapshot_grid"] == {
+        "first": 0,
+        "stride": 0,
+        "count": 0,
+        "last": 0,
+    }
     # A batch commit redoes at most the whole trajectory batch it interrupted.
     assert checkpoint["max_redo_steps"] == 40
     assert checkpoint["store_enabled"] is True
@@ -345,9 +350,18 @@ def test_time_level_plan_lists_aligned_boundaries_and_the_redo_bound():
     assert checkpoint["work_unit"] == "integration_boundary"
     # Chunk ends at 8, 16, 24, 32 and 40; a snapshot at the first end at or
     # after the previous snapshot plus 12 steps: 16, then 32 (24 < 28), and
-    # the final chunk end is the batch commit, not a snapshot.
-    assert checkpoint["snapshot_boundaries"] == [16, 32]
-    assert checkpoint["max_redo_steps"] == 16
+    # the final chunk end is the batch commit, not a snapshot. Alignment of a
+    # chunk grid to 12 steps is the grid of 16-step multiples.
+    assert checkpoint["snapshot_grid"] == {
+        "first": 16,
+        "stride": 16,
+        "count": 2,
+        "last": 32,
+    }
+    # The redo bound is I + C - 1 = 12 + 8 - 1, not the nominal gap: an
+    # observer that shortens a chunk moves the next snapshot earlier, never
+    # later than one chunk past the requested interval.
+    assert checkpoint["max_redo_steps"] == 19
     assert checkpoint["rng_recoverability"] == "exact"
     assert checkpoint["observer_exact_state"] is True
     assert checkpoint["restorable_nodes"] == ["moments"]
@@ -357,7 +371,12 @@ def test_time_level_plan_snapshots_at_every_chunk_end_without_an_interval():
     store = _store(Path(_tmpdir()))
     bundle = _run(store, level="time", integrator=_CountingEuler(chunk_steps=10))
     checkpoint = bundle.metadata["execution_plan"]["checkpoint_plan"]
-    assert checkpoint["snapshot_boundaries"] == [10, 20, 30]
+    assert checkpoint["snapshot_grid"] == {
+        "first": 10,
+        "stride": 10,
+        "count": 3,
+        "last": 30,
+    }
     assert checkpoint["max_redo_steps"] == 10
 
 

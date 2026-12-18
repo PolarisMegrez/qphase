@@ -336,6 +336,10 @@ class TimeConsumerCapabilities:
     ``max_history_samples`` is the largest number of past samples the consumer
     keeps (the declaration's ``max_lookahead_samples`` is the forward delay).
     ``requires_sampling_stride`` pins the sampling grid the consumer expects.
+    ``state_bytes_per_*`` are the cross-chunk accumulators the consumer keeps on
+    the sample backend and ``host_state_bytes_per_*`` the counters and segment
+    boundaries it keeps as host ``numpy`` arrays; ``time_consumer_support``
+    requires both halves of the declaration to agree on all four numbers.
     ``supports_restore`` states that ``checkpoint`` exports the complete
     cross-chunk state as portable values and that ``restore`` continues the
     stream exactly from it; the planner needs it on every time-phase node of a
@@ -358,6 +362,8 @@ class TimeConsumerCapabilities:
     backend_requirements: tuple[str, ...] = ()
     state_bytes_per_trajectory: int = 0
     state_bytes_per_point: int = 0
+    host_state_bytes_per_trajectory: int = 0
+    host_state_bytes_per_point: int = 0
     real_channels: int | None = None
     anchor_lag_samples: int = 0
     output_dtype: str | None = None
@@ -377,6 +383,8 @@ class TimeConsumerCapabilities:
             "max_history_samples",
             "state_bytes_per_trajectory",
             "state_bytes_per_point",
+            "host_state_bytes_per_trajectory",
+            "host_state_bytes_per_point",
             "anchor_lag_samples",
         ):
             if getattr(self, name) < 0:
@@ -722,17 +730,26 @@ def _check_consistency(label: str, declaration: Any, implementation: Any) -> Non
             "declares requires_known_length=True but the implementation claims "
             "supports_early_termination=True"
         )
-    if int(implementation.state_bytes_per_trajectory) != int(
-        declaration.state_bytes_per_trajectory
-    ) or int(implementation.state_bytes_per_point) != int(
-        declaration.state_bytes_per_point
+    if (
+        int(implementation.state_bytes_per_trajectory)
+        != int(declaration.state_bytes_per_trajectory)
+        or int(implementation.state_bytes_per_point)
+        != int(declaration.state_bytes_per_point)
+        or int(implementation.host_state_bytes_per_trajectory)
+        != int(declaration.host_state_bytes_per_trajectory)
+        or int(implementation.host_state_bytes_per_point)
+        != int(declaration.host_state_bytes_per_point)
     ):
         deltas.append(
             "state sizes declared "
             f"({declaration.state_bytes_per_trajectory}/"
-            f"{declaration.state_bytes_per_point}) but implemented "
+            f"{declaration.state_bytes_per_point} backend, "
+            f"{declaration.host_state_bytes_per_trajectory}/"
+            f"{declaration.host_state_bytes_per_point} host) but implemented "
             f"({implementation.state_bytes_per_trajectory}/"
-            f"{implementation.state_bytes_per_point})"
+            f"{implementation.state_bytes_per_point} backend, "
+            f"{implementation.host_state_bytes_per_trajectory}/"
+            f"{implementation.host_state_bytes_per_point} host)"
         )
     if implementation.requires_sampling_stride is not None and (
         declaration.sampling_stride is not None

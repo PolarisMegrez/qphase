@@ -262,16 +262,21 @@ def test_the_statistics_product_grows_with_trajectories_not_with_steps():
     assert long_node.phase == "time_reduction"
     assert long_node.planned_samples == STEPS
     assert long_node.final_product_bytes == short_node.final_product_bytes
-    # per_trajectory_sum (128 x 12) + block_mean (128 x 4 x 12) + covariance
-    # (128 x 12 x 12) + the per-segment counts and the summary scalars.
+    # per_trajectory_sum, per_trajectory_mean and per_trajectory_integral
+    # (three 128 x 12 arrays) + block_mean (128 x 4 x 12) + time_covariance
+    # (128 x 12 x 12) + block_count, ensemble_mean/sem, ensemble_covariance and
+    # the four summary scalars. The estimate is checked against the published
+    # product itself in
+    # tests/qphase_sde/analysers/test_product_accounting.py.
     channels, blocks, trajectories = 12, 4, TRAJ
     expected = (
-        trajectories * channels * 8
+        3 * trajectories * channels * 8
         + blocks * trajectories * channels * 8
         + trajectories * channels * channels * 8
-        + (blocks + 6 + 2 * channels + channels * channels) * 8
+        + (blocks + 4 + 2 * channels + channels * channels) * 8
     )
     assert long_node.final_product_bytes == expected
+    assert expected == 234880
     assert expected < 2 * MIB
 
 

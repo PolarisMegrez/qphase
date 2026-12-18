@@ -393,26 +393,39 @@ def _time_streaming_declaration(
     channels the consumer reads — is only known from the input schema, so the
     configuration layer leaves ``real_channels`` unresolved and the final
     declaration resolved against the schema supplies it.
+
+    The state is counted array by array from
+    :class:`~.coherence_carrier_stream.CoherenceCarrierTimeState`: on the
+    backend the complex correlation sums and their Neumaier partners of every
+    readout and lag (``2*M*(L + 1)*16`` per trajectory, where ``M`` counts the
+    readouts) and the staged readout matrices (``M*A*A*16`` per point); on the
+    host the per-trajectory sample count, the pair counts of every lag and the
+    copy of the readout matrices kept for the published provenance.
     """
     lags = int(config.maximum_lag_points)
+    count_itemsize = int(np.dtype(np.int64).itemsize)
+    complex_itemsize = int(np.dtype(np.complex128).itemsize)
     n_measurements = (
         len(config.modes) + len(config.channels) + int(config.include_trace)
     )
     # Per trajectory: the complex correlation sums and their Neumaier
-    # compensation terms (complex128) of every readout and lag, plus the 64-bit
-    # sample count.
-    per_trajectory = 2 * n_measurements * (lags + 1) * 16 + 8
+    # compensation terms (complex128) of every readout and lag.
+    per_trajectory = 2 * n_measurements * (lags + 1) * complex_itemsize
     channels = 0 if resolved_channels is None else int(resolved_channels)
-    # Per point: the number of pairs every lag really received, plus the staged
-    # readout matrices and the host copy kept for the published provenance.
-    per_point = (lags + 1) * 8 + 2 * n_measurements * channels * channels * 16
+    # Per point: the staged readout matrices on the backend; the host holds the
+    # number of pairs every lag really received and the copy of the matrices
+    # kept for the published provenance.
+    per_point = n_measurements * channels * channels * complex_itemsize
+    host_per_point = (lags + 1) * count_itemsize + per_point
     return TimeStreamingDeclaration(
         max_lookahead_samples=lags,
         real_channels=channels,
         statistical_blocks=1,
         retains_covariance=False,
-        state_bytes_per_trajectory=per_trajectory,
-        state_bytes_per_point=per_point,
+        state_bytes_per_trajectory=int(per_trajectory),
+        state_bytes_per_point=int(per_point),
+        host_state_bytes_per_trajectory=count_itemsize,
+        host_state_bytes_per_point=int(host_per_point),
         sampling_stride=None,
         supports_early_termination=True,
         requires_known_length=False,
@@ -674,25 +687,54 @@ class CoherenceCarrierAnalyser(Analyser):
         )
         total_n_traj = request.total_n_traj or request.n_traj
         batch_count = math.ceil(total_n_traj / request.n_traj)
+        # The published product is counted leaf by leaf at the precision it is
+        # published in — complex128 and float64, never the record precision:
+        # the correlation accumulators are complex128 by contract.
+        itemsize = 8
+        published_complex = 16
+        lags = int(config.maximum_lag_points) + 1
+        candidates = (
+            int(config.maximum_lag_points) - int(config.minimum_lag_points) + 1
+        )
+        n_channels = int(request.n_channels)
         trajectory_payload = (
-            total_n_traj
-            * n_measurements
-            * (config.maximum_lag_points + 1)
-            * complex_itemsize
+            total_n_traj * n_measurements * lags * published_complex
         )
+        # The readout definition carried by the product and the staged copy it
+        # keeps for it.
         measurement_matrices = (
-            n_measurements
-            * request.n_channels
-            * request.n_channels
-            * complex_itemsize
+            n_measurements * n_channels * n_channels * published_complex
         )
-        fixed_payload = (
-            measurement_matrices
-            + request.n_channels * 8
-            + n_measurements * 128
+        # Per readout: the estimate, its sem, the conditional spread and the
+        # confidence interval, the selected lag and its time, the fit residual,
+        # the first-lag coherence and phase and the Nyquist fraction.
+        measurement_rows = n_measurements * 11 * itemsize
+        # Per readout and candidate: the three fitted columns and the shared
+        # candidate lag labels.
+        candidate_rows = candidates * itemsize + n_measurements * candidates * (
+            3 * itemsize
         )
+        # Per readout and lag: the ensemble correlation, its real and imaginary
+        # sem; plus the lag labels.
+        correlation_rows = n_measurements * lags * (published_complex + 2 * itemsize)
+        lag_labels = lags * itemsize
+        # The recorded mode labels, the sample and trajectory counts, the grid
+        # and the estimator settings.
+        scalar_payload = (n_channels + 6) * itemsize
+        # The uncertainty block: two boolean leaves and two scalars.
+        uncertainty_payload = 2 * itemsize + 2
+        product_host_bytes = (
+            trajectory_payload
+            + measurement_matrices
+            + measurement_rows
+            + candidate_rows
+            + correlation_rows
+            + lag_labels
+            + scalar_payload
+            + uncertainty_payload
+        )
+        fixed_payload = product_host_bytes - trajectory_payload
         retained_host_bytes = 2 * trajectory_payload + batch_count * fixed_payload
-        product_host_bytes = trajectory_payload
         finalize_host_bytes = retained_host_bytes - trajectory_payload
         if request.backend_name == "cupy":
             return AnalyserWorkspaceEstimate(

@@ -235,32 +235,57 @@ class CoherenceMatrixAnalyser(Analyser):
         chunk_bytes = request.n_traj * chunk * n_modes * 4 * request.real_itemsize
         matrix_bytes = request.n_traj * n_modes * n_modes * 2 * request.real_itemsize
         amplitude_bytes = request.n_traj * n_modes * 2 * request.real_itemsize
-        block_bytes = config.time_blocks * n_modes * n_modes * 2 * request.real_itemsize
         total_n_traj = request.total_n_traj or request.n_traj
         batch_count = math.ceil(total_n_traj / request.n_traj)
-        matrix_payload = (
-            total_n_traj * n_modes * n_modes * 2 * request.real_itemsize
+        # The published product is counted leaf by leaf at the precision it is
+        # published in — complex128 and float64, never the record precision:
+        # the reduction accumulates and publishes the widest precision whatever
+        # the integrator runs in.
+        itemsize = 8
+        complex_itemsize = 16
+        blocks = int(config.time_blocks)
+        matrix_payload = total_n_traj * n_modes * n_modes * complex_itemsize
+        amplitude_payload = total_n_traj * n_modes * complex_itemsize
+        purity_payload = total_n_traj * itemsize
+        trajectory_payload = matrix_payload + amplitude_payload + purity_payload
+        # The ensemble matrices: ``matrix``, ``normalized_matrix``,
+        # ``connected_matrix`` and ``first_order_coherence`` (complex), their
+        # three real standard-error leaves and the ensemble amplitude with its
+        # eigenvalue spectra.
+        ensemble_payload = n_modes * n_modes * (
+            4 * complex_itemsize + 3 * itemsize
+        ) + n_modes * (complex_itemsize + 2 * itemsize)
+        # One row per segment: its complex matrix, purity, trace, distance to
+        # the ensemble, start/stop index and start/stop time.
+        block_payload = blocks * (
+            n_modes * n_modes * complex_itemsize + 7 * itemsize
         )
-        amplitude_payload = (
-            total_n_traj * n_modes * 2 * request.real_itemsize
+        # Point scalars: the mode labels, ``n_traj``, ``n_samples``, ``t0``,
+        # ``dt``, ``observation_duration``, trace/purity/purity_sem, the
+        # confidence interval, the jackknife correction, the spectral metrics,
+        # the segment count, the first/last distance and the purity range.
+        scalar_payload = (n_modes + 19) * itemsize
+        # The uncertainty block: two boolean leaves and two scalars.
+        uncertainty_payload = 2 * itemsize + 2
+        product_host_bytes = (
+            trajectory_payload
+            + ensemble_payload
+            + block_payload
+            + scalar_payload
+            + uncertainty_payload
         )
-        trajectory_payload = matrix_payload + amplitude_payload
-        fixed_payload = (
-            block_bytes
-            + 2 * config.time_blocks * 8
-            + n_modes * 8
-        )
-        # Finalize holds payloads plus concatenate. Matrix SEM retains a full
-        # delta array, while purity jackknife constructs and retains a full
-        # leave-one-out matrix; one more matrix-sized term covers construction.
+        # Finalize holds the published payload plus the concatenation. Matrix
+        # SEM retains a full delta array, while the purity jackknife constructs
+        # and retains a full leave-one-out matrix; one more matrix-sized term
+        # covers the construction.
         payload_and_concatenate = 2 * trajectory_payload
         finalize_matrix_workspace = 3 * matrix_payload
+        fixed_payload = product_host_bytes - trajectory_payload
         retained_host_bytes = (
             payload_and_concatenate
             + finalize_matrix_workspace
             + batch_count * fixed_payload
         )
-        product_host_bytes = trajectory_payload
         finalize_host_bytes = retained_host_bytes - trajectory_payload
         if request.backend_name == "cupy":
             return AnalyserWorkspaceEstimate(
@@ -669,8 +694,18 @@ def _time_streaming_declaration(
     incoming channel) and sizes the ``O(A^2)`` matrix accumulators from it.
     Without a schema the declaration stays unresolved (zero channels), so the
     planner refuses to guess a one-channel state.
+
+    The state is counted array by array from
+    :class:`~.coherence_matrix_stream.CoherenceMatrixTimeState`. On the backend
+    (complex128): the amplitude sum and its Neumaier partner ``2*A*16``, the
+    matrix sum and its partner ``2*A^2*16`` and the per-segment matrix sums and
+    their partners ``2*K*A^2*16``, i.e. ``32*(A + (1 + K)*A^2)`` per
+    trajectory. On the host: the 64-bit sample count ``8`` per trajectory and
+    the per-segment counts and boundaries ``8*(2*K + 1)`` of the point.
     """
     blocks = int(config.time_blocks)
+    count_itemsize = int(np.dtype(np.int64).itemsize)
+    complex_itemsize = int(np.dtype(np.complex128).itemsize)
     n_modes = _resolved_channel_count(config)
     if n_modes is None:
         n_modes = None if resolved_channels is None else int(resolved_channels)
@@ -682,23 +717,29 @@ def _time_streaming_declaration(
                 retains_covariance=True,
                 state_bytes_per_trajectory=0,
                 state_bytes_per_point=0,
+                host_state_bytes_per_trajectory=0,
+                host_state_bytes_per_point=0,
                 sampling_stride=None,
                 supports_early_termination=False,
                 requires_known_length=True,
             )
     # Per trajectory: the amplitude sum and the matrix sum with their Neumaier
-    # compensation terms (complex128), the per-segment matrix sums and the
-    # 64-bit sample count.
-    per_trajectory = 2 * 16 * (n_modes + (1 + blocks) * n_modes * n_modes) + 8
-    # Per point: the per-segment sample counts and the segment boundaries.
-    per_point = blocks * 8 + (blocks + 1) * 8
+    # compensation terms (complex128) for the whole record and for every
+    # statistical segment.
+    per_trajectory = 2 * complex_itemsize * (
+        n_modes + (1 + blocks) * n_modes * n_modes
+    )
+    # Per point: the segment boundaries; the host side adds the per-segment
+    # counts and the per-trajectory sample counts.
     return TimeStreamingDeclaration(
         max_lookahead_samples=0,
         real_channels=n_modes,
         statistical_blocks=blocks,
         retains_covariance=True,
-        state_bytes_per_trajectory=per_trajectory,
-        state_bytes_per_point=per_point,
+        state_bytes_per_trajectory=int(per_trajectory),
+        state_bytes_per_point=0,
+        host_state_bytes_per_trajectory=count_itemsize,
+        host_state_bytes_per_point=count_itemsize * (2 * blocks + 1),
         sampling_stride=None,
         supports_early_termination=False,
         requires_known_length=True,
