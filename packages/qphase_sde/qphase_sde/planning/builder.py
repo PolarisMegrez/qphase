@@ -1194,6 +1194,11 @@ def _node_plans(
                     if source is None or source.reduction is None
                     else dict(source.reduction.get("execution", {}))
                 ),
+                reduction_facts=(
+                    None
+                    if source is None or source.reduction is None
+                    else dict(source.reduction.get("facts", {}))
+                ),
             )
         )
 

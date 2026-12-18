@@ -432,6 +432,10 @@ class NodeExecutionPlan:
     #: the state layout, the scratch and the resume protocol version. ``None``
     #: for a node whose plugin describes no reduction.
     reduction: dict[str, Any] | None = None
+    #: The selected reduction's declared workspace facts (host/device items,
+    #: generic and fused scratch) so the node plan, the budget and the runtime
+    #: share one description instead of recomputing separate formulas.
+    reduction_facts: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-compatible node metadata."""

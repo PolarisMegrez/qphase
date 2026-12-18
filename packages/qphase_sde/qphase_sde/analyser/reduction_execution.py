@@ -26,6 +26,7 @@ reason the generic fold stays selected.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from ..contracts.reduction import ReductionSpec
@@ -39,6 +40,7 @@ def prepare_reduction(
     *,
     backend: Any,
     delivered_columns: int | None = None,
+    columns: Sequence[int] | None = None,
 ) -> tuple[FusedReduction | None, str]:
     """Return ``(reduction, reason)`` for one prepared consumer state.
 
@@ -55,18 +57,47 @@ def prepare_reduction(
     """
     if spec is None:
         return None, "no_reduction_description"
+    column_map = None if columns is None else tuple(int(column) for column in columns)
+    if (
+        column_map is not None
+        and delivered_columns is not None
+        and len(column_map) != int(delivered_columns)
+    ):
+        return None, (
+            "delivered_column_count_mismatch:"
+            f"column mapping carries {len(column_map)} column(s) for "
+            f"{int(delivered_columns)} delivered column(s)"
+        )
     if delivered_columns is not None:
-        columns = tuple(int(column) for column in spec.input.columns)
+        description_columns = tuple(int(column) for column in spec.input.columns)
         if spec.facts.get("template") == "moment":
-            readable = int(delivered_columns) == len(columns) and columns == tuple(
-                range(len(columns))
-            )
+            readable = int(delivered_columns) == len(
+                description_columns
+            ) and description_columns == tuple(range(len(description_columns)))
         else:
-            readable = all(0 <= column < int(delivered_columns) for column in columns)
+            readable = all(
+                0 <= column < int(delivered_columns)
+                for column in description_columns
+            )
         if not readable:
             return None, (
                 "delivered_column_count_mismatch:"
-                f"description reads {list(columns)} of {int(delivered_columns)} "
-                "delivered column(s)"
+                f"description reads {list(description_columns)} of "
+                f"{int(delivered_columns)} delivered column(s)"
             )
-    return prepare_fused_reduction(spec, backend=backend)
+    fused, reason = prepare_fused_reduction(
+        spec, backend=backend, column_map=column_map
+    )
+    if (
+        fused is None
+        and reason.startswith("kernel_preparation_failed:")
+        and str(getattr(backend, "name", backend)) == "cupy"
+        and spec.execution.implementation != "generic_streaming"
+    ):
+        raise RuntimeError(
+            f"the plan selected {spec.execution.implementation!r} for "
+            f"{spec.label!r} but its generated kernel could not be prepared "
+            f"({reason}); the plan was sized with the generated kernel's "
+            "scratch, so replan before falling back to the generic fold"
+        )
+    return fused, reason

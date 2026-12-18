@@ -88,7 +88,7 @@ __all__ = [
 
 #: Version of the emitted source templates. Every change of the emitted code
 #: that can alter a result changes it, and it enters every cache key.
-TEMPLATE_VERSION = "sde_reduction_templates/1"
+TEMPLATE_VERSION = "sde_reduction_templates/2"
 
 #: Version of the state layout the kernels write. The fused path writes the
 #: *same* arrays as the generic path, so this is the version of that shared
@@ -207,6 +207,13 @@ _MULTITIME_SIGNATURE = """extern "C" __global__ void {name}(
     int row_stride,
     int sample_stride,
     int column_stride,
+    int chunk_start,
+    const real_t* __restrict__ history,
+    int history_row_stride,
+    int history_sample_stride,
+    int history_column_stride,
+    int history_start,
+    int history_len,
     int anchor_first,
     int n_anchors,
     double* __restrict__ sums,
@@ -262,6 +269,7 @@ def _multitime_source(
     group_size: int,
     products: Sequence[Sequence[tuple[int, int, bool]]],
     channels: Sequence[Sequence[tuple[int, str, float]]],
+    source_columns: Sequence[int] | None = None,
 ) -> str:
     """Emit the delayed-product reduction kernel of one channel group.
 
@@ -272,7 +280,23 @@ def _multitime_source(
     anchor and reused by every term that names it; the terms are summed in
     their declared order and projected before the scale, exactly as
     :func:`qphase_sde.numerics.multitime.evaluate_multitime` does.
+
+    ``source_columns`` maps the factor column (an index in the consumer's
+    selected columns, and of the bounded history window) onto the column of
+    the borrowed tile sample block. The history branch reads the selected
+    column directly, so a batched non-identity column view never copies the
+    tile while preserving exactly the sample each anchor needs. ``anchor_first``
+    is an absolute anchor index and ``chunk_start`` the absolute sample index
+    of ``samples[:, 0, :]``.
     """
+    max_column = max(
+        (column for factors in products for column, _, _ in factors), default=-1
+    )
+    columns = (
+        tuple(range(max_column + 1))
+        if source_columns is None
+        else tuple(int(column) for column in source_columns)
+    )
     lines = [
         _PRELUDE.format(version=TEMPLATE_VERSION, kind="multitime", real=real),
         _MULTITIME_SIGNATURE.format(name=name),
@@ -282,22 +306,55 @@ def _multitime_source(
         f"    double acc[{group_size}];",
         f"    for (int g = 0; g < {group_size}; ++g) acc[g] = 0.0;",
         "    const real_t* row_base = samples + (long long)row * row_stride * 2;",
+        "    const real_t* history_row =",
+        "        history + (long long)row * history_row_stride * 2;",
         "    for (int i = tid; i < n_anchors; i += blockDim.x) {",
-        "        const real_t* anchor = row_base",
-        "            + (long long)(anchor_first + i) * sample_stride * 2;",
     ]
     for index, factors in enumerate(products):
         lines.append(f"        double pr{index}, pi{index};")
         lines.append("        {")
         for position, (column, lag, conjugate) in enumerate(factors):
-            offset = (
-                f"(long long)({lag}) * sample_stride * 2"
-                f" + ({column}) * column_stride * 2"
-            )
-            lines.append(f"            double sr{position} = (double)anchor[{offset}];")
+            source = columns[int(column)]
             sign = "-" if conjugate else ""
             lines.append(
-                f"            double si{position} = {sign}(double)anchor[{offset} + 1];"
+                f"            const long long abs{position} = "
+                f"(long long)(anchor_first + i) + ({lag});"
+            )
+            lines.append(
+                f"            const real_t* sample{position} = row_base;"
+            )
+            lines.append(f"            if (abs{position} < (long long)chunk_start) {{")
+            lines.append(
+                f"                const long long hi{position} = "
+                f"abs{position} - (long long)history_start;"
+            )
+            lines.append(
+                f"                if (hi{position} >= 0 && hi{position} < "
+                f"(long long)history_len) {{"
+            )
+            lines.append(
+                f"                    sample{position} = history_row"
+                f" + hi{position} * history_sample_stride * 2"
+                f" + ({column}) * history_column_stride * 2;"
+            )
+            lines.append("                }")
+            lines.append("            } else {")
+            lines.append(
+                f"                const long long so{position} = "
+                f"abs{position} - (long long)chunk_start;"
+            )
+            lines.append(
+                f"                sample{position} = row_base"
+                f" + so{position} * sample_stride * 2"
+                f" + ({source}) * column_stride * 2;"
+            )
+            lines.append("            }")
+            lines.append(
+                f"            double sr{position} = (double)sample{position}[0];"
+            )
+            lines.append(
+                f"            double si{position} = {sign}"
+                f"(double)sample{position}[1];"
             )
         lines.append("            double vr = sr0;")
         lines.append("            double vi = si0;")
@@ -338,15 +395,31 @@ def _multitime_source(
     return "\n".join(lines)
 
 
-def _moment_source(*, name: str, real: str, modes: int) -> str:
+def _moment_source(
+    *,
+    name: str,
+    real: str,
+    modes: int,
+    columns: Sequence[int] | None = None,
+) -> str:
     """Emit the occupation-moment kernel of ``modes`` selected modes.
 
-    ``modes`` device columns of the incoming window are the selected modes in
-    configuration order; ``n_i = re^2 + im^2`` is accumulated for every mode and
-    ``n_i n_j`` for the upper triangle ``i <= j`` only. The full symmetric
-    matrix is restored when the block writes its part sums, so the published
-    per-trajectory matrix keeps the original mode order and exact symmetry.
+    ``columns`` maps each selected mode onto the column of the borrowed sample
+    block that carries it (identity when omitted); ``n_i = re^2 + im^2`` is
+    accumulated for every mode and ``n_i n_j`` for the upper triangle
+    ``i <= j`` only. The full symmetric matrix is restored when the block
+    writes its part sums, so the published per-trajectory matrix keeps the
+    original mode order and exact symmetry.
     """
+    source = (
+        tuple(range(modes))
+        if columns is None
+        else tuple(int(column) for column in columns)
+    )
+    if len(source) != modes:
+        raise ValueError(
+            f"moment template of {modes} mode(s) received {len(source)} column(s)"
+        )
     pairs = [(i, j) for i in range(modes) for j in range(i, modes)]
     n_elem = modes + len(pairs)
     lines = [
@@ -363,9 +436,10 @@ def _moment_source(*, name: str, real: str, modes: int) -> str:
         "            + (long long)(anchor_first + i) * sample_stride * 2;",
     ]
     for mode in range(modes):
+        column = source[mode]
         lines.append(
-            f"        double re{mode} = (double)anchor[{mode} * column_stride * 2], "
-            f"im{mode} = (double)anchor[{mode} * column_stride * 2 + 1];"
+            f"        double re{mode} = (double)anchor[{column} * column_stride * 2], "
+            f"im{mode} = (double)anchor[{column} * column_stride * 2 + 1];"
         )
         lines.append(
             f"        double n{mode} = re{mode} * re{mode} + im{mode} * im{mode};"
@@ -555,7 +629,9 @@ class FusedReduction:
         )
 
 
-def _moment_reduction(spec: ReductionSpec) -> FusedReduction:
+def _moment_reduction(
+    spec: ReductionSpec, column_map: Sequence[int] | None = None
+) -> FusedReduction:
     """Build the occupation-moment kernel of one description."""
     modes = int(spec.observable.channels)
     if modes < 1:
@@ -565,11 +641,18 @@ def _moment_reduction(spec: ReductionSpec) -> FusedReduction:
             f"{modes} modes exceed the unrolled register budget of "
             f"{MOMENT_MODE_LIMIT} modes per thread"
         )
+    columns = (
+        tuple(int(column) for column in spec.input.columns)
+        if column_map is None
+        else tuple(int(column) for column in column_map)
+    )
     n_elem = modes + modes * (modes + 1) // 2
-    key = moment_code_key(modes, "complex128")
-    block_dim = int(key[3])
+    key = moment_code_key(modes, "complex128", columns=columns)
+    block_dim = int(key[-1])
     name = _kernel_name("moment", key)
-    source = _moment_source(name=name, real="double", modes=modes)
+    source = _moment_source(
+        name=name, real="double", modes=modes, columns=columns
+    )
     kernel = _compile(kind="moment", key=key, source=source, name=name)
     reduction = MomentReduction(kind="moment", spec=spec)
     reduction._kernels.append(
@@ -577,7 +660,7 @@ def _moment_reduction(spec: ReductionSpec) -> FusedReduction:
             "name": name,
             "kernel": kernel,
             "group": tuple(range(modes)),
-            "columns": tuple(range(modes)),
+            "columns": columns,
             "block_dim": block_dim,
             "shared_bytes": block_dim * n_elem * 8,
         }
@@ -602,8 +685,20 @@ class MomentReduction(FusedReduction):
         block_sums_error: Any,
         block_products: Any,
         block_products_error: Any,
+        sample_start: int = 0,
     ) -> None:
-        """Add the anchors ``[first, last)`` of ``samples`` to the accumulators."""
+        """Add the anchors ``[first, last)`` of ``samples`` to the accumulators.
+
+        ``samples`` may be a single-point window or the point-major tile view
+        of ``P * B`` rows; the accumulators carry the matching row count, so
+        the very same launch reduces every scan point at once. ``first``/``last``
+        are sample offsets inside the delivered block (``sample_start`` is the
+        absolute index of its first sample; the occupation kernel has lag 0 and
+        needs no history branch). The moment kernel indexes its rows directly,
+        so a non-identical column selection is compiled into the emitted
+        source instead of copying the tile.
+        """
+        del sample_start
         count = int(last) - int(first)
         if count <= 0:
             return
@@ -641,8 +736,22 @@ class MultitimeReduction(FusedReduction):
         sums_error: Any,
         block_sums: Any,
         block_sums_error: Any,
+        anchor_first: int,
+        sample_start: int,
+        history: Any | None = None,
+        history_start: int = 0,
+        history_len: int = 0,
     ) -> None:
-        """Add the anchors ``[first, last)`` of ``samples`` to the accumulators."""
+        """Add the anchors ``[anchor_first + first, anchor_first + last)``.
+
+        ``samples`` may be one point's window or the point-major tile view of
+        ``P * B`` rows; ``anchor_first`` is the absolute index of the first
+        anchor of the block (so ``first`` is an offset inside the launch) and
+        ``sample_start`` the absolute sample index of ``samples[:, 0, :]``.
+        ``history`` is the optional bounded point-major history view; a factor
+        whose absolute sample precedes ``sample_start`` reads it there instead
+        of copying a concatenated window.
+        """
         count = int(last) - int(first)
         if count <= 0:
             return
@@ -651,6 +760,16 @@ class MultitimeReduction(FusedReduction):
         sample_stride = _sample_stride(samples)
         column_stride = _column_stride(samples)
         stride = int(sums.shape[1])
+        if history is None:
+            history_base = samples
+            history_row_stride = row_stride
+            history_sample_stride = sample_stride
+            history_column_stride = column_stride
+        else:
+            history_base = history
+            history_row_stride = _row_stride(history)
+            history_sample_stride = _sample_stride(history)
+            history_column_stride = _column_stride(history)
         for entry in self._kernels:
             self._launch(
                 entry,
@@ -659,7 +778,14 @@ class MultitimeReduction(FusedReduction):
                 row_stride,
                 sample_stride,
                 column_stride,
-                int(first),
+                int(sample_start),
+                history_base,
+                history_row_stride,
+                history_sample_stride,
+                history_column_stride,
+                int(history_start),
+                int(history_len),
+                int(anchor_first) + int(first),
                 count,
                 sums,
                 sums_error,
@@ -683,8 +809,14 @@ class ChannelReduction(FusedReduction):
         sums_error: Any,
         block_sums: Any,
         block_sums_error: Any,
+        anchor_first: int = 0,
+        sample_start: int = 0,
+        history: Any | None = None,
+        history_start: int = 0,
+        history_len: int = 0,
     ) -> None:
         """Add the samples ``[first, last)`` of ``samples`` to the accumulators."""
+        del anchor_first, sample_start, history, history_start, history_len
         count = int(last) - int(first)
         if count <= 0:
             return
@@ -772,15 +904,27 @@ def channel_groups(count: int, limit: int = CHANNEL_GROUP_LIMIT) -> tuple[
     return _channel_groups(count, limit)
 
 
-def moment_code_key(modes: int, dtype: str = "complex128") -> tuple[Any, ...]:
+def moment_code_key(
+    modes: int,
+    dtype: str = "complex128",
+    *,
+    columns: Sequence[int] | None = None,
+) -> tuple[Any, ...]:
     """Cache key of the occupation-moment template of one variant.
 
     Every fact the emitted code depends on is in it: the template family, the
-    sample dtype, the mode count and the block size the block-reduction needs
-    for its shared part sums. No run parameter is.
+    sample dtype, the mode count, the mode-to-column mapping of the delivered
+    stream (a non-identity selection reads its columns in the kernel instead
+    of copying the tile) and the block size the block-reduction needs for its
+    shared part sums. No run parameter is.
     """
     n_elem = modes + modes * (modes + 1) // 2
-    return ("moment", dtype, int(modes), _block_dim(n_elem))
+    source = (
+        tuple(range(int(modes)))
+        if columns is None
+        else tuple(int(column) for column in columns)
+    )
+    return ("moment", dtype, int(modes), source, _block_dim(n_elem))
 
 
 def multitime_code_key(
@@ -788,6 +932,7 @@ def multitime_code_key(
     compiled: Any,
     group: Sequence[int],
     dtype: str = "complex128",
+    column_map: Sequence[int] | None = None,
 ) -> tuple[Any, ...]:
     """Cache key of the delayed-product template of one channel group.
 
@@ -808,9 +953,20 @@ def multitime_code_key(
                 (needed.index(term.product), str(term.part), float(term.scale))
             )
         channels.append(tuple(terms))
+    source_map = (
+        None
+        if column_map is None
+        else tuple(int(column) for column in column_map)
+    )
     products = tuple(
         tuple(
-            (int(column), int(lag), bool(conjugate))
+            (
+                int(column)
+                if source_map is None
+                else source_map[int(column)],
+                int(lag),
+                bool(conjugate),
+            )
             for column, lag, conjugate in compiled.products[index].factors
         )
         for index in needed
@@ -839,7 +995,9 @@ def channels_code_key(
     )
 
 
-def _multitime_reduction(spec: ReductionSpec) -> FusedReduction:
+def _multitime_reduction(
+    spec: ReductionSpec, column_map: Sequence[int] | None = None
+) -> FusedReduction:
     """Build the delayed-product kernels of one description."""
     compiled = spec.observable.compiled
     if compiled is None:
@@ -847,6 +1005,24 @@ def _multitime_reduction(spec: ReductionSpec) -> FusedReduction:
     groups = spec.execution.channel_groups or _channel_groups(
         compiled.n_channels, CHANNEL_GROUP_LIMIT
     )
+    max_column = max(
+        (
+            int(column)
+            for product in compiled.products
+            for column, _lag, _conj in product.factors
+        ),
+        default=-1,
+    )
+    source_columns = (
+        None
+        if column_map is None
+        else tuple(int(column) for column in column_map)
+    )
+    if source_columns is not None and max_column >= len(source_columns):
+        raise ValueError(
+            f"the delayed-product description reads column {max_column} but "
+            f"only {len(source_columns)} delivered column(s) are mapped"
+        )
     reduction = MultitimeReduction(kind="multitime", spec=spec)
     for group in groups:
         needed: list[int] = []
@@ -866,7 +1042,9 @@ def _multitime_reduction(spec: ReductionSpec) -> FusedReduction:
                 terms.append((needed.index(term.product), part, float(term.scale)))
             channels.append(terms)
         products = [compiled.products[index].factors for index in needed]
-        key = multitime_code_key(compiled=compiled, group=group)
+        key = multitime_code_key(
+            compiled=compiled, group=group, column_map=source_columns
+        )
         block_dim = int(key[5])
         name = _kernel_name("multitime", key)
         source = _multitime_source(
@@ -875,6 +1053,7 @@ def _multitime_reduction(spec: ReductionSpec) -> FusedReduction:
             group_size=len(group),
             products=products,
             channels=channels,
+            source_columns=source_columns,
         )
         kernel = _compile(kind="multitime", key=key, source=source, name=name)
         reduction._kernels.append(
@@ -928,7 +1107,10 @@ def _channels_reduction(spec: ReductionSpec) -> FusedReduction:
 
 
 def prepare_fused_reduction(
-    spec: ReductionSpec, *, backend: Any
+    spec: ReductionSpec,
+    *,
+    backend: Any,
+    column_map: Sequence[int] | None = None,
 ) -> tuple[FusedReduction | None, str]:
     """Build the reduction a description selects, or explain why it cannot.
 
@@ -956,20 +1138,28 @@ def prepare_fused_reduction(
     elif forced != "cupy_fused":
         raise ValueError(f"unknown forced reduction implementation {forced!r}")
     try:
-        return _build(spec), ""
+        return _build(spec, column_map), ""
     except Exception as error:  # noqa: BLE001 - reported as the fallback reason
         if forced is not None:
             raise
         return None, f"kernel_preparation_failed:{type(error).__name__}:{error}"
 
 
-def _build(spec: ReductionSpec) -> FusedReduction:
+def _build(
+    spec: ReductionSpec, column_map: Sequence[int] | None = None
+) -> FusedReduction:
     """Dispatch one description onto its template family."""
     kind = spec.facts.get("template")
     if kind == "moment":
-        return _moment_reduction(spec)
+        return _moment_reduction(spec, column_map)
     if kind == "multitime":
-        return _multitime_reduction(spec)
+        return _multitime_reduction(spec, column_map)
     if kind == "channels":
+        if column_map is not None and tuple(int(c) for c in column_map) != tuple(
+            range(len(column_map))
+        ):
+            raise ValueError(
+                "the real-channel template requires an identity column map"
+            )
         return _channels_reduction(spec)
     raise ValueError(f"no reduction template for {kind!r}")

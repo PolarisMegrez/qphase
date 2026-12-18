@@ -38,7 +38,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+import math
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -50,12 +53,14 @@ from qphase_sde.contracts.analyser import TimeStreamingDeclaration
 from qphase_sde.contracts.snapshot import portable_snapshot_payload
 from qphase_sde.contracts.streaming import (
     ChunkHistory,
+    TileHistory,
     TimeChunk,
     TimeChunkEnd,
     TimeConsumerCapabilities,
     TimeConsumerContext,
     TimeConsumerSchema,
     TimeStreamingInputSchema,
+    TimeTileChunk,
     time_consumer_support,
 )
 from qphase_sde.planning import (
@@ -92,6 +97,47 @@ from qphase_sde.runtime.resume import (
 )
 from qphase_sde.runtime.rng import _rng_group_seed
 from qphase_sde.runtime.simulation_loop import run_sde_streamed
+
+_BATCHED_DELIVERY: str | None = None
+_TILE_DISPATCH_COUNTS: Counter[str] = Counter()
+_POINT_DISPATCH_COUNTS: Counter[str] = Counter()
+
+
+@contextmanager
+def forced_batched_delivery(mode: str | None) -> Iterator[None]:
+    """Force the delivery path of eligible root consumers, for tests only.
+
+    ``"point"`` keeps the original per-point schedule even when a consumer
+    offers the batched tile entry (used to measure the same-physical-layout
+    before/after cost of the dispatch); ``"tile"`` requires the batched entry
+    and raises when a node that declares it cannot take it. ``None`` restores
+    the automatic selection. No configuration switch is added.
+    """
+    global _BATCHED_DELIVERY
+    if mode not in (None, "point", "tile"):
+        raise ValueError(f"unknown forced batched delivery {mode!r}")
+    previous = _BATCHED_DELIVERY
+    _BATCHED_DELIVERY = mode
+    try:
+        yield
+    finally:
+        _BATCHED_DELIVERY = previous
+
+
+def batched_dispatch_counts() -> dict[str, int]:
+    """Return how often each node received a batched tile delivery."""
+    return dict(sorted(_TILE_DISPATCH_COUNTS.items()))
+
+
+def point_dispatch_counts() -> dict[str, int]:
+    """Return how often each node received a per-point delivery."""
+    return dict(sorted(_POINT_DISPATCH_COUNTS.items()))
+
+
+def reset_batched_dispatch_counts() -> None:
+    """Clear the delivery counters (test helper)."""
+    _TILE_DISPATCH_COUNTS.clear()
+    _POINT_DISPATCH_COUNTS.clear()
 
 
 @dataclass(frozen=True)
@@ -403,12 +449,13 @@ class _HistoryBuffer:
         n_traj: int,
         capacity: int,
         modes: tuple[int, ...],
+        storage: Any | None = None,
     ) -> None:
         self.backend = backend
         self.n_traj = int(n_traj)
         self.capacity = max(1, int(capacity))
         self.modes = tuple(modes)
-        self.storage: Any | None = None
+        self.storage: Any | None = storage
         self.count = 0
         self.start = 0
         self.stop = 0
@@ -515,7 +562,7 @@ class _HistoryBuffer:
         self.storage = self.backend.empty(
             (self.n_traj, self.capacity, len(self.modes)), dtype=samples.dtype
         )
-        self.storage[:, : int(samples.shape[1]), :] = samples
+        self.storage[:, : int(samples.shape[1]), :] = self.backend.asarray(samples)
         self.count = int(payload["count"])
         self.start = int(payload["start"])
         self.stop = int(payload["stop"])
@@ -552,6 +599,7 @@ class TimeConsumerSchedule:
         reporter: Any | None = None,
         cancellation: Any | None = None,
         context: Any | None = None,
+        trajectory_start: int | None = None,
     ) -> None:
         self.consumers = tuple(consumers)
         self.plan = plan
@@ -565,6 +613,9 @@ class TimeConsumerSchedule:
         self.dt = float(dt)
         self.t0 = float(t0)
         self.planned_samples = int(planned_samples)
+        self.trajectory_start = (
+            None if trajectory_start is None else int(trajectory_start)
+        )
         self.reporter = reporter
         self.cancellation = cancellation
         self.scheduler = context
@@ -581,38 +632,161 @@ class TimeConsumerSchedule:
         #: or an out-of-order chunk is caught at the boundary where it happens
         #: instead of inside a consumer that happens to check its own length.
         self._next_sample: dict[tuple[str, int], int] = {}
+        self._last_sequence: dict[tuple[str, int], int] = {}
+        self._saw_final: dict[tuple[str, int], bool] = {}
+        self._tile_states: dict[str, Any] = {}
+        self._tile_columns: dict[str, tuple[int, ...]] = {}
+        self._tile_history_backing: dict[str, Any] = {}
+        #: Per-node reason the batched tile entry was not selected (empty when
+        #: the node runs its batched entry or was never eligible).
+        self.batch_fallback_reasons: dict[str, str] = {}
         for compiled in self.consumers:
-            for point in self.point_indices:
-                node_dtype = compiled.input_dtype or dtype
-                node_samples = (
-                    compiled.planned_samples
-                    if compiled.planned_samples
-                    else self.planned_samples
-                )
-                schema = TimeConsumerSchema(
-                    label=compiled.label,
-                    modes=compiled.modes,
-                    dtype=node_dtype,
+            if self._prepare_tile_state(compiled, dtype):
+                continue
+            self._prepare_point_states(compiled, dtype)
+
+    def _node_schema(
+        self, compiled: CompiledTimeConsumer, point: int, dtype: str
+    ) -> TimeConsumerSchema:
+        """Layout schema of one point's state for one compiled node."""
+        node_dtype = compiled.input_dtype or dtype
+        node_samples = (
+            compiled.planned_samples
+            if compiled.planned_samples
+            else self.planned_samples
+        )
+        return TimeConsumerSchema(
+            label=compiled.label,
+            modes=compiled.modes,
+            dtype=node_dtype,
+            n_traj=self.n_traj_per_point,
+            dt=self.dt,
+            t0=self.t0,
+            planned_samples=int(node_samples),
+            point_index=int(point),
+            statistical_blocks=compiled.declaration.statistical_blocks,
+            channel_names=compiled.input_channel_names,
+            units=compiled.input_units,
+            history_samples=int(compiled.history_capacity),
+        )
+
+    def _prepare_point_states(
+        self, compiled: CompiledTimeConsumer, dtype: str
+    ) -> None:
+        """Prepare the independent state of every point of one node."""
+        for point in self.point_indices:
+            schema = self._node_schema(compiled, point, dtype)
+            self._states[(compiled.node_id, point)] = compiled.consumer.prepare(
+                schema, self.plan, self.backend
+            )
+            if compiled.history_capacity > 0:
+                self._history[(compiled.node_id, point)] = _HistoryBuffer(
+                    backend=self.backend,
                     n_traj=self.n_traj_per_point,
-                    dt=self.dt,
-                    t0=self.t0,
-                    planned_samples=int(node_samples),
-                    point_index=point,
-                    statistical_blocks=compiled.declaration.statistical_blocks,
-                    channel_names=compiled.input_channel_names,
-                    units=compiled.input_units,
-                    history_samples=int(compiled.history_capacity),
+                    capacity=compiled.history_capacity,
+                    modes=compiled.modes,
                 )
-                self._states[(compiled.node_id, point)] = compiled.consumer.prepare(
-                    schema, self.plan, backend
+
+    def _prepare_tile_state(
+        self, compiled: CompiledTimeConsumer, dtype: str
+    ) -> bool:
+        """Try the batched tile preparation of one root node (§5.1).
+
+        Only a root reduction whose implementation declares the batched entry
+        is offered the tile; a transform, an ordinary consumer, a third-party
+        plugin without the optional methods, or a structure/backend the
+        selected reduction does not specialise keeps the per-point schedule.
+        """
+        if _BATCHED_DELIVERY == "point" and bool(
+            getattr(compiled.capabilities, "batched_delivery", False)
+        ):
+            self.batch_fallback_reasons[compiled.node_id] = "forced_point_schedule"
+            return False
+        if (
+            compiled.predecessor is not None
+            or compiled.is_transform
+            or not bool(getattr(compiled.capabilities, "batched_delivery", False))
+            or not callable(getattr(compiled.consumer, "prepare_tile", None))
+            or not callable(getattr(compiled.consumer, "consume_tile", None))
+        ):
+            self.batch_fallback_reasons[compiled.node_id] = (
+                "not_a_batchable_root"
+            )
+            if _BATCHED_DELIVERY == "tile" and bool(
+                getattr(compiled.capabilities, "batched_delivery", False)
+            ):
+                raise StreamedPlanUnavailableError(
+                    f"analyser {compiled.label!r} declares the batched tile "
+                    "delivery but is not a root reduction this schedule can "
+                    "batch"
                 )
-                if compiled.history_capacity > 0:
-                    self._history[(compiled.node_id, point)] = _HistoryBuffer(
-                        backend=backend,
-                        n_traj=self.n_traj_per_point,
-                        capacity=compiled.history_capacity,
-                        modes=compiled.modes,
-                    )
+            return False
+        incoming = tuple(compiled.input_modes)
+        if incoming:
+            mapped = self._columns_for(compiled, incoming)
+            columns = (
+                tuple(range(len(compiled.modes)))
+                if mapped is None
+                else tuple(int(column) for column in mapped)
+            )
+        else:
+            columns = tuple(range(len(compiled.modes)))
+        schemas = [
+            self._node_schema(compiled, point, dtype) for point in self.point_indices
+        ]
+        tile_state = compiled.consumer.prepare_tile(
+            schemas, self.plan, self.backend, columns=columns
+        )
+        if tile_state is None:
+            reason = str(
+                getattr(compiled.consumer, "last_batch_fallback_reason", "")
+                or "batched_preparation_unavailable"
+            )
+            self.batch_fallback_reasons[compiled.node_id] = reason
+            if _BATCHED_DELIVERY == "tile":
+                raise StreamedPlanUnavailableError(
+                    f"analyser {compiled.label!r} was forced onto the batched "
+                    f"tile delivery but declared fallback {reason!r}"
+                )
+            return False
+        states = tuple(getattr(tile_state, "states", ()))
+        if len(states) != len(self.point_indices):
+            raise StreamedPlanUnavailableError(
+                f"batched preparation of analyser {compiled.label!r} returned "
+                f"{len(states)} point state(s) for a tile of "
+                f"{len(self.point_indices)} point(s)"
+            )
+        self._tile_states[compiled.node_id] = tile_state
+        self._tile_columns[compiled.node_id] = columns
+        for point, state in zip(self.point_indices, states, strict=True):
+            self._states[(compiled.node_id, point)] = state
+            if compiled.history_capacity > 0:
+                self._history[(compiled.node_id, point)] = _HistoryBuffer(
+                    backend=self.backend,
+                    n_traj=self.n_traj_per_point,
+                    capacity=compiled.history_capacity,
+                    modes=compiled.modes,
+                )
+        if compiled.history_capacity > 0:
+            n_rows = len(self.point_indices) * self.n_traj_per_point
+            sample_dtype = np.dtype(compiled.input_dtype or dtype)
+            backing = self.backend.zeros(
+                (
+                    n_rows,
+                    int(compiled.history_capacity),
+                    len(compiled.modes),
+                ),
+                dtype=sample_dtype,
+            )
+            self._tile_history_backing[compiled.node_id] = backing
+            for offset, point in enumerate(self.point_indices):
+                buffer = self._history[(compiled.node_id, point)]
+                first = offset * self.n_traj_per_point
+                buffer.storage = backing[
+                    first : first + self.n_traj_per_point
+                ]
+        self.batch_fallback_reasons[compiled.node_id] = ""
+        return True
 
     def _context(
         self, compiled: CompiledTimeConsumer, point: int
@@ -625,6 +799,321 @@ class TimeConsumerSchedule:
             cancellation=self.cancellation,
             scheduler=self.scheduler,
         )
+
+    def consume_tile(self, chunk: TimeTileChunk) -> None:
+        """Deliver one point-major tile chunk to every root consumer once.
+
+        ``chunk.point_indices`` are the tile-local row indices of the fused
+        block (the schedule maps them to the absolute scan points of the tile
+        before any plugin sees the descriptor). A root whose prepared batched
+        state is active receives one :class:`TimeTileChunk` carrying its
+        selected columns and bounded history; every other root, transform or
+        mixing branch keeps the per-point schedule, so each node receives
+        exactly one correct copy of the stream and a shared transform is
+        evaluated once per chunk.
+        """
+        if not isinstance(chunk, TimeTileChunk):
+            raise StreamedPlanUnavailableError(
+                "the batched time entry needs a TimeTileChunk, got "
+                f"{type(chunk).__name__}"
+            )
+        local = tuple(int(index) for index in chunk.point_indices)
+        expected_local = tuple(range(len(self.point_indices)))
+        if local != expected_local:
+            raise StreamedPlanUnavailableError(
+                f"the tile chunk names tile rows {list(local)} but this tile "
+                f"covers {list(expected_local)}; a scan point was skipped, "
+                "duplicated or crossed"
+            )
+        if int(chunk.n_traj) != self.n_traj_per_point:
+            raise StreamedPlanUnavailableError(
+                f"the tile chunk carries {int(chunk.n_traj)} trajectory row(s) "
+                f"per point but this schedule prepared "
+                f"{self.n_traj_per_point}"
+            )
+        self._check_tile_time(chunk)
+        points = self.point_indices
+        for compiled in self._roots:
+            if compiled.node_id in self._tile_states:
+                self._deliver_tile(compiled, chunk, points)
+                continue
+            for row, point in enumerate(points):
+                first = row * self.n_traj_per_point
+                view = chunk.samples[first : first + self.n_traj_per_point]
+                point_chunk = TimeChunk(
+                    samples=view,
+                    modes=chunk.source_modes,
+                    sample_start=chunk.sample_start,
+                    sample_stop=chunk.sample_stop,
+                    t0=chunk.t0,
+                    dt=chunk.dt,
+                    valid_length=chunk.valid_length,
+                    end=chunk.end,
+                    sequence=chunk.sequence,
+                    point_index=row,
+                    trajectory_start=chunk.trajectory_start,
+                    step_range=chunk.step_range,
+                )
+                self._deliver(compiled, point, point_chunk)
+
+    def _check_tile_time(self, chunk: TimeTileChunk) -> None:
+        """Verify the tile's shared time axis and absolute point mapping."""
+        if float(chunk.dt) != float(self.dt):
+            raise StreamedPlanUnavailableError(
+                f"the tile chunk carries sample dt={chunk.dt:g} but this "
+                f"schedule was prepared for dt={self.dt:g}"
+            )
+        expected_t0 = float(self.t0) + int(chunk.sample_start) * float(self.dt)
+        if not math.isclose(
+            float(chunk.t0), expected_t0, rel_tol=1e-9, abs_tol=1e-9
+        ):
+            raise StreamedPlanUnavailableError(
+                f"the tile chunk declares t0={chunk.t0:g} at sample "
+                f"{int(chunk.sample_start)} but this schedule's sampling grid "
+                f"expects {expected_t0:g}"
+            )
+        if self.trajectory_start is not None and int(
+            chunk.trajectory_start
+        ) != int(self.trajectory_start):
+            raise StreamedPlanUnavailableError(
+                f"the tile chunk starts at trajectory "
+                f"{int(chunk.trajectory_start)} but this schedule prepared the "
+                f"batch starting at trajectory {int(self.trajectory_start)}"
+            )
+        if int(chunk.sample_stop) < int(chunk.sample_start):
+            raise StreamedPlanUnavailableError(
+                "the tile chunk declares a negative sample range "
+                f"[{int(chunk.sample_start)}, {int(chunk.sample_stop)})"
+            )
+
+    def _deliver_tile(
+        self,
+        compiled: CompiledTimeConsumer,
+        chunk: TimeTileChunk,
+        points: tuple[int, ...],
+    ) -> None:
+        """Deliver one point-major tile chunk to one batched root node."""
+        tile_state = self._tile_states[compiled.node_id]
+        columns = self._tile_columns[compiled.node_id]
+        if tuple(chunk.source_modes) != tuple(compiled.input_modes):
+            raise StreamedPlanUnavailableError(
+                f"analyser {compiled.label!r} was prepared for incoming modes "
+                f"{list(compiled.input_modes)} but the tile carries "
+                f"{list(chunk.source_modes)}"
+            )
+        start = int(chunk.sample_start)
+        stop = int(chunk.sample_stop)
+        sequence = int(chunk.sequence)
+        for point in points:
+            self._check_batched_point(
+                compiled,
+                point,
+                start=start,
+                stop=stop,
+                sequence=sequence,
+                final=bool(chunk.end.final),
+            )
+        history: TileHistory | None = None
+        if compiled.history_capacity > 0:
+            history = self._tile_history_window(compiled, start, chunk.dt, stop)
+        node_chunk = TimeTileChunk(
+            samples=chunk.samples,
+            modes=compiled.modes,
+            columns=columns,
+            source_modes=chunk.source_modes,
+            point_indices=tuple(points),
+            sample_start=start,
+            sample_stop=stop,
+            t0=chunk.t0,
+            dt=chunk.dt,
+            valid_length=chunk.valid_length,
+            end=chunk.end,
+            sequence=sequence,
+            trajectory_start=chunk.trajectory_start,
+            step_range=chunk.step_range,
+            channel_names=compiled.input_channel_names,
+            units=compiled.input_units,
+            history=history,
+        )
+        context = TimeConsumerContext(
+            backend=self.backend,
+            label=compiled.label,
+            point_index=int(points[0]),
+            reporter=self.reporter,
+            cancellation=self.cancellation,
+            scheduler=self.scheduler,
+        )
+        context.raise_if_cancelled()
+        _TILE_DISPATCH_COUNTS[compiled.label] += 1
+        compiled.consumer.consume_tile(node_chunk, tile_state, context)
+        for point in points:
+            key = (compiled.node_id, point)
+            self._delivered_stop[key] = stop
+            self._last_sequence[key] = sequence
+            if bool(chunk.end.final):
+                self._saw_final[key] = True
+        if compiled.history_capacity > 0 and stop > start:
+            self._append_tile_history(
+                compiled, chunk.samples, columns, start=start, stop=stop,
+                t0=float(chunk.t0), dt=float(chunk.dt),
+            )
+
+    def _tile_history_window(
+        self,
+        compiled: CompiledTimeConsumer,
+        start: int,
+        dt: float,
+        stop: int,
+    ) -> TileHistory | None:
+        """Build the common point-major history view preceding ``start``."""
+        buffers = [
+            self._history[(compiled.node_id, point)]
+            for point in self.point_indices
+        ]
+        first = buffers[0]
+        same = all(
+            buffer.count == first.count
+            and buffer.start == first.start
+            and buffer.stop == first.stop
+            and buffer.dt == first.dt
+            and buffer.t0 == first.t0
+            for buffer in buffers[1:]
+        )
+        if not same:
+            raise StreamedPlanUnavailableError(
+                f"the scan points of analyser {compiled.label!r} carry "
+                "different bounded history windows; a tile dispatch cannot "
+                "pair unrelated samples"
+            )
+        if first.count <= 0:
+            return None
+        if first.stop != int(start) or float(first.dt) != float(dt):
+            for buffer in buffers:
+                buffer.count = 0
+                buffer.start = 0
+                buffer.stop = 0
+            return None
+        backing = self._tile_history_backing[compiled.node_id]
+        count = int(first.count)
+        samples = backing[:, :count, :]
+        history = TileHistory(
+            samples=samples,
+            modes=compiled.modes,
+            sample_start=int(first.start),
+            sample_stop=int(first.stop),
+            t0=float(first.t0),
+            dt=float(first.dt),
+            n_points=len(self.point_indices),
+            n_traj=self.n_traj_per_point,
+        )
+        del stop
+        return history
+
+    def _append_tile_history(
+        self,
+        compiled: CompiledTimeConsumer,
+        samples: Any,
+        columns: tuple[int, ...],
+        *,
+        start: int,
+        stop: int,
+        t0: float,
+        dt: float,
+    ) -> None:
+        """Copy only the bounded tail of a chunk into the tile history buffer."""
+        n_new = int(stop) - int(start)
+        if n_new <= 0:
+            return
+        buffers = [
+            self._history[(compiled.node_id, point)]
+            for point in self.point_indices
+        ]
+        first = buffers[0]
+        capacity = max(1, int(self._tile_history_backing[compiled.node_id].shape[1]))
+        backing = self._tile_history_backing[compiled.node_id]
+        selected = (
+            samples
+            if tuple(columns) == tuple(range(int(samples.shape[2])))
+            else None
+        )
+        if n_new >= capacity:
+            tail = samples[:, samples.shape[1] - capacity :, :]
+            if selected is None:
+                tail = tail[:, :, list(columns)]
+            backing[:, :, :] = tail
+            count = capacity
+            new_start = int(stop) - capacity
+            new_t0 = float(t0) - (int(start) - new_start) * float(dt)
+        else:
+            old_keep = min(int(first.count), capacity - n_new)
+            if old_keep:
+                tail_old = backing[:, first.count - old_keep : first.count, :].copy()
+                backing[:, :old_keep, :] = tail_old
+            tail = samples[:, samples.shape[1] - n_new :, :]
+            if selected is None:
+                tail = tail[:, :, list(columns)]
+            backing[:, old_keep : old_keep + n_new, :] = tail
+            count = old_keep + n_new
+            new_start = int(start) - old_keep
+            new_t0 = float(t0) - old_keep * float(dt)
+        for buffer in buffers:
+            buffer.count = int(count)
+            buffer.start = int(new_start)
+            buffer.stop = int(stop)
+            buffer.t0 = float(new_t0)
+            buffer.dt = float(dt)
+
+    def _check_batched_point(
+        self,
+        compiled: CompiledTimeConsumer,
+        point: int,
+        *,
+        start: int,
+        stop: int,
+        sequence: int,
+        final: bool,
+    ) -> None:
+        """Validate one absolute point's next range, sequence and terminal state."""
+        key = (compiled.node_id, point)
+        if self._saw_final.get(key, False):
+            raise StreamedPlanUnavailableError(
+                f"the stream of analyser {compiled.label!r} at scan point "
+                f"{point} already ended; another chunk cannot be delivered"
+            )
+        if compiled.input_samples > 0 and int(stop) > int(compiled.input_samples):
+            raise StreamedPlanUnavailableError(
+                f"analyser {compiled.label!r} received {int(stop)} samples but "
+                f"the plan propagated {compiled.input_samples}; the sample-count "
+                "propagation and the executed stream disagree"
+            )
+        last = self._last_sequence.get(key)
+        if last is not None and int(sequence) != int(last) + 1:
+            kind = "duplicate" if int(sequence) <= int(last) else "missing"
+            raise StreamedPlanUnavailableError(
+                f"the stream of analyser {compiled.label!r} at scan point "
+                f"{point} received chunk sequence {sequence} after {last}; "
+                f"the {kind} block would shift the reduction"
+            )
+        if stop <= start:
+            self._last_sequence[key] = int(sequence)
+            return
+        expected = self._next_sample.get(key, 0)
+        if int(start) != expected:
+            kind = (
+                "re-delivers samples already delivered"
+                if int(start) < expected
+                else "misses samples"
+            )
+            raise StreamedPlanUnavailableError(
+                f"the stream of analyser {compiled.label!r} at scan point "
+                f"{point} {kind}: the next chunk had to start at sample "
+                f"{expected} but chunk {sequence} carries the range "
+                f"[{int(start)}, {int(stop)}). Every sample of a node's stream "
+                "is delivered exactly once, in order."
+            )
+        del final
+        self._next_sample[key] = int(stop)
+        self._last_sequence[key] = int(sequence)
 
     def consume(self, chunk: TimeChunk) -> None:
         """Deliver one chunk to the roots of the time graph of its scan point.
@@ -644,6 +1133,7 @@ class TimeConsumerSchedule:
         self, compiled: CompiledTimeConsumer, point: int, chunk: TimeChunk
     ) -> None:
         """Consume one chunk and hand every returned view to the successors."""
+        _POINT_DISPATCH_COUNTS[compiled.label] += 1
         result = self.consume_one(compiled, point, chunk)
         if not compiled.is_transform:
             return
@@ -943,6 +1433,9 @@ class TimeConsumerSchedule:
                 if state is not None and callable(closer):
                     closer(state)
         self._history.clear()
+        self._tile_states.clear()
+        self._tile_columns.clear()
+        self._tile_history_backing.clear()
 
     # -- resume -------------------------------------------------------------
 
@@ -1065,6 +1558,18 @@ class TimeConsumerSchedule:
                 history = self._history.get(key)
                 if history is not None:
                     history.restore(entry.get("history"))
+        # A restored stream holds standalone per-point states (whose fused
+        # reduction is deliberately not prepared mid-stream); the batched tile
+        # entry is disabled so the restored stream continues on the per-point
+        # generic fold with the same state layout.
+        if self._tile_states:
+            self._tile_states.clear()
+            self._tile_columns.clear()
+            self._tile_history_backing.clear()
+            for compiled in self.consumers:
+                self.batch_fallback_reasons[compiled.node_id] = (
+                    "restored_state_uses_generic_fold"
+                )
 
 
 class _PointReducers:
@@ -2126,6 +2631,7 @@ def run_streamed_job(
                     reporter=reporter,
                     cancellation=cancellation,
                     context=context,
+                    trajectory_start=batch_start,
                 )
                 try:
                     if restore_time is not None:

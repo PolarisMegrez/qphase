@@ -265,6 +265,24 @@ generated kernels a CuPy job runs; tests force a selection with
 `numerics.reduction_cuda.forced_reduction_implementation`, never with a YAML
 switch.
 
+An optional batched delivery entry lets one plugin instance read a whole scan
+tile in one call: `capabilities().batched_delivery = True` plus
+`prepare_tile(schemas, plan, backend, columns=...)` and
+`consume_tile(tile_chunk, tile_state, context)`. `TimeTileChunk` is a borrowed
+point-major view `(P * B, U, D)` with the absolute `point_indices`, the
+selected `columns` mapped onto the source columns of that view, and the
+optional point-major bounded `history` (`TileHistory`, one `ChunkHistory` per
+point). `P` is the tile point count, `B` the real batch size (a tail batch is
+just its true length), `U` the new samples and `D` the node's source columns;
+an empty delivery, a single point, a single trajectory, a column subset and a
+non-contiguous view are all ordinary descriptors, never a copied tile. The
+schedule keeps every per-point validation (next sample index, expected total,
+chunk sequence, absolute `trajectory_start`, effective time and terminal
+state), gives every node exactly one correct copy of the stream, evaluates a
+shared transform once, and leaves branches that cannot batch on the original
+per-point schedule. Both producers use it for their root reductions; a
+third-party plugin needs neither method.
+
 A **transform** (``kind="transform"``, output a `TimeSeriesDataset`) returns
 `TimeChunk` views from `consume`/`finalize` and declares its output contract:
 `anchor_lag_samples` (trailing anchors that lack future samples),

@@ -74,6 +74,8 @@ __all__ = [
     "TimeConsumerSchema",
     "TimeConsumerSupport",
     "TimeStreamingInputSchema",
+    "TimeTileChunk",
+    "TileHistory",
     "observer_streaming_declarations",
     "owned_copy",
     "time_consumer_support",
@@ -273,6 +275,244 @@ class TimeChunk:
 
 
 @dataclass(frozen=True)
+class TileHistory:
+    """Borrowed point-major history window of one tile's scan points.
+
+    ``samples`` is a ``(n_points * n_traj, n_history, n_channel)`` view over
+    the runtime-owned history storage, where point block ``p`` occupies rows
+    ``[p * n_traj, (p + 1) * n_traj)`` and is the same contiguous tail its
+    single-point :class:`ChunkHistory` exposes. Every point of one tile
+    receives the same stream boundaries, so the range ``[sample_start,
+    sample_stop)``, the count ``n_samples`` and the sample spacing are shared;
+    a schedule whose points disagree refuses to build a tile window instead of
+    pairing samples that were never adjacent.
+    """
+
+    samples: Any
+    modes: tuple[int, ...]
+    sample_start: int
+    sample_stop: int
+    t0: float
+    dt: float
+    n_points: int
+    n_traj: int
+
+    @property
+    def n_samples(self) -> int:
+        """Number of retained history samples per point."""
+        return int(self.sample_stop - self.sample_start)
+
+    @property
+    def n_channels(self) -> int:
+        """Number of channels in the history."""
+        return int(self.samples.shape[2])
+
+    def __post_init__(self) -> None:
+        """Reject a window whose geometry contradicts itself."""
+        shape = getattr(self.samples, "shape", None)
+        if shape is None or len(shape) != 3:
+            raise ValueError(
+                "TileHistory.samples must be a (n_points*n_traj, n_history, "
+                f"n_channel) view, got shape {shape}"
+            )
+        if int(shape[0]) != int(self.n_points) * int(self.n_traj):
+            raise ValueError(
+                f"TileHistory holds {int(shape[0])} rows for "
+                f"{int(self.n_points)} points x {int(self.n_traj)} trajectories"
+            )
+        if int(shape[1]) != self.n_samples:
+            raise ValueError(
+                f"TileHistory holds {int(shape[1])} samples but declares the "
+                f"range [{self.sample_start}, {self.sample_stop})"
+            )
+        if int(shape[2]) != len(self.modes):
+            raise ValueError(
+                f"TileHistory holds {int(shape[2])} channels but declares "
+                f"{len(self.modes)} modes"
+            )
+
+    def point(self, offset: int) -> ChunkHistory:
+        """Return the :class:`ChunkHistory` of one point block, as a view."""
+        index = int(offset)
+        if not 0 <= index < int(self.n_points):
+            raise IndexError(f"tile point {index} outside [0, {self.n_points})")
+        start = index * int(self.n_traj)
+        return ChunkHistory(
+            samples=self.samples[start : start + int(self.n_traj)],
+            modes=self.modes,
+            sample_start=self.sample_start,
+            sample_stop=self.sample_stop,
+            t0=self.t0,
+            dt=self.dt,
+        )
+
+
+@dataclass(frozen=True)
+class TimeTileChunk:
+    """One ordered time segment of a whole scan tile's trajectories.
+
+    This is the batched counterpart of :class:`TimeChunk` (§5.1 of the task
+    book): one plugin instance reads the point-major rows of every scan point
+    of a tile in one call. ``samples`` is a **borrowed view** of shape
+    ``(n_points * n_traj, n_new, n_source_channel)``: rows
+    ``[p * n_traj, (p + 1) * n_traj)`` belong to point ``p``. The view is never
+    a copy of the tile: the runtime builds it as a strided slice of the
+    integrator's saved block and passes the equivalent row-range description
+    here. ``modes`` names the channels the consumer reads (its selected
+    columns, in delivery order), ``columns[k]`` is the column of ``samples``
+    that carries ``modes[k]``, and ``source_modes`` labels the columns of
+    ``samples`` itself. When ``columns`` is the identity over ``source_modes``
+    the tile carries the consumer's stream unchanged.
+
+    ``point_indices`` are the **absolute** scan-point indices in row order
+    (never tile-local ids), ``n_points`` the tile point count ``P`` and
+    ``n_traj`` the actual physical batch ``B`` of every point (a tail batch is
+    simply its true length; it is never padded). ``sample_start``/``sample_stop``
+    are the half-open range of sampled signal indices first reached by this
+    call, identical for every point of one synchronized tile stream; the
+    optional ``history`` carries the bounded, point-major history window a
+    retaining consumer declared.
+
+    Empty deliveries (``n_new == 0``), single-point tiles (``P == 1``),
+    single-trajectory batches (``B == 1``) and non-identity column selections
+    are all legal values of this descriptor; they are not special cases of a
+    copied array.
+    """
+
+    samples: Any
+    modes: tuple[int, ...]
+    columns: tuple[int, ...]
+    source_modes: tuple[int, ...]
+    point_indices: tuple[int, ...]
+    sample_start: int
+    sample_stop: int
+    t0: float
+    dt: float
+    valid_length: int
+    end: TimeChunkEnd
+    sequence: int = 0
+    trajectory_start: int = 0
+    step_range: tuple[int, int] = (0, 0)
+    channel_names: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
+    history: TileHistory | None = None
+
+    @property
+    def n_points(self) -> int:
+        """Number of scan points in this tile block."""
+        return len(self.point_indices)
+
+    @property
+    def n_traj(self) -> int:
+        """Physical trajectory batch size of every point."""
+        return int(self.samples.shape[0]) // max(1, self.n_points)
+
+    @property
+    def n_new(self) -> int:
+        """Number of new samples every point delivers."""
+        return int(self.sample_stop - self.sample_start)
+
+    @property
+    def n_channels(self) -> int:
+        """Number of channels the consumer reads."""
+        return len(self.modes)
+
+    @property
+    def source_channels(self) -> int:
+        """Number of columns the borrowed sample block carries."""
+        return int(self.samples.shape[2])
+
+    def point_rows(self, offset: int) -> tuple[int, int]:
+        """Row range ``[first, stop)`` of one point block."""
+        index = int(offset)
+        width = int(self.samples.shape[0]) // max(1, self.n_points)
+        if not 0 <= index < self.n_points:
+            raise IndexError(f"tile point {index} outside [0, {self.n_points})")
+        return index * width, (index + 1) * width
+
+    def point_samples(self, offset: int) -> Any:
+        """Borrowed ``(n_traj, n_new, n_source_channel)`` view of one point."""
+        first, stop = self.point_rows(offset)
+        return self.samples[first:stop]
+
+    def point_history(self, offset: int) -> ChunkHistory | None:
+        """Borrowed history window of one point, or ``None``."""
+        if self.history is None:
+            return None
+        return self.history.point(offset)
+
+    def __post_init__(self) -> None:
+        """Reject a tile chunk whose geometry contradicts itself."""
+        shape = getattr(self.samples, "shape", None)
+        if shape is None or len(shape) != 3:
+            raise ValueError(
+                "TimeTileChunk.samples must be a (n_points*n_traj, n_new, "
+                f"n_source_channel) view, got shape {shape}"
+            )
+        if self.n_points < 1:
+            raise ValueError("TimeTileChunk needs at least one scan point")
+        if int(shape[0]) % self.n_points:
+            raise ValueError(
+                f"TimeTileChunk carries {int(shape[0])} rows which do not "
+                f"divide into {self.n_points} scan point(s)"
+            )
+        if int(shape[1]) != self.n_new:
+            raise ValueError(
+                f"TimeTileChunk holds {int(shape[1])} samples but declares the "
+                f"range [{self.sample_start}, {self.sample_stop})"
+            )
+        if int(shape[2]) != len(self.source_modes):
+            raise ValueError(
+                f"TimeTileChunk carries {int(shape[2])} source channel(s) but "
+                f"declares {len(self.source_modes)} source mode(s)"
+            )
+        if len(self.columns) != len(self.modes):
+            raise ValueError(
+                f"TimeTileChunk declares {len(self.columns)} column(s) for "
+                f"{len(self.modes)} selected mode(s)"
+            )
+        if any(not 0 <= int(column) < int(shape[2]) for column in self.columns):
+            raise ValueError(
+                f"TimeTileChunk column selection {list(self.columns)} is "
+                f"outside the {int(shape[2])} delivered column(s)"
+            )
+        if len(set(self.point_indices)) != self.n_points:
+            raise ValueError(
+                "TimeTileChunk names the same absolute scan point twice: "
+                f"{list(self.point_indices)}"
+            )
+        if self.channel_names and len(self.channel_names) != len(self.modes):
+            raise ValueError(
+                f"TimeTileChunk declares {len(self.channel_names)} channel "
+                f"names for {len(self.modes)} channels"
+            )
+        if self.units and len(self.units) != len(self.modes):
+            raise ValueError(
+                f"TimeTileChunk declares {len(self.units)} unit annotations for "
+                f"{len(self.modes)} channels"
+            )
+        if not 0 <= self.valid_length <= self.n_new:
+            raise ValueError(
+                f"TimeTileChunk.valid_length={self.valid_length} is outside "
+                f"[0, {self.n_new}]"
+            )
+        history = self.history
+        if history is not None:
+            if history.n_points != self.n_points or history.n_traj != self.n_traj:
+                raise ValueError(
+                    "TimeTileChunk history carries "
+                    f"{history.n_points}x{history.n_traj} trajectories but the "
+                    f"chunk carries {self.n_points}x{self.n_traj}"
+                )
+            if history.sample_stop > self.sample_start:
+                raise ValueError(
+                    "TimeTileChunk history must precede the chunk: history "
+                    f"stops at {history.sample_stop}, chunk starts at "
+                    f"{self.sample_start}"
+                )
+
+
+@dataclass(frozen=True)
 class TimeConsumerSchema:
     """Layout of the stream one consumer state is prepared for.
 
@@ -351,6 +591,10 @@ class TimeConsumerCapabilities:
 
     kind: TimeConsumerKind = "time_reduction"
     bounded_state: bool = True
+    #: Whether the consumer implements the optional batched tile entry
+    #: (``prepare_tile`` / ``consume_tile``). ``False`` keeps the per-point
+    #: schedule; a third-party consumer needs no new method.
+    batched_delivery: bool = False
     max_lookahead_samples: int = 0
     max_history_samples: int = 0
     allows_empty_chunks: bool = True

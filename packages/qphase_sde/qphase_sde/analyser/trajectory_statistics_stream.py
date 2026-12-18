@@ -41,6 +41,7 @@ from ..contracts.streaming import (
     TimeConsumerCapabilities,
     TimeConsumerContext,
     TimeConsumerSchema,
+    TimeTileChunk,
 )
 from ..numerics.multitime import (
     CompiledMultitime,
@@ -59,7 +60,11 @@ from .trajectory_statistics import (
     statistics_units,
 )
 
-__all__ = ["TrajectoryStatisticsTimeConsumer", "TrajectoryStatisticsTimeState"]
+__all__ = [
+    "TrajectoryStatisticsTileState",
+    "TrajectoryStatisticsTimeConsumer",
+    "TrajectoryStatisticsTimeState",
+]
 
 
 class TrajectoryStatisticsTimeState:
@@ -134,11 +139,60 @@ class TrajectoryStatisticsTimeState:
         return int(self.boundaries.shape[0] - 1)
 
 
+class TrajectoryStatisticsTileState:
+    """Point-major batched accumulators of one tile of scan points.
+
+    The per-point states hold views of one contiguous tile buffer whose row
+    ``p * B + b`` belongs to trajectory ``b`` of point ``p``; one generated
+    launch therefore reduces every scan point of a delivery while each point
+    keeps its own independent state, counts and history.
+    """
+
+    __slots__ = (
+        "states",
+        "backing",
+        "fused",
+        "reduction",
+        "columns",
+        "boundaries",
+        "n_points",
+        "n_traj",
+        "n_channels",
+        "blocks",
+        "max_lag",
+    )
+
+    def __init__(
+        self,
+        *,
+        states: tuple[TrajectoryStatisticsTimeState, ...],
+        backing: dict[str, Any],
+        fused: Any,
+        reduction: Any,
+        columns: tuple[int, ...],
+        boundaries: np.ndarray,
+        n_traj: int,
+        max_lag: int,
+    ) -> None:
+        self.states = states
+        self.backing = backing
+        self.fused = fused
+        self.reduction = reduction
+        self.columns = columns
+        self.boundaries = boundaries
+        self.n_points = len(states)
+        self.n_traj = int(n_traj)
+        self.n_channels = len(states[0].names)
+        self.blocks = int(states[0].core.blocks)
+        self.max_lag = int(max_lag)
+
+
 class TrajectoryStatisticsTimeConsumer:
     """Fold ordered chunks of real sampled channels into sufficient statistics."""
 
     def __init__(self, analyser: Any) -> None:
         self.analyser = analyser
+        self.last_batch_fallback_reason = ""
 
     # -- contract ---------------------------------------------------------
 
@@ -238,6 +292,285 @@ class TrajectoryStatisticsTimeConsumer:
             reduction=reduction,
             fallback_reason=reason,
         )
+
+    def prepare_tile(
+        self,
+        schemas: Any,
+        plan: Any,
+        backend: Any,
+        *,
+        columns: Any = None,
+    ) -> TrajectoryStatisticsTileState | None:
+        """Prepare one point-major state of a whole scan tile (§5.1).
+
+        The first version batches the direct ``observables`` reduction: it
+        consumes the raw complex record and declares a bounded history window.
+        A channel configuration, a structure the generated template does not
+        cover, a non-CuPy backend or a restored state returns ``None`` and the
+        schedule keeps the per-point path for every point.
+        """
+        del plan
+        self.last_batch_fallback_reason = ""
+        schema_list = tuple(schemas)
+        if not schema_list:
+            return None
+        analyser = self.analyser
+        config = cast(Any, analyser.config)
+        if not config.observables:
+            self.last_batch_fallback_reason = "channels_path_keeps_point_schedule"
+            return None
+        if bool(config.covariance):
+            self.last_batch_fallback_reason = "covariance_pairwise_merge_not_generated"
+            return None
+        ref = schema_list[0]
+        modes = tuple(int(mode) for mode in ref.modes)
+        for schema in schema_list[1:]:
+            if (
+                tuple(int(mode) for mode in schema.modes) != modes
+                or int(schema.n_traj) != int(ref.n_traj)
+                or int(schema.planned_samples) != int(ref.planned_samples)
+                or float(schema.dt) != float(ref.dt)
+                or float(schema.t0) != float(ref.t0)
+                or int(schema.statistical_blocks) != int(ref.statistical_blocks)
+            ):
+                self.last_batch_fallback_reason = "incompatible_point_schemas"
+                return None
+        planned = int(ref.planned_samples)
+        if planned < 1:
+            return None
+        compiled = analyser.compile_for(modes)
+        lag = int(compiled.max_lag)
+        anchors = planned - lag
+        if anchors < 1:
+            return None
+        names = tuple(analyser.channel_names())
+        units = statistics_units(config)
+        boundaries = block_boundaries(anchors, int(config.time_blocks))
+        provider = getattr(analyser, "reduction_spec", None)
+        reduction = provider(ref) if callable(provider) else None
+        mapped = (
+            tuple(int(column) for column in columns)
+            if columns is not None
+            else tuple(range(len(modes)))
+        )
+        if len(mapped) != len(modes):
+            self.last_batch_fallback_reason = "column_mapping_mismatch"
+            return None
+        fused, reason = prepare_reduction(
+            reduction,
+            backend=backend,
+            delivered_columns=len(modes),
+            columns=mapped,
+        )
+        if fused is None:
+            self.last_batch_fallback_reason = reason or "generic_streaming"
+            return None
+        if getattr(fused, "kind", "") != "multitime":
+            self.last_batch_fallback_reason = f"template_not_batched:{fused.kind}"
+            return None
+        n_traj = int(ref.n_traj)
+        n_points = len(schema_list)
+        n_channels = len(names)
+        blocks = int(boundaries.shape[0] - 1)
+        rows = n_points * n_traj
+        backing: dict[str, Any] = {
+            "counts": np.zeros((n_points, n_traj), dtype=COUNT_DTYPE),
+            "block_counts": np.zeros((n_points, blocks), dtype=COUNT_DTYPE),
+            "sums": backend.zeros(
+                (rows, n_channels), dtype=np.float64
+            ),
+            "sums_error": backend.zeros(
+                (rows, n_channels), dtype=np.float64
+            ),
+            "block_sums": backend.zeros(
+                (blocks, rows, n_channels), dtype=np.float64
+            ),
+            "block_sums_error": backend.zeros(
+                (blocks, rows, n_channels), dtype=np.float64
+            ),
+        }
+        states: list[TrajectoryStatisticsTimeState] = []
+        for index, schema in enumerate(schema_list):
+            first = index * n_traj
+            stop = first + n_traj
+            arrays = {
+                "counts": backing["counts"][index],
+                "block_counts": backing["block_counts"][index],
+                "sums": backing["sums"][first:stop],
+                "sums_error": backing["sums_error"][first:stop],
+                "block_sums": backing["block_sums"][:, first:stop, :],
+                "block_sums_error": backing["block_sums_error"][:, first:stop, :],
+                "cov_mean": None,
+                "cov_scatter": None,
+            }
+            core = StatisticsAccumulatorCore(
+                n_traj=n_traj,
+                n_channels=n_channels,
+                blocks=blocks,
+                boundaries=boundaries.copy(),
+                covariance=False,
+                backend=backend,
+                arrays=arrays,
+            )
+            states.append(
+                TrajectoryStatisticsTimeState(
+                    label=str(schema.label),
+                    names=names,
+                    units=units,
+                    t0=float(schema.t0),
+                    dt=float(schema.dt),
+                    compiled=compiled,
+                    input_modes=modes,
+                    columns=tuple(range(len(modes))),
+                    boundaries=boundaries.copy(),
+                    core=core,
+                    fused=fused,
+                    reduction=reduction,
+                )
+            )
+        self.last_batch_fallback_reason = ""
+        return TrajectoryStatisticsTileState(
+            states=tuple(states),
+            backing=backing,
+            fused=fused,
+            reduction=reduction,
+            columns=mapped,
+            boundaries=boundaries,
+            n_traj=n_traj,
+            max_lag=lag,
+        )
+
+    def consume_tile(
+        self,
+        chunk: TimeTileChunk,
+        state: TrajectoryStatisticsTileState,
+        context: TimeConsumerContext,
+    ) -> None:
+        """Fold one point-major tile delivery into every point's state."""
+        context.raise_if_cancelled()
+        if not isinstance(chunk, TimeTileChunk):
+            raise TypeError(
+                "trajectory-statistics batched delivery needs a TimeTileChunk, "
+                f"got {type(chunk).__name__}"
+            )
+        if int(chunk.n_points) != state.n_points:
+            raise ValueError(
+                f"trajectory-statistics tile holds {state.n_points} point "
+                f"state(s) but received {chunk.n_points} point(s)"
+            )
+        if int(chunk.n_traj) != state.n_traj:
+            raise ValueError(
+                f"trajectory-statistics tile state expects {state.n_traj} "
+                f"trajectories per point but received {chunk.n_traj}"
+            )
+        if tuple(chunk.columns) != state.columns:
+            raise ValueError(
+                f"trajectory-statistics kernel was prepared for columns "
+                f"{list(state.columns)} but the tile delivers "
+                f"{list(chunk.columns)}"
+            )
+        if max(state.columns, default=0) >= int(chunk.samples.shape[2]):
+            raise ValueError(
+                "trajectory-statistics column selection exceeds the delivered "
+                "source columns"
+            )
+        for point_state in state.states:
+            if tuple(point_state.input_modes) != tuple(chunk.modes):
+                raise ValueError(
+                    "trajectory-statistics tile state modes disagree with the "
+                    "batched chunk"
+                )
+            if float(point_state.dt) != float(chunk.dt):
+                raise ValueError(
+                    "trajectory-statistics tile state sample dt disagrees "
+                    "with the batched chunk"
+                )
+        if int(chunk.n_new) <= 0:
+            return
+        values = chunk.samples
+        n_points = state.n_points
+        n_traj = state.n_traj
+        n_rows = n_points * n_traj
+        if values.shape[0] != n_rows:
+            raise ValueError(
+                f"trajectory-statistics tile carries {int(values.shape[0])} "
+                f"rows but the state holds {n_points} x {n_traj}"
+            )
+        next_anchor = int(state.states[0].next_anchor)
+        for point_state in state.states[1:]:
+            if int(point_state.next_anchor) != next_anchor:
+                raise ValueError(
+                    "the scan points of one tile disagree on the next anchor "
+                    f"({next_anchor} vs {int(point_state.next_anchor)}); "
+                    "the streams are not aligned"
+                )
+        lag = int(state.max_lag)
+        expected_anchor = max(0, int(chunk.sample_start) - lag)
+        if next_anchor != expected_anchor:
+            raise ValueError(
+                f"trajectory_statistics {state.states[0].label!r} expects the "
+                f"next anchor of sample {int(chunk.sample_start)} to be "
+                f"{expected_anchor} but its state carries {next_anchor}; an "
+                "anchor would be skipped or reduced twice"
+            )
+        anchor_start = next_anchor
+        anchor_stop = max(anchor_start, int(chunk.sample_stop) - lag)
+        n_anchors = anchor_stop - anchor_start
+        if n_anchors <= 0:
+            for point_state in state.states:
+                point_state.samples_seen += int(chunk.n_new)
+            return
+        history = chunk.history
+        need_history = anchor_start < int(chunk.sample_start)
+        if need_history:
+            take = int(chunk.sample_start) - anchor_start
+            if history is None:
+                raise ValueError(
+                    f"trajectory_statistics {state.states[0].label!r} needs "
+                    f"{take} history sample(s) before sample "
+                    f"{int(chunk.sample_start)} but the tile delivered none"
+                )
+            if int(history.sample_stop) != int(chunk.sample_start) or int(
+                history.n_samples
+            ) < take:
+                raise ValueError(
+                    f"trajectory_statistics {state.states[0].label!r} needs the "
+                    f"contiguous history [{int(chunk.sample_start) - take}, "
+                    f"{int(chunk.sample_start)}) but the tile window covers "
+                    f"[{history.sample_start}, {history.sample_stop})"
+                )
+        history_samples = None if history is None else history.samples
+        history_start = 0 if history is None else int(history.sample_start)
+        history_len = 0 if history is None else int(history.n_samples)
+        for block in range(state.blocks):
+            segment_start = int(state.boundaries[block])
+            segment_stop = int(state.boundaries[block + 1])
+            overlap = min(anchor_stop, segment_stop) - max(
+                anchor_start, segment_start
+            )
+            if overlap <= 0:
+                continue
+            first = max(anchor_start, segment_start) - anchor_start
+            last = min(anchor_stop, segment_stop) - anchor_start
+            state.fused.fold(
+                values,
+                first=first,
+                last=last,
+                sums=state.backing["sums"],
+                sums_error=state.backing["sums_error"],
+                block_sums=state.backing["block_sums"][block],
+                block_sums_error=state.backing["block_sums_error"][block],
+                anchor_first=anchor_start,
+                sample_start=int(chunk.sample_start),
+                history=history_samples,
+                history_start=history_start,
+                history_len=history_len,
+            )
+            state.backing["block_counts"][:, block] += int(overlap)
+        state.backing["counts"] += int(n_anchors)
+        for point_state in state.states:
+            point_state.next_anchor = anchor_stop
+            point_state.samples_seen += int(chunk.n_new)
 
     def consume(
         self,
@@ -485,6 +818,8 @@ def _fold_fused(
             sums_error=core.sums_error,
             block_sums=core.block_sums[block],
             block_sums_error=core.block_sums_error[block],
+            anchor_first=int(anchor_start),
+            sample_start=int(anchor_start),
         )
         core.block_counts[block] += int(overlap)
     core.counts += int(anchor_stop) - int(anchor_start)
@@ -499,6 +834,7 @@ def _capabilities(analyser: Any) -> TimeConsumerCapabilities:
     return TimeConsumerCapabilities(
         kind="time_reduction",
         bounded_state=True,
+        batched_delivery=True,
         max_lookahead_samples=lag,
         max_history_samples=lag,
         allows_empty_chunks=True,

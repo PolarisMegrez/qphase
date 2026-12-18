@@ -280,6 +280,7 @@ class StatisticsAccumulatorCore:
         boundaries: np.ndarray,
         covariance: bool,
         backend: Any,
+        arrays: Any = None,
     ) -> None:
         self.n_traj = int(n_traj)
         self.n_channels = int(n_channels)
@@ -291,6 +292,16 @@ class StatisticsAccumulatorCore:
                 f"{self.blocks} statistical blocks need {self.blocks + 1} "
                 f"boundaries, got {self.boundaries.shape[0]}"
             )
+        if arrays is not None:
+            self.counts = arrays["counts"]
+            self.block_counts = arrays["block_counts"]
+            self.sums = arrays["sums"]
+            self.sums_error = arrays["sums_error"]
+            self.block_sums = arrays["block_sums"]
+            self.block_sums_error = arrays["block_sums_error"]
+            self.cov_mean = arrays.get("cov_mean")
+            self.cov_scatter = arrays.get("cov_scatter")
+            return
         self.counts = np.zeros((self.n_traj,), dtype=COUNT_DTYPE)
         self.block_counts = np.zeros((self.blocks,), dtype=COUNT_DTYPE)
         self.sums = backend.zeros(
@@ -852,6 +863,55 @@ def _trajectory_reduction_spec(
             "generic_scratch_bytes": generic_scratch,
             "fused_scratch_bytes": 0,
             "workspace_billed_by": "analyser.workspace",
+            "batched_delivery": template == "multitime",
+            "workspace_items": (
+                {
+                    "name": "statistics.declared_trajectory_state",
+                    "location": "backend",
+                    "stage": "chunk_analysis",
+                    "bytes_per_trajectory": int(
+                        2 * PRODUCT_ITEMSIZE * channels * (1 + blocks)
+                        + (
+                            (channels + channels * channels) * PRODUCT_ITEMSIZE
+                            if covariance
+                            else 0
+                        )
+                    ),
+                    "per_point": True,
+                    "note": "channel sums, per-segment sums and their Neumaier "
+                    "partners (plus the covariance mean/scatter when enabled)",
+                },
+                {
+                    "name": "statistics.declared_trajectory_counters",
+                    "location": "host",
+                    "stage": "batch_finalize",
+                    "bytes_per_trajectory": int(
+                        np.dtype(COUNT_DTYPE).itemsize
+                    ),
+                    "per_point": True,
+                    "note": "per-trajectory anchor count (int64)",
+                },
+                {
+                    "name": "statistics.declared_point_counters",
+                    "location": "host",
+                    "stage": "batch_finalize",
+                    "bytes_per_point": int(
+                        np.dtype(COUNT_DTYPE).itemsize * (2 * blocks + 1)
+                    ),
+                    "per_point": True,
+                    "note": "segment counts and boundaries (int64)",
+                },
+                {
+                    "name": "reduction.selected_scratch",
+                    "location": "backend",
+                    "stage": "chunk_analysis",
+                    "bytes_per_point": 0 if not reason else generic_scratch,
+                    "per_point": True,
+                    "note": "generated kernel has no device scratch; the generic "
+                    "fold materializes the anchor window and covariance "
+                    "temporaries",
+                },
+            ),
         },
     )
 
@@ -926,6 +986,17 @@ class TrajectoryStatisticsAnalyser(Analyser):
             + chunk * channels * PRODUCT_ITEMSIZE
             + channels * channels * PRODUCT_ITEMSIZE * (4 if covariance else 1)
         )
+        if request.reduction is not None:
+            facts = request.reduction.get("facts", {})
+            execution = request.reduction.get("execution", {})
+            implementation = str(execution.get("implementation", ""))
+            fused_selected = implementation != "generic_streaming"
+            if fused_selected and request.backend_name == "cupy":
+                invocation = int(facts.get("fused_scratch_bytes", 0))
+            else:
+                invocation = int(
+                    facts.get("generic_scratch_bytes", invocation)
+                )
         count_itemsize = int(np.dtype(COUNT_DTYPE).itemsize)
         # One (trajectory, channel) array of the published float64 payload.
         trajectory_payload = total_n_traj * channels * PRODUCT_ITEMSIZE

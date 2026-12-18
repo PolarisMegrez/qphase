@@ -222,6 +222,20 @@ class MomentStatisticsAnalyser(Analyser):
         summaries = (
             request.n_traj * (n_modes + n_modes * n_modes) * product_itemsize * 2
         )
+        if request.reduction is not None:
+            facts = request.reduction.get("facts", {})
+            execution = request.reduction.get("execution", {})
+            implementation = str(execution.get("implementation", ""))
+            fused_selected = implementation != "generic_streaming"
+            if fused_selected and request.backend_name == "cupy":
+                scratch = int(facts.get("fused_scratch_bytes", 0))
+            else:
+                scratch = int(facts.get("generic_scratch_bytes", backend_workspace))
+            backend_workspace = max(0, scratch)
+            # The cross-chunk accumulators are declared and billed once per
+            # trajectory and segment by the time-streaming declaration; they
+            # are not a second per-invocation temporary.
+            summaries = 0
         total_n_traj = request.total_n_traj or request.n_traj
         batch_count = math.ceil(total_n_traj / request.n_traj)
 
@@ -810,7 +824,9 @@ def _moment_reduction_spec(
             fallback_reason=reason,
             template_version=TEMPLATE_VERSION,
             code_key=(
-                () if reason else moment_code_key(n_modes, dtype)
+                ()
+                if reason
+                else moment_code_key(n_modes, dtype, columns=columns)
             ),
             channel_groups=groups,
             state_layout=state_layout,
@@ -823,6 +839,45 @@ def _moment_reduction_spec(
             "generic_scratch_bytes": generic_scratch,
             "fused_scratch_bytes": 0,
             "workspace_billed_by": "analyser.workspace",
+            "batched_delivery": True,
+            "workspace_items": (
+                {
+                    "name": "statistics.declared_trajectory_state",
+                    "location": "backend",
+                    "stage": "chunk_analysis",
+                    "bytes_per_trajectory": int(
+                        2 * (1 + blocks) * (n_modes + n_modes * n_modes) * 8
+                    ),
+                    "per_point": True,
+                    "note": "occupation sums/products and their Neumaier partners "
+                    "for every trajectory and statistical segment",
+                },
+                {
+                    "name": "statistics.declared_trajectory_counters",
+                    "location": "host",
+                    "stage": "batch_finalize",
+                    "bytes_per_trajectory": 8,
+                    "per_point": True,
+                    "note": "per-trajectory sample count (int64)",
+                },
+                {
+                    "name": "statistics.declared_point_counters",
+                    "location": "host",
+                    "stage": "batch_finalize",
+                    "bytes_per_point": int(blocks * 8 + (blocks + 1) * 8),
+                    "per_point": True,
+                    "note": "segment counts and boundaries (int64)",
+                },
+                {
+                    "name": "reduction.selected_scratch",
+                    "location": "backend",
+                    "stage": "chunk_analysis",
+                    "bytes_per_point": 0 if not reason else generic_scratch,
+                    "per_point": True,
+                    "note": "generated kernel has no device scratch; the generic "
+                    "fold materializes the real window and pair contraction",
+                },
+            ),
         },
     )
 

@@ -270,6 +270,12 @@ class AnalyserWorkspaceRequest:
     total_n_traj: int | None = None
     chunk_samples: int = 0
     time_streamed: bool = False
+    #: Resolved reduction description of the node
+    #: (``ReductionSpec.to_dict()``), or ``None`` when the node has none. The
+    #: estimator reads the selected implementation's scratch facts from it so
+    #: the planner, the node plan and the runtime share one selected reduction
+    #: description instead of recomputing a second generic formula.
+    reduction: Mapping[str, Any] | None = None
 
     @property
     def delivery_samples(self) -> int:

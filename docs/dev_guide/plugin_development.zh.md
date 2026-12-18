@@ -242,6 +242,17 @@ class MyAnalyser(Analyser):
 内核；测试用 `numerics.reduction_cuda.forced_reduction_implementation` 强制选择，
 不新增 YAML 开关。
 
+可选的跨扫描点批量入口让同一插件实例一次读取整个 tile：在能力中声明
+`batched_delivery = True`，并实现 `prepare_tile(schemas, plan, backend, columns=...)`
+与 `consume_tile(tile_chunk, tile_state, context)`。`TimeTileChunk` 是借用的点优先
+视图 `(P * B, U, D)`，携带绝对 `point_indices`、把所选 `columns` 映射到该视图源列的
+列映射，以及可选的按点有界 `history`（`TileHistory`，每点一个 `ChunkHistory`）。`P`
+为 tile 点数、`B` 为真实批量（尾批就是它的真实长度）、`U` 为新样本数、`D` 为该节点
+输入列数；空交付、单点、单轨迹、列子集和合法非连续视图都是普通描述，不为取视图复制
+整个 tile。调度器仍逐点检查下一样本索引、预期总数、块序号、轨迹绝对起点、有效时间与
+终止状态，每个节点仍恰好收到一份正确输入，共享 transform 只求值一次，不能安全批量的
+分支继续走原逐点调度。两个插件对自己的根归约使用该入口；第三方插件无须实现。
+
 另一个可选钩子 `time_streaming_modes()` 声明时间消费者读取哪些**输入通道**：不实现时
 按 `config.modes` 选列；返回 `None` 表示读取全部输入通道（`coherence_carrier` 即如此：
 它的 `modes` 是「测量哪些裸模读出」，而读出矩阵需要完整的已记录模式向量）。

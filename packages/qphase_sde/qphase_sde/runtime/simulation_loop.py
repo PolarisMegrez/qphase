@@ -30,7 +30,7 @@ from qphase.backend.base import BackendBase
 from qphase.backend.rng_state import RngState, export_rng_state, restore_rng_state
 from qphase.backend.xputil import convert_to_numpy, get_xp
 
-from qphase_sde.contracts.streaming import TimeChunk, TimeChunkEnd
+from qphase_sde.contracts.streaming import TimeChunk, TimeChunkEnd, TimeTileChunk
 from qphase_sde.integrator.base import Integrator
 from qphase_sde.model import NoiseSpec, SDEModel
 from qphase_sde.observer.base import (
@@ -1240,17 +1240,19 @@ def run_sde_streamed(
             valid_samples=int(sample_stop),
         )
         # The fused trajectory array is point-major: every scan point of the
-        # tile owns a contiguous block of rows, so each point consumes its own
-        # view and its own state. ``point_index`` is the tile-local row here
-        # and ``trajectory_start`` the global trajectory id this batch starts
-        # at within every point; the scheduler maps the row to the absolute
-        # scan point before a consumer sees it.
-        for point in range(point_count):
-            first = point * n_traj_per_point
-            view = samples[first : first + n_traj_per_point]
-            chunk = TimeChunk(
-                samples=view,
+        # tile owns a contiguous block of rows. One descriptor carries the
+        # borrowed tile view (never a copy) to the scheduler, which maps the
+        # tile-local rows to absolute scan points and delivers one batched call
+        # per root plugin or the original per-point chunks for the branches
+        # that cannot batch. ``point_indices`` are tile-local rows; the
+        # scheduler hands the plugin absolute indices.
+        if hasattr(consumers, "consume_tile"):
+            tile_chunk = TimeTileChunk(
+                samples=samples,
                 modes=record_modes,
+                columns=tuple(range(len(record_modes))),
+                source_modes=record_modes,
+                point_indices=tuple(range(point_count)),
                 sample_start=int(sample_start),
                 sample_stop=int(sample_stop),
                 t0=t0 + (warmup_steps + int(sample_start) * analysis_stride) * dt,
@@ -1258,11 +1260,29 @@ def run_sde_streamed(
                 valid_length=int(sample_stop - sample_start),
                 end=end,
                 sequence=sequence,
-                point_index=point,
                 trajectory_start=int(trajectory_start),
                 step_range=step_range,
             )
-            consumers.consume(chunk)
+            consumers.consume_tile(tile_chunk)
+        else:
+            for point in range(point_count):
+                first = point * n_traj_per_point
+                view = samples[first : first + n_traj_per_point]
+                chunk = TimeChunk(
+                    samples=view,
+                    modes=record_modes,
+                    sample_start=int(sample_start),
+                    sample_stop=int(sample_stop),
+                    t0=t0 + (warmup_steps + int(sample_start) * analysis_stride) * dt,
+                    dt=sample_dt,
+                    valid_length=int(sample_stop - sample_start),
+                    end=end,
+                    sequence=sequence,
+                    point_index=point,
+                    trajectory_start=int(trajectory_start),
+                    step_range=step_range,
+                )
+                consumers.consume(chunk)
         sequence += 1
 
     # The initial state is observation sample x[0] when the run has no

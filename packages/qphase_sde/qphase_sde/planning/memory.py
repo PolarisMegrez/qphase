@@ -213,6 +213,11 @@ def _node_workspace_request(
         total_n_traj=int(total_n_traj),
         chunk_samples=int(chunk_samples),
         time_streamed=streamed,
+        reduction=(
+            None
+            if phase is None
+            else getattr(phase, "reduction", None)
+        ),
     )
 
 

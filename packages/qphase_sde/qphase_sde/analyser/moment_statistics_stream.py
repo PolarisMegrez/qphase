@@ -34,11 +34,16 @@ from ..contracts.streaming import (
     TimeConsumerCapabilities,
     TimeConsumerContext,
     TimeConsumerSchema,
+    TimeTileChunk,
 )
 from ..numerics.compensation import neumaier_add
 from .reduction_execution import prepare_reduction
 
-__all__ = ["MomentStatisticsTimeConsumer", "MomentStatisticsTimeState"]
+__all__ = [
+    "MomentStatisticsTimeConsumer",
+    "MomentStatisticsTimeState",
+    "MomentStatisticsTileState",
+]
 
 
 class MomentStatisticsTimeState:
@@ -87,6 +92,7 @@ class MomentStatisticsTimeState:
         fused: Any = None,
         reduction: Any = None,
         fallback_reason: str = "",
+        arrays: Mapping[str, Any] | None = None,
     ) -> None:
         n_modes = len(modes)
         self.label = label
@@ -99,25 +105,41 @@ class MomentStatisticsTimeState:
         # The accumulators live wherever the samples live, so a chunk is folded
         # without a host round trip; only the finalize/checkpoint boundary
         # moves the small products to the host (§8.2.2).
-        backend = backend if backend is not None else _host_backend()
-        self.counts = np.zeros((n_traj,), dtype=np.int64)
-        self.sums = backend.zeros((n_traj, n_modes), dtype=np.float64)
-        self.sums_error = backend.zeros((n_traj, n_modes), dtype=np.float64)
-        self.products = backend.zeros((n_traj, n_modes, n_modes), dtype=np.float64)
-        self.products_error = backend.zeros(
-            (n_traj, n_modes, n_modes), dtype=np.float64
-        )
-        self.block_sums = backend.zeros((blocks, n_traj, n_modes), dtype=np.float64)
-        self.block_sums_error = backend.zeros(
-            (blocks, n_traj, n_modes), dtype=np.float64
-        )
-        self.block_products = backend.zeros(
-            (blocks, n_traj, n_modes, n_modes), dtype=np.float64
-        )
-        self.block_products_error = backend.zeros(
-            (blocks, n_traj, n_modes, n_modes), dtype=np.float64
-        )
-        self.block_counts = np.zeros((blocks,), dtype=np.int64)
+        if arrays is not None:
+            self.counts = arrays["counts"]
+            self.sums = arrays["sums"]
+            self.sums_error = arrays["sums_error"]
+            self.products = arrays["products"]
+            self.products_error = arrays["products_error"]
+            self.block_sums = arrays["block_sums"]
+            self.block_sums_error = arrays["block_sums_error"]
+            self.block_products = arrays["block_products"]
+            self.block_products_error = arrays["block_products_error"]
+            self.block_counts = arrays["block_counts"]
+        else:
+            backend = backend if backend is not None else _host_backend()
+            self.counts = np.zeros((n_traj,), dtype=np.int64)
+            self.sums = backend.zeros((n_traj, n_modes), dtype=np.float64)
+            self.sums_error = backend.zeros((n_traj, n_modes), dtype=np.float64)
+            self.products = backend.zeros(
+                (n_traj, n_modes, n_modes), dtype=np.float64
+            )
+            self.products_error = backend.zeros(
+                (n_traj, n_modes, n_modes), dtype=np.float64
+            )
+            self.block_sums = backend.zeros(
+                (blocks, n_traj, n_modes), dtype=np.float64
+            )
+            self.block_sums_error = backend.zeros(
+                (blocks, n_traj, n_modes), dtype=np.float64
+            )
+            self.block_products = backend.zeros(
+                (blocks, n_traj, n_modes, n_modes), dtype=np.float64
+            )
+            self.block_products_error = backend.zeros(
+                (blocks, n_traj, n_modes, n_modes), dtype=np.float64
+            )
+            self.block_counts = np.zeros((blocks,), dtype=np.int64)
         self.boundaries = boundaries
         self.n_samples_seen = 0
 
@@ -136,6 +158,53 @@ def _host_backend() -> Any:
     return SimpleNamespace(zeros=zeros)
 
 
+class MomentStatisticsTileState:
+    """Point-major batched accumulators of one tile of scan points.
+
+    Every scan point keeps its own independent state; the device arrays are
+    one contiguous tile buffer whose row ``p * B + b`` belongs to trajectory
+    ``b`` of point ``p``, so one generated-kernel launch reduces every point of
+    a delivery without copying the tile. The per-point states hold views of
+    that buffer, so ``finalize``, ``checkpoint`` and ``restore`` keep their
+    per-point contract and byte layout.
+    """
+
+    __slots__ = (
+        "states",
+        "backing",
+        "fused",
+        "reduction",
+        "columns",
+        "boundaries",
+        "n_points",
+        "n_traj",
+        "n_modes",
+        "blocks",
+    )
+
+    def __init__(
+        self,
+        *,
+        states: tuple[MomentStatisticsTimeState, ...],
+        backing: dict[str, Any],
+        fused: Any,
+        reduction: Any,
+        columns: tuple[int, ...],
+        boundaries: np.ndarray,
+        n_traj: int,
+    ) -> None:
+        self.states = states
+        self.backing = backing
+        self.fused = fused
+        self.reduction = reduction
+        self.columns = columns
+        self.boundaries = boundaries
+        self.n_points = len(states)
+        self.n_traj = int(n_traj)
+        self.n_modes = len(states[0].modes)
+        self.blocks = int(states[0].block_sums.shape[0])
+
+
 class MomentStatisticsTimeConsumer:
     """Accumulate occupation moments while the record is produced.
 
@@ -146,6 +215,7 @@ class MomentStatisticsTimeConsumer:
 
     def __init__(self, analyser: Any) -> None:
         self.analyser = analyser
+        self.last_batch_fallback_reason = ""
 
     # -- contract ---------------------------------------------------------
 
@@ -180,6 +250,7 @@ class MomentStatisticsTimeConsumer:
         return TimeConsumerCapabilities(
             kind="time_reduction",
             bounded_state=True,
+            batched_delivery=True,
             channels_resolved_at_runtime=not resolved,
             max_lookahead_samples=0,
             max_history_samples=0,
@@ -228,6 +299,238 @@ class MomentStatisticsTimeConsumer:
             reduction=reduction,
             fallback_reason=reason,
         )
+
+    def prepare_tile(
+        self,
+        schemas: Any,
+        plan: Any,
+        backend: Any,
+        *,
+        columns: Any = None,
+    ) -> MomentStatisticsTileState | None:
+        """Prepare one point-major state of a whole scan tile (§5.1).
+
+        The same reduction description the planner resolved selects the
+        implementation: when the generated kernel is not available for this
+        backend or structure the method returns ``None`` and the schedule keeps
+        the per-point path of every point. Nothing is consumed here and the
+        arrays are allocated only after the implementation is known.
+        """
+        del plan
+        self.last_batch_fallback_reason = ""
+        schema_list = tuple(schemas)
+        if not schema_list:
+            return None
+        ref = schema_list[0]
+        modes = tuple(int(mode) for mode in ref.modes)
+        for schema in schema_list[1:]:
+            if (
+                tuple(int(mode) for mode in schema.modes) != modes
+                or int(schema.n_traj) != int(ref.n_traj)
+                or int(schema.planned_samples) != int(ref.planned_samples)
+                or float(schema.dt) != float(ref.dt)
+                or float(schema.t0) != float(ref.t0)
+                or int(schema.statistical_blocks) != int(ref.statistical_blocks)
+            ):
+                self.last_batch_fallback_reason = "incompatible_point_schemas"
+                return None
+        provider = getattr(self.analyser, "reduction_spec", None)
+        reduction = provider(ref) if callable(provider) else None
+        mapped = (
+            tuple(int(column) for column in columns)
+            if columns is not None
+            else tuple(range(len(modes)))
+        )
+        if len(mapped) != len(modes):
+            self.last_batch_fallback_reason = "column_mapping_mismatch"
+            return None
+        fused, reason = prepare_reduction(
+            reduction,
+            backend=backend,
+            delivered_columns=len(modes),
+            columns=mapped,
+        )
+        if fused is None:
+            self.last_batch_fallback_reason = reason or "generic_streaming"
+            return None
+        n_traj = int(ref.n_traj)
+        n_points = len(schema_list)
+        n_modes = len(modes)
+        blocks = int(self.analyser.config.time_blocks)
+        boundaries = self._boundaries(int(ref.planned_samples), blocks)
+        n_blocks = max(1, len(boundaries) - 1)
+        rows = n_points * n_traj
+        backing: dict[str, Any] = {
+            "sums": backend.zeros((rows, n_modes), dtype=np.float64),
+            "sums_error": backend.zeros((rows, n_modes), dtype=np.float64),
+            "products": backend.zeros(
+                (rows, n_modes, n_modes), dtype=np.float64
+            ),
+            "products_error": backend.zeros(
+                (rows, n_modes, n_modes), dtype=np.float64
+            ),
+            "block_sums": backend.zeros(
+                (n_blocks, rows, n_modes), dtype=np.float64
+            ),
+            "block_sums_error": backend.zeros(
+                (n_blocks, rows, n_modes), dtype=np.float64
+            ),
+            "block_products": backend.zeros(
+                (n_blocks, rows, n_modes, n_modes), dtype=np.float64
+            ),
+            "block_products_error": backend.zeros(
+                (n_blocks, rows, n_modes, n_modes), dtype=np.float64
+            ),
+            "counts": np.zeros((n_points, n_traj), dtype=np.int64),
+            "block_counts": np.zeros((n_points, n_blocks), dtype=np.int64),
+        }
+        states: list[MomentStatisticsTimeState] = []
+        for index, schema in enumerate(schema_list):
+            first = index * n_traj
+            stop = first + n_traj
+            arrays = {
+                "counts": backing["counts"][index],
+                "sums": backing["sums"][first:stop],
+                "sums_error": backing["sums_error"][first:stop],
+                "products": backing["products"][first:stop],
+                "products_error": backing["products_error"][first:stop],
+                "block_sums": backing["block_sums"][:, first:stop, :],
+                "block_sums_error": backing["block_sums_error"][
+                    :, first:stop, :
+                ],
+                "block_products": backing["block_products"][:, first:stop, :, :],
+                "block_products_error": backing["block_products_error"][
+                    :, first:stop, :, :
+                ],
+                "block_counts": backing["block_counts"][index],
+            }
+            states.append(
+                MomentStatisticsTimeState(
+                    label=str(schema.label),
+                    modes=modes,
+                    t0=float(schema.t0),
+                    dt=float(schema.dt),
+                    n_traj=n_traj,
+                    blocks=n_blocks,
+                    boundaries=boundaries.copy(),
+                    backend=backend,
+                    fused=fused,
+                    reduction=reduction,
+                    arrays=arrays,
+                )
+            )
+        self.last_batch_fallback_reason = ""
+        return MomentStatisticsTileState(
+            states=tuple(states),
+            backing=backing,
+            fused=fused,
+            reduction=reduction,
+            columns=mapped,
+            boundaries=boundaries,
+            n_traj=n_traj,
+        )
+
+    def consume_tile(
+        self,
+        chunk: TimeTileChunk,
+        state: MomentStatisticsTileState,
+        context: TimeConsumerContext,
+    ) -> None:
+        """Fold one point-major tile delivery into every point's state."""
+        context.raise_if_cancelled()
+        if not isinstance(chunk, TimeTileChunk):
+            raise TypeError(
+                "moment-statistics batched delivery needs a TimeTileChunk, "
+                f"got {type(chunk).__name__}"
+            )
+        if int(chunk.n_points) != state.n_points:
+            raise ValueError(
+                f"moment-statistics tile holds {state.n_points} point state(s) "
+                f"but received {chunk.n_points} point(s)"
+            )
+        if int(chunk.n_traj) != state.n_traj:
+            raise ValueError(
+                f"moment-statistics tile state expects {state.n_traj} "
+                f"trajectories per point but received {chunk.n_traj}"
+            )
+        if tuple(chunk.columns) != state.columns:
+            raise ValueError(
+                f"moment-statistics kernel was prepared for columns "
+                f"{list(state.columns)} but the tile delivers "
+                f"{list(chunk.columns)}"
+            )
+        if max(state.columns, default=0) >= int(chunk.samples.shape[2]):
+            raise ValueError(
+                "moment-statistics column selection exceeds the delivered "
+                "source columns"
+            )
+        for point_state in state.states:
+            if tuple(point_state.modes) != tuple(chunk.modes):
+                raise ValueError(
+                    "moment-statistics tile state modes disagree with the "
+                    "batched chunk"
+                )
+            if float(point_state.dt) != float(chunk.dt):
+                raise ValueError(
+                    "moment-statistics tile state sample dt disagrees with the "
+                    "batched chunk"
+                )
+        if int(chunk.n_new) == 0:
+            return
+        values = chunk.samples
+        window = int(self.analyser.config.time_chunk_samples)
+        n_points = state.n_points
+        n_traj = state.n_traj
+        if values.shape[0] != n_points * n_traj:
+            raise ValueError(
+                f"moment-statistics tile carries {int(values.shape[0])} rows "
+                f"but the state holds {n_points} x {n_traj}"
+            )
+        for start in range(int(chunk.sample_start), int(chunk.sample_stop), window):
+            stop = min(int(chunk.sample_stop), start + window)
+            first = start - int(chunk.sample_start)
+            last = stop - int(chunk.sample_start)
+            window_values = values[:, first:last, :]
+            self._fold_tile_window(state, window_values, start, stop)
+        state.backing["counts"] += int(chunk.n_new)
+        for point_state in state.states:
+            point_state.n_samples_seen += int(chunk.n_new)
+
+    def _fold_tile_window(
+        self,
+        state: MomentStatisticsTileState,
+        values: Any,
+        start: int,
+        stop: int,
+    ) -> None:
+        """Fold one time window of every point of the tile in one pass."""
+        fused = state.fused
+        if fused is None:  # pragma: no cover - prepare_tile refuses generic
+            raise RuntimeError("batched moment reduction has no fused kernel")
+        boundaries = state.boundaries
+        backing = state.backing
+        for block in range(state.blocks):
+            segment_start = int(boundaries[block])
+            segment_stop = int(boundaries[block + 1])
+            overlap = min(stop, segment_stop) - max(start, segment_start)
+            if overlap <= 0:
+                continue
+            first = max(start, segment_start) - int(start)
+            last = min(stop, segment_stop) - int(start)
+            fused.fold(
+                values,
+                first=first,
+                last=last,
+                sums=backing["sums"],
+                sums_error=backing["sums_error"],
+                products=backing["products"],
+                products_error=backing["products_error"],
+                block_sums=backing["block_sums"][block],
+                block_sums_error=backing["block_sums_error"][block],
+                block_products=backing["block_products"][block],
+                block_products_error=backing["block_products_error"][block],
+            )
+            backing["block_counts"][:, block] += int(overlap)
 
     def consume(
         self,
