@@ -16,6 +16,9 @@ reducer
     The unified reducer lifecycle.
 streaming
     The time-chunk consumer contract and its declaration/implementation check.
+reduction
+    The optional reduction description of a time reduction (what is reduced,
+    in which precision, over which grid, by which selected implementation).
 peaks
     Peak candidate, fit-parameter and path contracts.
 coherence
@@ -33,6 +36,7 @@ from . import (
     peaks,
     quantities,
     reducer,
+    reduction,
     snapshot,
     streaming,
     tasks,
@@ -45,6 +49,7 @@ __all__ = [
     "peaks",
     "quantities",
     "reducer",
+    "reduction",
     "snapshot",
     "streaming",
     "tasks",

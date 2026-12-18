@@ -44,6 +44,7 @@ from typing import Any
 
 from qphase.data import DataKind
 
+from qphase_sde.contracts.reduction import reduction_support
 from qphase_sde.contracts.streaming import (
     ObserverStreamingDeclaration,
     TimeConsumerContractError,
@@ -131,6 +132,12 @@ class NodePhase:
     #: cross-chunk state (``TimeConsumerCapabilities.supports_restore``). A
     #: time-level resume needs it on every time-phase node of the job.
     supports_restore: bool = False
+    #: Resolved reduction description of one time-phase node
+    #: (``qphase_sde.contracts.reduction.ReductionSpec.to_dict()``), or
+    #: ``None`` when the plugin provides none. Resolved from declarations and
+    #: the resolved input schema only: resolving it allocates nothing and
+    #: compiles nothing.
+    reduction: dict[str, Any] | None = None
 
     @property
     def label(self) -> str:
@@ -176,6 +183,7 @@ class NodePhase:
             "history_samples": self.history_samples,
             "sample_dt": self.sample_dt,
             "supports_restore": self.supports_restore,
+            "reduction": None if self.reduction is None else dict(self.reduction),
         }
 
 
@@ -647,6 +655,11 @@ def typed_time_scope(
             sample_dt=None if sample_dt is None else float(sample_dt),
             supports_restore=bool(
                 support is not None and support.capabilities.supports_restore
+            ),
+            reduction=(
+                _node_reduction(analyser, schema)
+                if support is not None and analyser is not None
+                else None
             ),
         )
 
@@ -1295,6 +1308,37 @@ def _requirement_sources(graph: Any) -> dict[str, dict[str, str]]:
             f"analyser.{edge.producer.removeprefix('analyser.')}:{edge.product}"
         )
     return sources
+
+
+def _node_reduction(analyser: Any, schema: TimeStreamingInputSchema) -> dict[str, Any]:
+    """Resolve one node's optional reduction description for the plan (§4.1).
+
+    The description is resolved from declarations and the *resolved input
+    schema* of this node, so the planner sees the same facts the runtime
+    consumer will see: which implementation the structure allows, why a
+    fallback applies, how the channels are grouped, which state layout the fast
+    path writes and which scratch it needs. Resolving it allocates nothing,
+    compiles nothing and draws no random number.
+
+    A plugin without the optional hook, and a description that cannot be
+    resolved against this node's input, both keep the generic streaming
+    implementation and say so; neither can fail the plan.
+    """
+    try:
+        description = reduction_support(analyser, schema)
+    except Exception as error:  # noqa: BLE001 - reported, never fatal to a plan
+        return {
+            "implementation": "generic_streaming",
+            "fallback_reason": (
+                f"description_unavailable:{type(error).__name__}:{error}"
+            ),
+        }
+    if description is None:
+        return {
+            "implementation": "generic_streaming",
+            "fallback_reason": "no_reduction_description",
+        }
+    return description.to_dict()
 
 
 def _has_reducer(analyser: Any, capabilities: Any) -> bool:

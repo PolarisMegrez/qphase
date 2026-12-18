@@ -244,6 +244,27 @@ channels** the time consumer reads: without it the planner selects columns by
 (`coherence_carrier` needs that: its `modes` name the bare-mode readouts it
 measures, while its readout matrices index the whole recorded mode vector).
 
+A third optional hook, `reduction_spec(schema)`, describes *what* the consumer
+reduces as a read-only `contracts.reduction.ReductionSpec`: the resolved input
+(source, mode-to-column map, dtype, length, actual `sample_dt`, history and
+lookahead), the observable (a compiled delayed-product expression or a
+structured occupation description), the accumulation (per-trajectory and
+per-segment sums, counts, precision, covariance merge), the scope (anchor grid,
+segment boundaries, empty-window and tail behaviour) and the execution (the
+selected implementation and any fallback reason, the template version, the
+channel grouping, the state layout, the scratch it needs and the resume
+protocol version). It is resolved from the validated configuration and the
+resolved input schema only — it allocates nothing, compiles nothing and draws
+no random number — and the plan reports it per node. A plain `TimeConsumer`
+needs no description and the planner keeps the generic implementation for one
+that has none; a description may also declare that the generic fold stays
+selected, with the reason. The two implementations always write the same state
+arrays, so a fallback can never change a published product or a checkpoint.
+`numerics.reduction_cuda.prepare_fused_reduction` turns a description into the
+generated kernels a CuPy job runs; tests force a selection with
+`numerics.reduction_cuda.forced_reduction_implementation`, never with a YAML
+switch.
+
 A **transform** (``kind="transform"``, output a `TimeSeriesDataset`) returns
 `TimeChunk` views from `consume`/`finalize` and declares its output contract:
 `anchor_lag_samples` (trailing anchors that lack future samples),

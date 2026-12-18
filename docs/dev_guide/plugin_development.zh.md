@@ -229,6 +229,19 @@ class MyAnalyser(Analyser):
 可选钩子：`resolve_time_streaming(schema)` 与消费者的 `resolve_capabilities(schema)`
 按真实输入流（通道数、dtype、样本数）解析**最终**声明，并在最终层再次互检。
 
+另一个可选钩子 `reduction_spec(schema)` 以只读的
+`contracts.reduction.ReductionSpec` 描述消费者**归约什么**：解析后的输入（来源、
+模式到列的映射、dtype、长度、实际 `sample_dt`、历史与前视）、观测量（已编译的延迟
+乘积表达式或结构化的占据数描述）、累计（逐轨迹与逐段的和、计数、精度、协方差合并
+规则）、范围（锚点网格、统计段边界、空窗口与尾块行为）和执行（选中的实现与回退
+原因、模板版本、通道分组、状态布局、所需工作区、恢复协议版本）。它只由已校验的
+配置和已解析的输入 schema 求出：不分配、不编译、不抽取随机数，计划按节点报告它。
+普通 `TimeConsumer` 无须实现；没有描述、或描述声明仍走通用实现时，计划器保持通用
+实现并记录原因。两种实现写入同一组状态数组，因此回退不会改变已发布产品或检查点。
+`numerics.reduction_cuda.prepare_fused_reduction` 把描述变成 CuPy job 运行的生成
+内核；测试用 `numerics.reduction_cuda.forced_reduction_implementation` 强制选择，
+不新增 YAML 开关。
+
 另一个可选钩子 `time_streaming_modes()` 声明时间消费者读取哪些**输入通道**：不实现时
 按 `config.modes` 选列；返回 `None` 表示读取全部输入通道（`coherence_carrier` 即如此：
 它的 `modes` 是「测量哪些裸模读出」，而读出矩阵需要完整的已记录模式向量）。

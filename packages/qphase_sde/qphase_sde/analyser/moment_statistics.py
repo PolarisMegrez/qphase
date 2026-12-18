@@ -28,6 +28,24 @@ from ..contracts.analyser import (
     TimeStreamingDeclaration,
 )
 from ..contracts.quantities import SDEMomentFamilySchema, SDEQuantity
+from ..contracts.reduction import (
+    GENERIC_IMPLEMENTATION,
+    REDUCTION_SPEC_SCHEMA,
+    ReductionAccumulation,
+    ReductionExecution,
+    ReductionInput,
+    ReductionObservable,
+    ReductionSchema,
+    ReductionScope,
+    ReductionSpec,
+)
+from ..numerics.reduction_cuda import (
+    FUSED_IMPLEMENTATION,
+    MOMENT_MODE_LIMIT,
+    PROTOCOL_VERSION,
+    TEMPLATE_VERSION,
+    moment_code_key,
+)
 from ..products import TypedAxisSpec, assemble_typed_product, stack_payload_leaves
 from .base import (
     Analyser,
@@ -154,6 +172,19 @@ class MomentStatisticsAnalyser(Analyser):
             incoming = set(int(mode) for mode in schema.modes)
             channels = sum(1 for mode in config.modes if int(mode) in incoming)
         return _time_streaming_declaration(config, resolved_channels=channels)
+
+    def reduction_spec(self, schema: Any) -> ReductionSpec:
+        """Describe the reduction of one resolved node input (SDE V1.1 §4.1).
+
+        Read-only: the description is built from the validated configuration
+        and the resolved input schema, and it neither allocates nor compiles
+        anything. A structure the generated template cannot express is a
+        declared fallback with its reason, never a silent substitution.
+        """
+        config = cast(MomentStatisticsConfig, self.config)
+        return _moment_reduction_spec(
+            config, ReductionSchema.from_schema(schema)
+        )
 
     def workspace(self, request: AnalyserWorkspaceRequest) -> AnalyserWorkspaceEstimate:
         """Estimate chunk workspace, persistent product and finalize region.
@@ -666,6 +697,134 @@ class MomentStatisticsResultAccumulator:
                 )
             ),
         )
+
+
+def _moment_reduction_spec(
+    config: MomentStatisticsConfig, schema: ReductionSchema
+) -> ReductionSpec:
+    """Describe one occupation-moment reduction against its resolved input.
+
+    The state layout is the one :class:`MomentStatisticsTimeState` owns and the
+    generated kernel writes into it: both implementations — the generic
+    streaming fold and the generated kernel — accumulate into the same
+    compensated arrays, so a checkpoint taken under either restores under the
+    other and the published product cannot depend on which one ran.
+    """
+    incoming = tuple(int(mode) for mode in schema.modes)
+    position = {mode: column for column, mode in enumerate(incoming)}
+    if config.modes is None:
+        modes = incoming
+        columns = tuple(range(len(incoming)))
+        missing: tuple[int, ...] = ()
+    else:
+        modes = tuple(int(mode) for mode in config.modes if int(mode) in position)
+        columns = tuple(position[int(mode)] for mode in modes)
+        missing = tuple(
+            int(mode) for mode in config.modes if int(mode) not in position
+        )
+    n_modes = len(modes)
+    blocks = int(config.time_blocks)
+    dtype = str(schema.dtype)
+    window = min(int(config.time_chunk_samples), max(0, int(schema.planned_samples)))
+    # The generic fold materializes the selected complex window, the real
+    # intensities and the pairwise-product contraction; the generated kernel
+    # needs no device scratch at all (its part sums live in registers and in a
+    # bounded shared-memory tile).
+    generic_scratch = int(schema.n_traj) * window * max(n_modes, 1) * 8 * 4
+    reasons: list[str] = []
+    if missing:
+        reasons.append(f"configured_modes_not_in_input:{list(missing)}")
+    if n_modes < 1:
+        reasons.append("no_selected_mode")
+    elif n_modes > MOMENT_MODE_LIMIT:
+        reasons.append(f"mode_count_above_register_budget:{n_modes}")
+    if dtype != "complex128":
+        reasons.append(f"sample_dtype_not_complex128:{dtype}")
+    reason = reasons[0] if reasons else ""
+    implementation = GENERIC_IMPLEMENTATION if reason else FUSED_IMPLEMENTATION
+    state_layout = (
+        "counts",
+        "sums",
+        "sums_error",
+        "products",
+        "products_error",
+        "block_counts",
+        "block_sums",
+        "block_sums_error",
+        "block_products",
+        "block_products_error",
+    )
+    groups = (tuple(range(n_modes)),) if n_modes >= 1 else ()
+    return ReductionSpec(
+        label=schema.label,
+        schema=REDUCTION_SPEC_SCHEMA,
+        input=ReductionInput(
+            source="trajectories",
+            modes=modes,
+            columns=columns,
+            dtype=dtype,
+            valid_length=int(schema.planned_samples),
+            window_samples=window,
+            sample_dt=float(schema.dt),
+            sampling_stride=None,
+            history_samples=int(schema.history_samples),
+            lookahead_samples=0,
+            channel_names=tuple(str(mode) for mode in modes),
+            units=(),
+        ),
+        observable=ReductionObservable(
+            kind="occupation",
+            channels=n_modes,
+            max_lag=0,
+            parts=(),
+            modes=modes,
+            occupation=True,
+            symmetric_pairs=True,
+        ),
+        accumulation=ReductionAccumulation(
+            per_trajectory_sum=True,
+            segments=blocks,
+            segment_rule="floor(k * S / K) over the valid record",
+            counts=True,
+            correlation_pairs=True,
+            accumulation_dtype="float64",
+            needs_covariance=False,
+            covariance_merge="none",
+            compensation="neumaier",
+            companion_terms=True,
+        ),
+        scope=ReductionScope(
+            anchor_rule="identity",
+            anchor_lag=0,
+            trailing_samples=0,
+            segments=blocks,
+            boundary_rule=(
+                "floor(k * S / K) with at least min_block_samples per segment"
+            ),
+            history_samples=int(schema.history_samples),
+            empty_window="no_op",
+            tail_block="own_count",
+        ),
+        execution=ReductionExecution(
+            implementation=implementation,
+            fallback_reason=reason,
+            template_version=TEMPLATE_VERSION,
+            code_key=(
+                () if reason else moment_code_key(n_modes, dtype)
+            ),
+            channel_groups=groups,
+            state_layout=state_layout,
+            workspace_bytes=generic_scratch if reason else 0,
+            protocol_version=PROTOCOL_VERSION,
+            channel_group_limit=MOMENT_MODE_LIMIT,
+        ),
+        facts={
+            "template": "moment",
+            "generic_scratch_bytes": generic_scratch,
+            "fused_scratch_bytes": 0,
+            "workspace_billed_by": "analyser.workspace",
+        },
+    )
 
 
 def _block_boundaries(n_samples: int, requested: int, minimum: int) -> np.ndarray:

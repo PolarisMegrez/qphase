@@ -48,7 +48,7 @@ def payload(products: Any, label: str) -> dict[str, Any]:
 
 def stream_record(
     analyser: Any,
-    data: np.ndarray,
+    data: Any,
     *,
     chunking: list[tuple[int, int]],
     modes: tuple[int, ...] | None = None,
@@ -58,6 +58,8 @@ def stream_record(
     label: str | None = None,
     valid_samples: int | None = None,
     skip_empty: bool = True,
+    backend: Any = None,
+    channel_names: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], Any]:
     """Drive one analyser's time consumer over ``data`` chunk by chunk.
 
@@ -66,13 +68,18 @@ def stream_record(
     the number of past samples the runtime hands to a retaining consumer on
     every chunk after the first (``L + 1`` in the planned stream). ``valid_samples``
     shortens the reported stream end, which is how an early stop is simulated:
-    the chunks still deliver the prefix up to that sample.
+    the chunks still deliver the prefix up to that sample. ``backend`` selects
+    the array backend the samples live on (``NumpyBackend`` by default); a CuPy
+    record drives the same driver so the generated-kernel path is exercised
+    with the same chunking, history and product extraction as the NumPy path.
+    ``channel_names`` labels the delivered channels for a consumer that selects
+    them by name (a transformed ``sampled_observable`` stream).
     """
     config = analyser.config
     modes = tuple(range(data.shape[2])) if modes is None else tuple(modes)
     name = str(label or analyser.name)
     consumer = analyser.time_consumer()
-    backend = NumpyBackend()
+    backend = NumpyBackend() if backend is None else backend
     schema = TimeConsumerSchema(
         label=name,
         modes=modes,
@@ -83,6 +90,7 @@ def stream_record(
         planned_samples=int(data.shape[1]),
         point_index=0,
         statistical_blocks=int(getattr(config, "time_blocks", 1)),
+        channel_names=tuple(channel_names),
     )
     state = consumer.prepare(schema, None, backend)
     context = TimeConsumerContext(backend=backend, label=name)

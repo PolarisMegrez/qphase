@@ -36,6 +36,7 @@ from ..contracts.streaming import (
     TimeConsumerSchema,
 )
 from ..numerics.compensation import neumaier_add
+from .reduction_execution import prepare_reduction
 
 __all__ = ["MomentStatisticsTimeConsumer", "MomentStatisticsTimeState"]
 
@@ -67,6 +68,9 @@ class MomentStatisticsTimeState:
         "block_counts",
         "boundaries",
         "n_samples_seen",
+        "fused",
+        "reduction",
+        "fallback_reason",
     )
 
     def __init__(
@@ -80,12 +84,18 @@ class MomentStatisticsTimeState:
         blocks: int,
         boundaries: np.ndarray,
         backend: Any = None,
+        fused: Any = None,
+        reduction: Any = None,
+        fallback_reason: str = "",
     ) -> None:
         n_modes = len(modes)
         self.label = label
         self.modes = modes
         self.t0 = float(t0)
         self.dt = float(dt)
+        self.fused = fused
+        self.reduction = reduction
+        self.fallback_reason = fallback_reason
         # The accumulators live wherever the samples live, so a chunk is folded
         # without a host round trip; only the finalize/checkpoint boundary
         # moves the small products to the host (§8.2.2).
@@ -188,19 +198,35 @@ class MomentStatisticsTimeConsumer:
     def prepare(
         self, schema: TimeConsumerSchema, plan: Any, backend: Any
     ) -> MomentStatisticsTimeState:
-        """Create the independent state of one point's trajectory batch."""
+        """Create the independent state of one point's trajectory batch.
+
+        The reduction description is resolved against the prepared input and
+        the implementation it selects is built here, once per state, **before**
+        any sample of the stream is consumed: a fallback therefore either
+        applies to the whole stream or never, and the state layout is the same
+        under both implementations.
+        """
         del plan
         blocks = int(self.analyser.config.time_blocks)
         boundaries = self._boundaries(schema.planned_samples, blocks)
+        modes = tuple(int(mode) for mode in schema.modes)
+        provider = getattr(self.analyser, "reduction_spec", None)
+        reduction = provider(schema) if callable(provider) else None
+        fused, reason = prepare_reduction(
+            reduction, backend=backend, delivered_columns=len(modes)
+        )
         return MomentStatisticsTimeState(
             label=str(schema.label),
-            modes=tuple(int(mode) for mode in schema.modes),
+            modes=modes,
             t0=float(schema.t0),
             dt=float(schema.dt),
             n_traj=int(schema.n_traj),
             blocks=max(1, len(boundaries) - 1),
             boundaries=boundaries,
             backend=backend,
+            fused=fused,
+            reduction=reduction,
+            fallback_reason=reason,
         )
 
     def consume(
@@ -335,6 +361,7 @@ class MomentStatisticsTimeConsumer:
             n_traj=int(np.asarray(payload["counts"]).shape[0]),
             blocks=int(np.asarray(payload["block_sums"]).shape[0]),
             boundaries=np.asarray(payload["boundaries"], dtype=np.int64).copy(),
+            fallback_reason="restored_state_uses_generic_fold",
         )
         for name in (
             "counts",
@@ -376,10 +403,14 @@ class MomentStatisticsTimeConsumer:
     ) -> None:
         """Accumulate one time window of samples into every segment it covers.
 
-        Everything stays on the backend the samples live on: the intensities,
-        the pairwise products and the compensated accumulation are expressed in
-        backend operations, so folding a chunk costs no host transfer.
+        The implementation chosen at ``prepare`` decides which code folds the
+        window; both accumulate into the state's own compensated arrays, so the
+        published product, the boundary bookkeeping and the host counters are
+        the same either way.
         """
+        fused = state.fused
+        if fused is not None and self._fold_fused(state, fused, values, start, stop):
+            return
         xp = get_xp(values)
         intensity = xp.abs(values)
         intensity = intensity * intensity
@@ -418,6 +449,59 @@ class MomentStatisticsTimeConsumer:
                 xp=xp,
             )
             state.block_counts[block] += int(overlap)
+
+    def _fold_fused(
+        self,
+        state: MomentStatisticsTimeState,
+        fused: Any,
+        values: Any,
+        start: int,
+        stop: int,
+    ) -> bool:
+        """Fold one window with the generated occupation-moment kernel.
+
+        Every statistical segment the window overlaps is reduced by its own
+        launch over its own sample range, and the kernel's part sums are added
+        to the state's compensated accumulators with the same Neumaier rule the
+        generic fold uses. Returns ``False`` when no segment overlaps (a window
+        outside the prepared segmentation), so the caller falls back to the
+        generic fold instead of dropping the contribution from the total.
+        """
+        boundaries = state.boundaries
+        overlaps: list[tuple[int, int, int, int]] = []
+        for block in range(state.n_blocks):
+            segment_start = int(boundaries[block])
+            segment_stop = int(boundaries[block + 1])
+            overlap = min(int(stop), segment_stop) - max(int(start), segment_start)
+            if overlap <= 0:
+                continue
+            overlaps.append(
+                (
+                    block,
+                    max(int(start), segment_start) - int(start),
+                    min(int(stop), segment_stop) - int(start),
+                    overlap,
+                )
+            )
+        if not overlaps:
+            return False
+        for block, first, last, overlap in overlaps:
+            fused.fold(
+                values,
+                first=first,
+                last=last,
+                sums=state.sums,
+                sums_error=state.sums_error,
+                products=state.products,
+                products_error=state.products_error,
+                block_sums=state.block_sums[block],
+                block_sums_error=state.block_sums_error[block],
+                block_products=state.block_products[block],
+                block_products_error=state.block_products_error[block],
+            )
+            state.block_counts[block] += int(overlap)
+        state.counts += int(stop) - int(start)
+        return True
 
     @staticmethod
     def _total(total: Any, error: Any) -> np.ndarray:

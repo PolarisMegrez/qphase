@@ -67,11 +67,32 @@ from ..contracts.analyser import (
     TimeStreamingDeclaration,
 )
 from ..contracts.quantities import SDEQuantity
+from ..contracts.reduction import (
+    GENERIC_IMPLEMENTATION,
+    REDUCTION_SPEC_SCHEMA,
+    ReductionAccumulation,
+    ReductionExecution,
+    ReductionInput,
+    ReductionObservable,
+    ReductionSchema,
+    ReductionScope,
+    ReductionSpec,
+)
 from ..numerics.multitime import (
+    CompiledMultitime,
     MultitimeTerm,
     compile_multitime,
     evaluate_multitime,
     max_multitime_lag,
+)
+from ..numerics.reduction_cuda import (
+    CHANNEL_GROUP_LIMIT,
+    FUSED_IMPLEMENTATION,
+    PROTOCOL_VERSION,
+    TEMPLATE_VERSION,
+    channel_groups,
+    channels_code_key,
+    multitime_code_key,
 )
 from ..products import TypedAxisSpec, assemble_typed_product, stack_payload_leaves
 from .base import (
@@ -633,6 +654,213 @@ def _declaration(config: StatisticsConfig) -> TimeStreamingDeclaration:
     )
 
 
+def _trajectory_reduction_spec(
+    config: StatisticsConfig,
+    schema: ReductionSchema,
+    compiled: CompiledMultitime | None,
+) -> ReductionSpec:
+    """Describe one trajectory-statistics reduction against its resolved input.
+
+    The description names the implementation the structure allows and the
+    reason whenever it does not: a projection the template does not emit
+    (``abs``/``angle``), a covariance whose pairwise mean/scatter merge the
+    template does not carry, a sample dtype other than the one the generated
+    code reads, or a channel selection the incoming stream cannot resolve. Both
+    implementations accumulate into the same state arrays, so a fallback never
+    changes a published number.
+    """
+    blocks = int(config.time_blocks)
+    covariance = bool(config.covariance)
+    dtype = str(schema.dtype)
+    window = min(int(config.time_chunk_samples), max(0, int(schema.planned_samples)))
+    reasons: list[str] = []
+    if config.observables:
+        assert compiled is not None
+        names = tuple(config.observables)
+        channels = len(names)
+        lag = int(compiled.max_lag)
+        parts = tuple(sorted({str(term.part) for term in _all_terms(compiled)}))
+        products = tuple(
+            tuple(
+                (int(column), int(lag), bool(conjugate))
+                for column, lag, conjugate in product.factors
+            )
+            for product in compiled.products
+        )
+        columns = tuple(int(column) for column in compiled.columns)
+        modes = tuple(int(mode) for mode in compiled.modes)
+        source = "trajectories"
+        if dtype != "complex128":
+            reasons.append(f"sample_dtype_not_complex128:{dtype}")
+        unsupported = [part for part in parts if part not in ("real", "imag")]
+        if unsupported:
+            reasons.append(f"projection_not_generated:{','.join(unsupported)}")
+        observable = ReductionObservable(
+            kind="delayed_products",
+            channels=channels,
+            max_lag=lag,
+            parts=parts,
+            product_factors=products,
+            channel_scales=tuple(
+                tuple(float(term.scale) for term in channel.terms)
+                for channel in compiled.channels
+            ),
+            channel_parts=tuple(
+                tuple(str(term.part) for term in channel.terms)
+                for channel in compiled.channels
+            ),
+            channel_products=tuple(
+                tuple(int(term.product) for term in channel.terms)
+                for channel in compiled.channels
+            ),
+            compiled=compiled,
+            modes=modes,
+        )
+        template = "multitime"
+    else:
+        names = tuple(config.channels)
+        channels = len(names)
+        lag = 0
+        source = "signal"
+        labels = tuple(str(name) for name in schema.channel_names)
+        if labels:
+            position = {name: index for index, name in enumerate(labels)}
+            missing = [name for name in names if name not in position]
+            if missing:
+                reasons.append(f"channel_names_not_in_input:{missing}")
+                columns = tuple(range(min(channels, len(labels))))
+            else:
+                columns = tuple(position[name] for name in names)
+            modes = tuple(int(mode) for mode in schema.modes)
+        elif len(names) == len(schema.modes):
+            columns = tuple(range(len(names)))
+            modes = tuple(int(mode) for mode in schema.modes)
+        else:
+            reasons.append(
+                f"channel_names_unresolved:{len(names)}:"
+                f"{len(schema.modes)}"
+            )
+            columns = tuple(range(len(names)))
+            modes = tuple(int(mode) for mode in schema.modes)
+        if dtype not in ("float64", "float32"):
+            reasons.append(f"channel_dtype_not_real:{dtype}")
+        observable = ReductionObservable(
+            kind="none",
+            channels=channels,
+            max_lag=0,
+            parts=(),
+            modes=modes,
+        )
+        template = "channels"
+    if channels < 1:
+        reasons.append("no_reduced_channel")
+    if covariance:
+        reasons.append("covariance_pairwise_merge_not_generated")
+    reason = reasons[0] if reasons else ""
+    implementation = GENERIC_IMPLEMENTATION if reason else FUSED_IMPLEMENTATION
+    groups = channel_groups(channels) if channels >= 1 else ()
+    code_key: tuple[Any, ...] = ()
+    if not reason:
+        if template == "multitime":
+            assert compiled is not None
+            code_key = (
+                "multitime",
+                tuple(
+                    multitime_code_key(compiled=compiled, group=group, dtype=dtype)
+                    for group in groups
+                ),
+            )
+        else:
+            code_key = (
+                "channels",
+                tuple(
+                    channels_code_key(columns=columns, group=group, dtype=dtype)
+                    for group in groups
+                ),
+            )
+    # The generic fold materializes the real anchor window, its float64 copy
+    # and the covariance temporaries; the generated kernel reduces straight
+    # from the complex samples and needs no device scratch.
+    generic_scratch = int(schema.n_traj) * (
+        window * max(channels, 1) * 8
+        + window * max(channels, 1) * PRODUCT_ITEMSIZE
+        + max(channels, 1) ** 2 * PRODUCT_ITEMSIZE * (4 if covariance else 1)
+    )
+    state_layout = (
+        "counts",
+        "sums",
+        "sums_error",
+        "block_counts",
+        "block_sums",
+        "block_sums_error",
+    ) + (("cov_mean", "cov_scatter") if covariance else ())
+    return ReductionSpec(
+        label=schema.label,
+        schema=REDUCTION_SPEC_SCHEMA,
+        input=ReductionInput(
+            source=source,
+            modes=modes,
+            columns=columns,
+            dtype=dtype,
+            valid_length=int(schema.planned_samples),
+            window_samples=window,
+            sample_dt=float(schema.dt),
+            sampling_stride=None,
+            history_samples=int(schema.history_samples),
+            lookahead_samples=lag,
+            channel_names=names,
+            units=tuple(str(unit) for unit in schema.units),
+        ),
+        observable=observable,
+        accumulation=ReductionAccumulation(
+            per_trajectory_sum=True,
+            segments=blocks,
+            segment_rule="floor(k * S / K) over the anchor grid",
+            counts=True,
+            correlation_pairs=False,
+            accumulation_dtype="float64",
+            needs_covariance=covariance,
+            covariance_merge=(
+                "pairwise_mean_scatter" if covariance else "none"
+            ),
+            compensation="neumaier",
+            companion_terms=True,
+        ),
+        scope=ReductionScope(
+            anchor_rule="identity" if lag == 0 else "sample_minus_lag",
+            anchor_lag=lag,
+            trailing_samples=lag,
+            segments=blocks,
+            boundary_rule="floor(k * S / K) over the planned anchor grid",
+            history_samples=int(schema.history_samples),
+            empty_window="no_op",
+            tail_block="own_count",
+        ),
+        execution=ReductionExecution(
+            implementation=implementation,
+            fallback_reason=reason,
+            template_version=TEMPLATE_VERSION,
+            code_key=code_key,
+            channel_groups=groups,
+            state_layout=state_layout,
+            workspace_bytes=generic_scratch if reason else 0,
+            protocol_version=PROTOCOL_VERSION,
+            channel_group_limit=CHANNEL_GROUP_LIMIT,
+        ),
+        facts={
+            "template": template,
+            "generic_scratch_bytes": generic_scratch,
+            "fused_scratch_bytes": 0,
+            "workspace_billed_by": "analyser.workspace",
+        },
+    )
+
+
+def _all_terms(compiled: CompiledMultitime) -> tuple[Any, ...]:
+    """Return every compiled term of a multi-time request, in channel order."""
+    return tuple(term for channel in compiled.channels for term in channel.terms)
+
+
 class TrajectoryStatisticsAnalyser(Analyser):
     """Time, segment and ensemble statistics of real sampled channels."""
 
@@ -740,6 +968,21 @@ class TrajectoryStatisticsAnalyser(Analyser):
     def config_of(self) -> StatisticsConfig:
         """Return this instance's typed configuration."""
         return cast(StatisticsConfig, self.config)
+
+    def reduction_spec(self, schema: Any) -> ReductionSpec:
+        """Describe the reduction of one resolved node input (SDE V1.1 §4.1).
+
+        The delayed-product channels are described from the resolved
+        :class:`~qphase_sde.numerics.multitime.CompiledMultitime` — the single
+        source of every multi-time expression — and the channel path from the
+        resolved channel labels. Read-only: nothing is allocated or compiled.
+        """
+        config = self.config_of()
+        resolved = ReductionSchema.from_schema(schema)
+        compiled = (
+            self.compile_for(resolved.modes) if config.observables else None
+        )
+        return _trajectory_reduction_spec(config, resolved, compiled)
 
     def input_requirements(self) -> list[ProductRequirement]:
         if self.config_of().observables:

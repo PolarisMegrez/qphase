@@ -48,6 +48,7 @@ from ..numerics.multitime import (
     evaluate_multitime,
     max_multitime_lag,
 )
+from .reduction_execution import prepare_reduction
 from .trajectory_statistics import (
     COUNT_DTYPE,
     StatisticsAccumulatorCore,
@@ -84,6 +85,9 @@ class TrajectoryStatisticsTimeState:
         "core",
         "next_anchor",
         "samples_seen",
+        "fused",
+        "reduction",
+        "fallback_reason",
     )
 
     def __init__(
@@ -99,6 +103,9 @@ class TrajectoryStatisticsTimeState:
         columns: tuple[int, ...],
         boundaries: np.ndarray,
         core: StatisticsAccumulatorCore,
+        fused: Any = None,
+        reduction: Any = None,
+        fallback_reason: str = "",
     ) -> None:
         self.label = label
         self.names = names
@@ -112,6 +119,9 @@ class TrajectoryStatisticsTimeState:
         self.core = core
         self.next_anchor = 0
         self.samples_seen = 0
+        self.fused = fused
+        self.reduction = reduction
+        self.fallback_reason = fallback_reason
 
     @property
     def max_lag(self) -> int:
@@ -200,6 +210,19 @@ class TrajectoryStatisticsTimeConsumer:
             covariance=bool(config.covariance),
             backend=backend,
         )
+        provider = getattr(analyser, "reduction_spec", None)
+        reduction = provider(schema) if callable(provider) else None
+        fused, reason = prepare_reduction(
+            reduction, backend=backend, delivered_columns=len(schema.modes)
+        )
+        if (
+            fused is not None
+            and reduction is not None
+            and reduction.facts.get("template") == "channels"
+            and tuple(int(column) for column in reduction.input.columns)
+            != tuple(columns)
+        ):
+            fused, reason = None, "resolved_columns_disagree_with_state"
         return TrajectoryStatisticsTimeState(
             label=str(schema.label),
             names=names,
@@ -211,6 +234,9 @@ class TrajectoryStatisticsTimeConsumer:
             columns=columns,
             boundaries=boundaries,
             core=core,
+            fused=fused,
+            reduction=reduction,
+            fallback_reason=reason,
         )
 
     def consume(
@@ -237,14 +263,18 @@ class TrajectoryStatisticsTimeConsumer:
         state.samples_seen += chunk.n_new
         if window.n_anchors <= 0:
             return
+        anchor_start = window.anchor_start
+        anchor_stop = window.anchor_stop
+        step = int(config.time_chunk_samples)
+        if state.fused is not None:
+            if _fold_fused(state, window.samples, anchor_start, anchor_stop):
+                state.next_anchor = anchor_stop
+                return
         values = (
             evaluate_multitime(state.compiled, window.samples)
             if state.compiled is not None
             else _selected(window.samples, state.columns)
         )
-        anchor_start = window.anchor_start
-        anchor_stop = window.anchor_stop
-        step = int(config.time_chunk_samples)
         for first in range(anchor_start, anchor_stop, step):
             last = min(anchor_stop, first + step)
             state.core.fold(
@@ -390,6 +420,7 @@ class TrajectoryStatisticsTimeConsumer:
             columns=tuple(int(column) for column in payload["columns"]),
             boundaries=boundaries,
             core=core,
+            fallback_reason="restored_state_uses_generic_fold",
         )
         state.next_anchor = int(payload["next_anchor"])
         state.samples_seen = int(payload.get("samples_seen", 0))
@@ -405,6 +436,59 @@ def _selected(samples: Any, columns: tuple[int, ...]) -> Any:
     if tuple(columns) == tuple(range(int(samples.shape[2]))):
         return samples
     return samples[:, :, list(columns)]
+
+
+def _fold_fused(
+    state: TrajectoryStatisticsTimeState,
+    samples: Any,
+    anchor_start: int,
+    anchor_stop: int,
+) -> bool:
+    """Reduce one anchor range straight from the samples with the generated kernel.
+
+    ``samples`` is the window starting at ``anchor_start`` and carrying the
+    shared lookahead, so local anchor index ``a - anchor_start`` reads the
+    samples ``a .. a + max_lag`` it needs. Every statistical segment the range
+    overlaps is reduced by its own launch and its part sums are added to the
+    core's compensated accumulators, exactly where the generic fold would add
+    its own window sums. Returns ``False`` when no segment overlaps, so the
+    caller keeps the generic fold instead of losing the contribution from the
+    total.
+    """
+    core = state.core
+    boundaries = core.boundaries
+    overlaps: list[tuple[int, int, int, int]] = []
+    for block in range(int(core.blocks)):
+        segment_start = int(boundaries[block])
+        segment_stop = int(boundaries[block + 1])
+        overlap = min(int(anchor_stop), segment_stop) - max(
+            int(anchor_start), segment_start
+        )
+        if overlap <= 0:
+            continue
+        overlaps.append(
+            (
+                block,
+                max(int(anchor_start), segment_start) - int(anchor_start),
+                min(int(anchor_stop), segment_stop) - int(anchor_start),
+                overlap,
+            )
+        )
+    if not overlaps:
+        return False
+    for block, first, last, overlap in overlaps:
+        state.fused.fold(
+            samples,
+            first=first,
+            last=last,
+            sums=core.sums,
+            sums_error=core.sums_error,
+            block_sums=core.block_sums[block],
+            block_sums_error=core.block_sums_error[block],
+        )
+        core.block_counts[block] += int(overlap)
+    core.counts += int(anchor_stop) - int(anchor_start)
+    return True
 
 
 def _capabilities(analyser: Any) -> TimeConsumerCapabilities:

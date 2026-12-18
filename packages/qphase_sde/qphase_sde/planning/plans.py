@@ -427,6 +427,11 @@ class NodeExecutionPlan:
     anchor_lag_samples: int = 0
     channel_names: tuple[str, ...] = ()
     units: tuple[str, ...] = ()
+    #: Resolved reduction description of a time-phase node: the implementation
+    #: the structure selects, the reason of a fallback, the channel grouping,
+    #: the state layout, the scratch and the resume protocol version. ``None``
+    #: for a node whose plugin describes no reduction.
+    reduction: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-compatible node metadata."""

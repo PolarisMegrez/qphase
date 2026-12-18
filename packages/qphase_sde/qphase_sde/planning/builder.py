@@ -1189,6 +1189,11 @@ def _node_plans(
                 ),
                 channel_names=() if source is None else source.channel_names,
                 units=() if source is None else source.units,
+                reduction=(
+                    None
+                    if source is None or source.reduction is None
+                    else dict(source.reduction.get("execution", {}))
+                ),
             )
         )
 
