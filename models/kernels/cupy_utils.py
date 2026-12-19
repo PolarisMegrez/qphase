@@ -65,17 +65,133 @@ def compile_cached_kernel(
 
 
 def broadcast_param(value: Any, n: int, dtype: Any = None) -> Any:
-    """Return a CuPy parameter array with shape ``(n,)``."""
+    """Return a contiguous CuPy parameter array with shape ``(n,)``."""
     import cupy as cp
 
     dtype = cp.float64 if dtype is None else dtype
     if hasattr(value, "__len__") and not isinstance(value, (str, bytes)):
         arr = cp.asarray(value)
         if arr.shape == (n,):
-            return arr.astype(dtype, copy=False)
+            # ``ascontiguousarray`` returns ``arr`` itself when it is already
+            # contiguous and of the requested dtype, so a well-formed broadcast
+            # stays a single device allocation.
+            return cp.ascontiguousarray(arr, dtype=dtype)
         if arr.size == 1:
             return cp.full((n,), float(arr.item()), dtype=dtype)
+        raise ValueError(
+            f"a parameter must be a scalar or one value per row ({n}); got an "
+            f"array of shape {tuple(arr.shape)}"
+        )
     return cp.full((n,), float(value), dtype=dtype)
+
+
+def require_kernel_state(y: Any, *, label: str, n_modes: int) -> tuple[int, Any]:
+    """Return ``(rows, real_dtype)`` of a state a fused kernel may read.
+
+    The typed CUDA sources read the state row by row as ``complex<double>`` or
+    ``complex<float>``, so the buffer has to be a CuPy array of one of those two
+    dtypes, shaped ``(n, n_modes)`` and C-contiguous.  Anything else would be
+    read with the wrong element size or the wrong row stride, silently:
+
+    * a **real** state is refused with the way to provide the complex form
+      instead of being cast here.  ``float64`` stays a real ensemble in this
+      engine, so casting the state would change the run the caller planned —
+      precision and plan both follow the initial value.  Write the imaginary
+      part explicitly (``ic: [["1.0+0.0j", ...]]`` in a workflow) or pass a
+      ``complex64``/``complex128`` array, and the complex ensemble runs;
+    * a **strided view** is refused rather than copied: the integrator states
+      its state buffer as contiguous, and a copy would hide the caller's
+      layout mistake.  Pass ``cp.ascontiguousarray(y)``;
+    * a non-CuPy array is refused here instead of failing inside the raw launch.
+    """
+    import cupy as cp
+
+    if not isinstance(y, cp.ndarray):
+        raise ValueError(
+            f"{label} reads a CuPy state, got {type(y).__name__}; move the state "
+            "to the backend with `cp.asarray` before the fused entry"
+        )
+    if y.dtype.kind != "c":
+        raise ValueError(
+            f"{label} advances a complex state, got the real dtype {y.dtype} and "
+            f"shape {tuple(y.shape)}. Provide the complex form — a workflow "
+            'initial value like ["1.0+0.0j", ...] or a complex64/complex128 '
+            "array — so the backend plans the complex ensemble; the kernel does "
+            "not cast a real state and changes neither the precision nor the "
+            "plan on its own."
+        )
+    if y.dtype not in (cp.complex64, cp.complex128):
+        raise ValueError(
+            f"{label} supports complex64 and complex128 states, got {y.dtype}"
+        )
+    if y.ndim != 2 or tuple(y.shape) != (int(y.shape[0]), int(n_modes)):
+        raise ValueError(
+            f"{label} expects a state of shape (n, {int(n_modes)}), got "
+            f"{tuple(y.shape)}"
+        )
+    if not y.flags.c_contiguous:
+        raise ValueError(
+            f"{label} reads a C-contiguous state; the buffer of shape "
+            f"{tuple(y.shape)} and dtype {y.dtype} is a strided view. Pass "
+            "`cp.ascontiguousarray(y)`: a strided state is not supported."
+        )
+    return int(y.shape[0]), y.real.dtype
+
+
+def require_kernel_noise(
+    noise: Any, *, label: str, shape: tuple[int, ...], rdtype: Any
+) -> Any:
+    """Return the contiguous real noise buffer a fused kernel reads.
+
+    The deviates are normalized to the state's real precision and to a
+    contiguous buffer, which is what the historical entries did: a buffer that
+    is already contiguous and of that dtype is returned as it is (no copy), a
+    strided view is copied once, and a deviates buffer of another real dtype is
+    converted (its values are read as numbers, never as the wrong element
+    size).  A non-CuPy, non-real or wrongly shaped buffer is refused here
+    instead of being read by the kernel.
+    """
+    import cupy as cp
+
+    if not isinstance(noise, cp.ndarray):
+        raise ValueError(
+            f"{label} reads a CuPy noise buffer, got {type(noise).__name__}; "
+            "move it to the backend with `cp.asarray`"
+        )
+    if tuple(noise.shape) != tuple(shape):
+        raise ValueError(
+            f"{label} expects noise of shape {tuple(shape)}, got {tuple(noise.shape)}"
+        )
+    if noise.dtype.kind != "f":
+        raise ValueError(
+            f"{label} expects a real noise buffer, got dtype {noise.dtype}"
+        )
+    return cp.ascontiguousarray(noise, dtype=rdtype)
+
+
+def require_kernel_buffer(
+    array: Any, *, label: str, dtype: Any, shape: tuple[int, ...]
+) -> Any:
+    """Verify a device buffer the kernel reads or writes element by element.
+
+    Parameters, the diffusion factor, the save offsets, the record modes and
+    the provider's output buffers are all addressed by the kernel as flat
+    buffers of one dtype: their real dtype, shape and C-contiguity are checked
+    here so a buffer of another precision or a strided view can never reach the
+    launch.
+    """
+    if tuple(array.shape) != tuple(shape):
+        raise ValueError(
+            f"{label} must have shape {tuple(shape)}, got {tuple(array.shape)}"
+        )
+    if array.dtype != dtype:
+        raise ValueError(f"{label} must have dtype {dtype}, got {array.dtype}")
+    if not array.flags.c_contiguous:
+        raise ValueError(
+            f"{label} must be C-contiguous, got a strided buffer of shape "
+            f"{tuple(array.shape)}"
+        )
+    return array
 
 
 #: Physical noise layouts a fused chunk entry may declare (see

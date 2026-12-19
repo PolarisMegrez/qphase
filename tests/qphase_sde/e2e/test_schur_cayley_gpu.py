@@ -285,6 +285,42 @@ def test_a_guarded_block_is_solved_by_the_pivoted_fallback(
 @requires_cuda
 @pytest.mark.parametrize("model_name", sorted(BASE))
 @pytest.mark.parametrize("dtype", [np.complex128, np.complex64])
+def test_large_chi_does_not_cancel_a_small_frequency(model_name, dtype):
+    """The constant block keeps the centred form ``omega_a + 2 chi (|a|^2 - 1)``.
+
+    With ``|a|^2 = 1`` the Kerr shift vanishes exactly, so a small ``omega_a``
+    must survive a huge ``chi``: the old constant block formed
+    ``omega_a - 2 chi`` first and lost every bit of it (audit P1-2).  The three
+    amplitudes cover ``|a|^2 = 1`` and its neighbours, where the shift is real
+    and large instead of vanishing.
+    """
+    real = np.empty(0, dtype=dtype).real.dtype
+    eps = float(np.finfo(real).eps)
+    dt = 0.02
+    chi = 1e13 if dtype == np.complex128 else 1e5
+    relative = FORWARD[np.dtype(dtype).name]
+    for amplitude in (1.0, 1.0 - 5e-4, 1.0 + 5e-4):
+        state = np.array([[amplitude + 0.0j, 0.3 + 0.0j, 0.4 - 0.1j]], dtype=dtype)
+        noise = np.zeros((1, 6), dtype=real)
+        model = _model(model_name, {"chi": chi, "omega_a": 0.323})
+        lhs, _, expected = _reference(model, state.astype(np.complex128), dt, noise)
+        dy = _fused_step(
+            model_name, state, dt, noise, {"chi": chi, "omega_a": 0.323}
+        )
+        y_next = state.astype(np.complex128) + dy.astype(np.complex128)
+        conditioning = float(np.max(np.linalg.cond(lhs)))
+        magnitude = float(np.max(np.abs(expected)))
+        allowed = max(relative, 64.0 * conditioning * eps) * (1.0 + magnitude)
+        gap = float(np.max(np.abs(y_next - expected)))
+        assert gap <= allowed, (
+            f"{model_name}/chi={chi:g}/|a|={amplitude}: gap {gap:.3e} over "
+            f"{allowed:.3e} (conditioning {conditioning:.3e})"
+        )
+
+
+@requires_cuda
+@pytest.mark.parametrize("model_name", sorted(BASE))
+@pytest.mark.parametrize("dtype", [np.complex128, np.complex64])
 def test_the_chunk_reads_both_layouts_and_honours_saves_and_mode_subsets(
     model_name, dtype
 ):

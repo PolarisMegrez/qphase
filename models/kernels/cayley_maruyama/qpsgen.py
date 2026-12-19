@@ -14,6 +14,9 @@ from models.kernels.cupy_utils import (
     broadcast_param,
     compile_cached_kernel,
     get_lru_buffer,
+    require_kernel_buffer,
+    require_kernel_noise,
+    require_kernel_state,
     resolve_chunk_noise,
 )
 from models.kernels.cupy_utils import (
@@ -527,11 +530,21 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
             _LAUNCH_REFERENCES.pop(0)
 
     def _parameter_arrays(
-        self, params: dict[str, Any], n: int, dtype: Any
+        self, params: dict[str, Any], n: int, dtype: Any, label: str
     ) -> list[Any]:
-        return [broadcast_param(params[name], n, dtype) for name in self._generated[2]]
+        return [
+            require_kernel_buffer(
+                broadcast_param(params[name], n, dtype),
+                label=f"{label} parameter {name!r}",
+                dtype=dtype,
+                shape=(n,),
+            )
+            for name in self._generated[2]
+        ]
 
-    def _diffusion_factor(self, y: Any, params: dict[str, Any]) -> Any:
+    def _diffusion_factor(
+        self, y: Any, params: dict[str, Any], label: str = "qpsgen"
+    ) -> Any:
         import cupy as cp
 
         factor = cp.ascontiguousarray(self._model.diffusion(y, 0.0, params))
@@ -541,7 +554,12 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
                 "qpsgen diffusion factor must have shape "
                 f"{expected}; got {factor.shape}"
             )
-        return factor
+        return require_kernel_buffer(
+            factor,
+            label=f"{label} diffusion factor",
+            dtype=y.dtype,
+            shape=expected,
+        )
 
     def step(
         self,
@@ -555,30 +573,29 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
         del t, backend
         import cupy as cp
 
-        n = int(y.shape[0])
-        expected_state = (n, self.mode_count)
-        expected_noise = (n, 2 * self.mode_count)
-        if tuple(y.shape) != expected_state or tuple(noise.shape) != expected_noise:
-            raise ValueError(
-                f"{self.kernel_slug} Cayley step expects state {expected_state} "
-                f"and noise {expected_noise}; got {y.shape} and {noise.shape}"
-            )
-        rdtype = y.real.dtype
+        label = f"{self.kernel_slug} Cayley step"
+        n, rdtype = require_kernel_state(y, label=label, n_modes=self.mode_count)
+        d_w = require_kernel_noise(
+            noise, label=f"{label} noise", shape=(n, 2 * self.mode_count), rdtype=rdtype
+        )
+        parameters = self._parameter_arrays(params, n, rdtype, label)
+        diffusion_factor = self._diffusion_factor(y, params, label)
+        dy = require_kernel_buffer(
+            get_lru_buffer(
+                self._step_buffers,
+                self._step_buffer_keys,
+                (n, y.dtype),
+                lambda: cp.empty_like(y),
+            ),
+            label=f"{label} output",
+            dtype=y.dtype,
+            shape=(n, self.mode_count),
+        )
         source, ctype = _typed_source(
             self._generated[0], rdtype, f"{self.kernel_slug}_step"
         )
         kernel_name = f"{self.kernel_slug}_cayley_step"
         kernel = compile_cached_kernel(kernel_name, ctype, source)
-        parameters = self._parameter_arrays(params, n, rdtype)
-        d_w = cp.ascontiguousarray(noise, dtype=rdtype)
-        diffusion_factor = self._diffusion_factor(y, params)
-        key = (n, y.dtype)
-        dy = get_lru_buffer(
-            self._step_buffers,
-            self._step_buffer_keys,
-            key,
-            lambda: cp.empty_like(y),
-        )
         threads = 64
         kernel(
             ((n + threads - 1) // threads,),
@@ -613,17 +630,12 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
         del t, backend
         import cupy as cp
 
-        n = int(y.shape[0])
-        expected_state = (n, self.mode_count)
-        if tuple(y.shape) != expected_state:
-            raise ValueError(
-                f"{self.kernel_slug} Cayley chunk expects state {expected_state}; "
-                f"got {y.shape}"
-            )
+        label = f"{self.kernel_slug} Cayley chunk"
+        n, rdtype = require_kernel_state(y, label=label, n_modes=self.mode_count)
         noise_dim = 2 * self.mode_count
         layout_code, addressing, scale = resolve_chunk_noise(
             noise,
-            label=f"{self.kernel_slug} Cayley chunk",
+            label=label,
             n_steps=n_steps,
             n_rows=n,
             noise_dim=noise_dim,
@@ -638,17 +650,23 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
         if tuple(sorted(set(save_offsets))) != save_offsets:
             raise ValueError("save_offsets must be sorted and unique")
 
-        rdtype = y.real.dtype
-        source, ctype = _typed_source(
-            self._generated[1], rdtype, f"{self.kernel_slug}_chunk"
+        d_w = require_kernel_noise(
+            noise, label=f"{label} noise", shape=tuple(noise.shape), rdtype=rdtype
         )
-        kernel_name = f"{self.kernel_slug}_cayley_chunk"
-        kernel = compile_cached_kernel(kernel_name, ctype, source)
-        parameters = self._parameter_arrays(params, n, rdtype)
-        d_w = cp.ascontiguousarray(noise, dtype=rdtype)
-        diffusion_factor = self._diffusion_factor(y, params)
-        offsets = cp.asarray(save_offsets or (0,), dtype=cp.int32)
-        modes_device = cp.asarray(record_modes, dtype=cp.int32)
+        parameters = self._parameter_arrays(params, n, rdtype, label)
+        diffusion_factor = self._diffusion_factor(y, params, label)
+        offsets = require_kernel_buffer(
+            cp.asarray(save_offsets or (0,), dtype=cp.int32),
+            label=f"{label} save offsets",
+            dtype=cp.int32,
+            shape=(max(1, len(save_offsets)),),
+        )
+        modes_device = require_kernel_buffer(
+            cp.asarray(record_modes, dtype=cp.int32),
+            label=f"{label} record modes",
+            dtype=cp.int32,
+            shape=(len(record_modes),),
+        )
         n_saves = len(save_offsets)
         n_record_modes = len(record_modes)
         key = (n, n_saves, n_record_modes, y.dtype)
@@ -662,6 +680,23 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
             ),
             max_entries=1,
         )
+        require_kernel_buffer(
+            final_state,
+            label=f"{label} final state",
+            dtype=y.dtype,
+            shape=(n, self.mode_count),
+        )
+        require_kernel_buffer(
+            saved_storage,
+            label=f"{label} saved states",
+            dtype=y.dtype,
+            shape=(n, max(1, n_saves), n_record_modes),
+        )
+        source, ctype = _typed_source(
+            self._generated[1], rdtype, f"{self.kernel_slug}_chunk"
+        )
+        kernel_name = f"{self.kernel_slug}_cayley_chunk"
+        kernel = compile_cached_kernel(kernel_name, ctype, source)
         threads = 64
         kernel(
             ((n + threads - 1) // threads,),

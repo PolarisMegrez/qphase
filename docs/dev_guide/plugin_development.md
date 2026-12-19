@@ -633,7 +633,7 @@ the model class, inside that fingerprinted file:
 
 ```python
 class KerrFull3ModeModel(Kerr3ModeModel):
-    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v1"
+    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v2"
 ```
 
 Rules that go with it:

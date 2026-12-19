@@ -557,7 +557,7 @@ RawKernel wrapper 必须明确输出所有权和 stream 完成语义。尤其不
 
 ```python
 class KerrFull3ModeModel(Kerr3ModeModel):
-    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v1"
+    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v2"
 ```
 
 配套规则：

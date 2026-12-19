@@ -33,6 +33,9 @@ from models.kernels.cupy_utils import (
     broadcast_param,
     compile_cached_kernel,
     get_lru_buffer,
+    require_kernel_buffer,
+    require_kernel_noise,
+    require_kernel_state,
     resolve_chunk_noise,
 )
 from models.kernels.cupy_utils import (
@@ -66,10 +69,11 @@ static __device__ __forceinline__ void kerr_full3_setup_$S$(
 ) {
     $T$ half_dt = ($T$)0.5 * dt;
     s3_constants_$S$* k = &constants->schur;
-    // L[0,0] = 1 + h gamma_a/4 + i (h/2) (omega_a + 2 chi (|a|^2 - 1))
+    // L[0,0] = 1 + h gamma_a/4 + i (h/2) (omega_a + 2 chi (|a|^2 - 1)):
+    // the frequency shift keeps the shape of the model expression, so a
+    // large chi never cancels a small omega_a out of the constant part.
     k->ell0 = s3_make_$S$(
-        ($T$)1.0 + half_dt * gamma_a / ($T$)2.0,
-        half_dt * (omega_a - ($T$)2.0 * chi)
+        ($T$)1.0 + half_dt * gamma_a / ($T$)2.0, half_dt * omega_a
     );
     k->lin = s3_make_$S$(($T$)0.0, half_dt * ($T$)2.0 * chi);
     k->b0 = s3_make_$S$(($T$)0.0, half_dt * g_ab);
@@ -338,6 +342,20 @@ class KerrFull3ModeCayleyCuPyKernel(ModelKernelPlugin):
         if len(self._launch_references) > 4:
             self._launch_references.pop(0)
 
+    def _parameters(
+        self, params: dict[str, Any], n: int, rdtype: Any, label: str
+    ) -> list[Any]:
+        """Return the ten per-row parameter vectors the kernel reads."""
+        return [
+            require_kernel_buffer(
+                broadcast_param(params.get(name, 0.0), n, rdtype),
+                label=f"{label} parameter {name!r}",
+                dtype=rdtype,
+                shape=(n,),
+            )
+            for name in _PARAMETER_NAMES
+        ]
+
     def step(
         self,
         y: Any,
@@ -351,30 +369,25 @@ class KerrFull3ModeCayleyCuPyKernel(ModelKernelPlugin):
         del t, backend
         import cupy as cp
 
-        n = int(y.shape[0])
-        if tuple(y.shape) != (n, 3):
-            raise ValueError(
-                f"KerrFull3 Cayley kernel expects state shape (n, 3), got {y.shape}"
-            )
-        if tuple(noise.shape) != (n, 6):
-            raise ValueError(
-                "KerrFull3 Cayley kernel expects noise shape (n, 6), got "
-                f"{noise.shape}"
-            )
-        rdtype = y.real.dtype
+        label = "KerrFull3 Cayley step"
+        n, rdtype = require_kernel_state(y, label=label, n_modes=3)
+        d_w = require_kernel_noise(
+            noise, label=f"{label} noise", shape=(n, 6), rdtype=rdtype
+        )
+        params_device = self._parameters(params, n, rdtype, label)
+        dy = require_kernel_buffer(
+            get_lru_buffer(
+                self._step_buffers,
+                self._step_buffer_keys,
+                (n, y.dtype),
+                lambda: cp.empty_like(y),
+            ),
+            label=f"{label} output",
+            dtype=y.dtype,
+            shape=(n, 3),
+        )
         source, ctype = _typed_source(_STEP_SOURCE, rdtype, "step")
         kernel = compile_cached_kernel("kerr_full_3mode_cayley_step", ctype, source)
-        params_device = [
-            broadcast_param(params.get(name, 0.0), n, rdtype)
-            for name in _PARAMETER_NAMES
-        ]
-        d_w = cp.asarray(noise, dtype=rdtype)
-        dy = get_lru_buffer(
-            self._step_buffers,
-            self._step_buffer_keys,
-            (n, y.dtype),
-            lambda: cp.empty_like(y),
-        )
         threads = 64
         kernel(
             ((n + threads - 1) // threads,),
@@ -402,11 +415,8 @@ class KerrFull3ModeCayleyCuPyKernel(ModelKernelPlugin):
         del t, backend
         import cupy as cp
 
-        n = int(y.shape[0])
-        if tuple(y.shape) != (n, 3):
-            raise ValueError(
-                f"KerrFull3 Cayley kernel expects state shape (n, 3), got {y.shape}"
-            )
+        label = "KerrFull3 Cayley chunk"
+        n, rdtype = require_kernel_state(y, label=label, n_modes=3)
         if not record_modes or len(set(record_modes)) != len(record_modes):
             raise ValueError("record_modes must be non-empty and unique")
         if any(mode not in (0, 1, 2) for mode in record_modes):
@@ -415,7 +425,7 @@ class KerrFull3ModeCayleyCuPyKernel(ModelKernelPlugin):
             )
         layout_code, addressing, scale = resolve_chunk_noise(
             noise,
-            label="KerrFull3 Cayley chunk",
+            label=label,
             n_steps=n_steps,
             n_rows=n,
             noise_dim=6,
@@ -426,16 +436,25 @@ class KerrFull3ModeCayleyCuPyKernel(ModelKernelPlugin):
         if tuple(sorted(set(save_offsets))) != save_offsets:
             raise ValueError("save_offsets must be sorted and unique")
 
-        rdtype = y.real.dtype
-        source, ctype = _typed_source(_CHUNK_SOURCE, rdtype, "chunk")
-        kernel = compile_cached_kernel("kerr_full_3mode_cayley_chunk", ctype, source)
-        params_device = [
-            broadcast_param(params.get(name, 0.0), n, rdtype)
-            for name in _PARAMETER_NAMES
-        ]
-        d_w = cp.asarray(noise, dtype=rdtype)
-        offsets = cp.asarray(save_offsets or (0,), dtype=cp.int32)
-        modes_device = cp.asarray(record_modes, dtype=cp.int32)
+        d_w = require_kernel_noise(
+            noise,
+            label=f"{label} noise",
+            shape=tuple(noise.shape),
+            rdtype=rdtype,
+        )
+        params_device = self._parameters(params, n, rdtype, label)
+        offsets = require_kernel_buffer(
+            cp.asarray(save_offsets or (0,), dtype=cp.int32),
+            label=f"{label} save offsets",
+            dtype=cp.int32,
+            shape=(max(1, len(save_offsets)),),
+        )
+        modes_device = require_kernel_buffer(
+            cp.asarray(record_modes, dtype=cp.int32),
+            label=f"{label} record modes",
+            dtype=cp.int32,
+            shape=(len(record_modes),),
+        )
         n_saves = len(save_offsets)
         n_record_modes = len(record_modes)
         key = (n, n_saves, n_record_modes, y.dtype)
@@ -449,6 +468,20 @@ class KerrFull3ModeCayleyCuPyKernel(ModelKernelPlugin):
             ),
             max_entries=1,
         )
+        require_kernel_buffer(
+            final_state,
+            label=f"{label} final state",
+            dtype=y.dtype,
+            shape=(n, 3),
+        )
+        require_kernel_buffer(
+            saved_storage,
+            label=f"{label} saved states",
+            dtype=y.dtype,
+            shape=(n, max(1, n_saves), n_record_modes),
+        )
+        source, ctype = _typed_source(_CHUNK_SOURCE, rdtype, "chunk")
+        kernel = compile_cached_kernel("kerr_full_3mode_cayley_chunk", ctype, source)
         threads = 64
         kernel(
             ((n + threads - 1) // threads,),

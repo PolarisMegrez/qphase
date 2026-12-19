@@ -68,7 +68,16 @@ from qphase_sde.state import TrajectorySet
 
 
 class TrajectoryDivergenceError(RuntimeError):
-    """Raised when an SDE trajectory leaves a configured state-norm bound."""
+    """Raised when the solve state of a batch is not usable any more.
+
+    Two criteria of the state guard raise it, and they are deliberately not the
+    same one: the solve state became **non-finite** (a singular Cayley matrix
+    divided by a vanishing pivoted element, or the state overflowed) — that
+    fails the batch whether or not a physical bound is configured — and the
+    optional physical bound ``max_state_norm`` was exceeded.  A ``NaN`` in a
+    published *statistic* is not a failure of this kind: an undefined quantity,
+    such as the SEM of a single sample, is allowed to be ``NaN``.
+    """
 
 
 def _mode_selection(
@@ -250,6 +259,11 @@ def _prepare_run(
     )
     if state_norm_limit is not None:
         _check_state_norm(y, t0, state_norm_limit)
+    else:
+        # The initial state is the first solve input of the pass: a non-finite
+        # one fails the batch before a kernel is launched, with or without a
+        # configured physical bound.
+        _check_state_finite(y, t0)
 
     # Setup RNG if not pre-configured
     if rng is None:
@@ -599,7 +613,10 @@ class _FixedStepAdvancer:
         self.y = result.final_state
         self.k = self.k + n_steps
         self.t = self.t0 + self.k * self.dt
-        self._state_norm_check()
+        # One integration call is one boundary: the chunk's result is about to
+        # be handed on, so its solve state is guarded here.  Nothing is
+        # synchronized inside the chunk.
+        self.guard_state(boundary=True)
         samples = result.saved_states
         if target is not None:
             if len(offsets):
@@ -650,20 +667,42 @@ class _FixedStepAdvancer:
                 dest[:, cursor, :] = self.y[:, list(columns)]
                 cursor += 1
                 next_offset = int(offsets[cursor]) if cursor < n_saved else 0
-            # A chunk of fixed steps must not skip the configured check steps:
-            # the guard fires at its own integer cadence, exactly as it did
-            # when the loop advanced one step per iteration.
-            if self.state_norm_limit is not None:
-                self._state_norm_check()
+            # A chunk of fixed steps must not skip the guard steps: the state
+            # guard fires at its own integer cadence, exactly as it did when
+            # the loop advanced one step per iteration.  Between two cadence
+            # steps the loop stays on the device.
+            self.guard_state(boundary=False)
         return dest
 
-    def _state_norm_check(self) -> None:
-        """Apply the configured state-norm guard at its integer cadence."""
+    def guard_state(self, *, boundary: bool) -> None:
+        """Guard the solve state of the batch, without a sync per step.
+
+        The two criteria of the guard are not the same thing (see
+        :class:`TrajectoryDivergenceError`):
+
+        * a **non-finite solve state** fails the batch whether or not a
+          physical bound is configured.  The device reduces the state to its
+          largest row norm and only that scalar is read back, at a boundary
+          that already consumes a result: ``boundary=True`` is one fused chunk
+          (its result is about to be delivered), and a step-by-step run checks
+          at the configured integer cadence and at its last step;
+        * the optional physical bound ``max_state_norm`` is applied at its own
+          integer cadence.  The fused chunk is clamped to that cadence by the
+          caller, so the bound is never skipped either.
+
+        ``state_check_interval_steps`` therefore also bounds how late a
+        non-finite step state is caught on a step-by-step path; the fused path
+        catches it at the end of the chunk that produced it.
+        """
         limit = self.state_norm_limit
-        if limit is None:
-            return
-        if self.k >= self.next_state_check_step or self.k >= self.steps:
+        due = self.k >= self.next_state_check_step or self.k >= self.steps
+        if limit is not None and due:
             _check_state_norm(self.y, self.t, limit)
+        elif boundary or due:
+            _check_state_finite(self.y, self.t)
+        else:
+            return
+        if due:
             self.next_state_check_step = (
                 self.k // self.state_check_interval + 1
             ) * self.state_check_interval
@@ -1012,13 +1051,9 @@ def run_sde(
             advancer.t = float(t_next)
             current_dt = float(next_dt)
             advancer.k = k0 + 1
-            if setup.state_norm_limit is not None and (
-                advancer.k >= advancer.next_state_check_step or advancer.k >= steps
-            ):
-                _check_state_norm(advancer.y, advancer.t, setup.state_norm_limit)
-                advancer.next_state_check_step = (
-                    advancer.k // setup.state_check_interval + 1
-                ) * setup.state_check_interval
+            # An adaptive step is one step: the guard follows its integer
+            # cadence and the last step, never a synchronization per step.
+            advancer.guard_state(boundary=False)
             # Under adaptive stepping the step grid is error-controlled rather
             # than integer, so a due sample is interpolated at its physical time.
             while filled < n_keep:
@@ -1729,11 +1764,41 @@ def _state_on_backend(backend: Any, value: Any, dtype: str) -> Any:
     return backend.asarray(np.asarray(value), dtype=np.dtype(dtype))
 
 
-def _check_state_norm(y: Any, t: float, limit: float) -> None:
-    """Fail before downstream analysis when a trajectory has escaped."""
+def _max_state_norm(y: Any) -> float:
+    """Return the largest row norm of one state as a host float.
+
+    The reduction runs on the device; only the scalar crosses back, so the
+    caller pays one synchronization at the boundary that consumes it and never
+    one per integration step.
+    """
     xp = get_xp(y)
     squared_norm = xp.sum(xp.abs(y) ** 2, axis=-1)
-    max_norm = float(np.asarray(convert_to_numpy(xp.sqrt(xp.max(squared_norm)))).item())
+    return float(np.asarray(convert_to_numpy(xp.sqrt(xp.max(squared_norm)))).item())
+
+
+def _check_state_finite(y: Any, t: float) -> None:
+    """Fail when the solve state is not finite, whatever the bound is.
+
+    A non-finite state means the solve failed (the pivoted fallback divided by
+    a vanishing element, or the state overflowed).  Every later state and every
+    sample of the batch inherits it, so the batch fails here instead of
+    publishing products computed from it.  This criterion is independent of
+    ``max_state_norm``: it holds when no physical bound is configured.  A
+    ``NaN`` in a statistic is not covered by it — an undefined statistic is
+    allowed to be ``NaN``.
+    """
+    max_norm = _max_state_norm(y)
+    if not np.isfinite(max_norm):
+        raise TrajectoryDivergenceError(
+            "SDE solve produced a non-finite state at "
+            f"t={t:.9g}: max ||y||={max_norm:.9g}. No downstream analysis was "
+            "produced because the trajectory ensemble is not finite."
+        )
+
+
+def _check_state_norm(y: Any, t: float, limit: float) -> None:
+    """Fail before downstream analysis when a trajectory has escaped."""
+    max_norm = _max_state_norm(y)
     if not np.isfinite(max_norm) or max_norm > limit:
         raise TrajectoryDivergenceError(
             "SDE trajectory escaped the configured state bound at "

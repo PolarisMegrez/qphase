@@ -56,7 +56,7 @@ def _cayley_provider(model: Any) -> Any:
 @pytest.mark.parametrize("name", ["kerr_full_3mode", "collective_loss_kerr_3mode"])
 def test_the_models_declare_their_numerical_implementation_version(name):
     model = _model(name)
-    assert model.numerical_implementation_version == "cayley-schur3-v1"
+    assert model.numerical_implementation_version == "cayley-schur3-v2"
 
 
 @pytest.mark.parametrize("name", ["kerr_full_3mode", "collective_loss_kerr_3mode"])
@@ -133,7 +133,9 @@ def test_the_collective_loss_source_keeps_its_physics_and_noise_convention():
         assert "kappa_bright" not in source  # they are the parameters p7..p9
         assert "(1.0/4.0)*half_dt*(p8 + p9) + 1" in source
         assert "(1.0/4.0)*half_dt*(p8 - p9)" in source
-        assert "s3_make_$S$(-1.0/2.0*half_dt*p7 + 1, half_dt*(p0 - 2*p3))" in source
+        assert "s3_make_$S$(-1.0/2.0*half_dt*p7 + 1, half_dt*p0)" in source
+        # the frequency shift rides with |a|^2 - 1, not with the constant
+        assert "s3_make_$S$(0, 2*half_dt*p3)" in source
         # one sqrt(2) convention, applied to the deviates, as before
         assert "noise[0] * inv_sqrt_two" in source
         assert "diffusion_factor[0]" in source
@@ -266,6 +268,8 @@ def test_the_constant_block_split_accepts_the_model_shape():
     assert slope == -2 * __import__("sympy").I * __import__("sympy").Symbol(
         "p3", real=True
     )
+    # M[0,0](|a|^2 = 1) is the constant part: the Kerr shift cancels here
+    assert base.subs({s: 0 for s in coordinates}) == base
     assert sorted(constant) == [
         (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2),
     ]

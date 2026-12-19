@@ -44,7 +44,7 @@ class CollectiveLossKerr3ModeModel(QPSGenBackedSDEModel):
     #: checkpoint identity of the model is the sha256 of this file, so a new
     #: value (and the edit that carries it) invalidates old snapshots instead
     #: of letting them resume into another numerical path.
-    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v1"
+    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v2"
 
     def kernel_plugins(self) -> Iterable[ModelKernelPlugin]:
         return (CollectiveLossKerr3ModeCayleyCuPyKernel(self),)

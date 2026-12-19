@@ -396,47 +396,90 @@ def test_a_consumer_that_declares_retention_gets_a_bounded_owned_history():
 def test_host_transfers_do_not_grow_with_the_chunk_count(monkeypatch):
     """The epoch accumulators stay on the device; only finalize copies home.
 
-    What is counted is the number of calls to the monitored host-conversion
-    entry points (``qphase_sde.analyser.moment_statistics_stream.convert_to_numpy``
-    and ``qphase_sde.runtime.simulation_loop.convert_to_numpy``), not every
-    synchronization of the whole CUDA execution: the state-norm guard and the
-    observer checks are separate documented sync points.
+    What is counted is the number of calls to the analyser's host-conversion
+    entry point (``qphase_sde.analyser.moment_statistics_stream.convert_to_numpy``),
+    not every synchronization of the whole CUDA execution: the state guard
+    (``qphase_sde.runtime.simulation_loop.convert_to_numpy``, one reduction per
+    chunk boundary) and the observer checks are separate documented sync
+    points, and the guard's own count is asserted separately below.
     """
     import qphase_sde.analyser.moment_statistics_stream as stream_module
     import qphase_sde.runtime.simulation_loop as loop_module
 
-    counter = {"calls": 0}
+    analyser = {"calls": 0}
+    runtime = {"calls": 0}
     real_convert = stream_module.convert_to_numpy
     real_loop_convert = loop_module.convert_to_numpy
 
     def counting_convert(value):
-        counter["calls"] += 1
+        analyser["calls"] += 1
         return real_convert(value)
 
     def counting_loop_convert(value):
-        counter["calls"] += 1
+        runtime["calls"] += 1
         return real_loop_convert(value)
 
     monkeypatch.setattr(stream_module, "convert_to_numpy", counting_convert)
     monkeypatch.setattr(loop_module, "convert_to_numpy", counting_loop_convert)
 
     totals = {}
+    guards = {}
     for chunk_steps in (1, 4, 8):
-        counter["calls"] = 0
+        analyser["calls"] = 0
+        runtime["calls"] = 0
         bundle = _run(
             streaming="required",
             integrator=_CountingCayley(chunk_steps=chunk_steps),
         )
-        totals[chunk_steps] = counter["calls"]
+        totals[chunk_steps] = analyser["calls"]
+        guards[chunk_steps] = runtime["calls"]
         chunks = int(bundle.metadata["execution_plan"]["time_plan"]["time_chunk_count"])
         assert chunks == {1: 8, 4: 2, 8: 1}[chunk_steps]
         assert int(bundle.products["moments"].handle("n_samples").materialize()) == 9
+        # the solve state is guarded once per chunk boundary, plus the initial
+        # state — never once per integration step
+        assert 2 <= guards[chunk_steps] <= chunks + 1
 
-    # Eight chunks call the monitored conversion entry points exactly as often
+    # Eight chunks call the analyser's conversion entry point exactly as often
     # as one chunk: that call count is a property of the finalize boundary,
     # not of the chunking (it is not a count of all CUDA synchronizations).
     assert totals[1] == totals[4] == totals[8]
     assert totals[1] <= 8
+
+
+@requires_cuda
+def test_the_finiteness_guard_runs_once_per_chunk_without_any_bound(monkeypatch):
+    """A solve state that is not finite fails the batch with no bound set.
+
+    The criterion is independent of ``max_state_norm``: the device reduces the
+    state to its largest row norm once per chunk boundary and the runtime reads
+    only that scalar, so the sync count follows the chunks and never the
+    integration steps.
+    """
+    import qphase_sde.runtime.simulation_loop as loop_module
+
+    checks = {"count": 0}
+    real_guard = loop_module._check_state_finite
+
+    def counting_guard(*args, **kwargs):
+        checks["count"] += 1
+        return real_guard(*args, **kwargs)
+
+    monkeypatch.setattr(loop_module, "_check_state_finite", counting_guard)
+    for chunk_steps, chunks in ((1, 8), (4, 2), (8, 1)):
+        checks["count"] = 0
+        bundle = _run(
+            streaming="required",
+            integrator=_CountingCayley(chunk_steps=chunk_steps),
+        )
+        assert (
+            int(bundle.metadata["execution_plan"]["time_plan"]["time_chunk_count"])
+            == chunks
+        )
+        # the initial state plus one reduction per chunk boundary; a
+        # step-by-step run keeps to the configured cadence, never per step
+        expected = 2 if chunk_steps == 1 else chunks + 1
+        assert checks["count"] == expected, (chunk_steps, checks["count"])
 
 
 @requires_cuda

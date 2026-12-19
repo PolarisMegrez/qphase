@@ -42,8 +42,8 @@ def _complex_pair(expression: Any) -> str:
 def _constant_blocks(drift: Any, coordinates: tuple[Any, ...]) -> tuple[Any, Any, dict]:
     """Split the generated ``M`` into the moving ``M[0,0]`` and the constants.
 
-    Returns ``(base, slope, constant)``: ``M[0,0] = base + slope |a|^2`` with
-    both parts free of the state, and ``constant[(row, column)]`` for the eight
+    Returns ``(base, slope, constant)``: ``M[0,0] = base + slope (|a|^2 - 1)``
+    with both parts free of the state, and ``constant[(row, column)]`` for the eight
     remaining entries.  A model whose generated matrix does not have this shape
     is refused here instead of being reduced wrongly.
     """
@@ -56,14 +56,14 @@ def _constant_blocks(drift: Any, coordinates: tuple[Any, ...]) -> tuple[Any, Any
         for column in range(_MODE_COUNT):
             value = sp.expand_complex(drift[row, column])
             if (row, column) == (0, 0):
-                base = value.subs(amplitude, 0)
+                base = value.subs(amplitude, 1)
                 slope = sp.expand(value.diff(amplitude))
                 if base.free_symbols & state or slope.free_symbols & state:
                     raise ValueError(
                         "the Schur path needs M[0,0] affine in |a|^2 with "
                         "state-free coefficients"
                     )
-                if sp.expand(value - (base + slope * amplitude)) != 0:
+                if sp.expand(value - (base + slope * (amplitude - 1))) != 0:
                     raise ValueError(
                         "the Schur path needs M[0,0] to be affine in |a|^2"
                     )

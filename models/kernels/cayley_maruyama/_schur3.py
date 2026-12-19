@@ -26,12 +26,20 @@ at all; both compare the amplification of one rounding unit against
 ``eps**(1/4)`` (:data:`GUARD_LIMIT_RATIO`, ``2**-13`` for double, ``2**-5.75``
 for float):
 
-* the 2x2 block must satisfy ``|det D|^2 > limit^2 * (max|d_ij|^2)^2``, so the
-  explicitly inverted ``D`` keeps a relative error below ``eps**(3/4)``
-  (:func:`prepare`);
+* the 2x2 block must satisfy ``|det D|^2 > limit^2 * (max|d_ij|^2)^2``, which
+  bounds the amplification ``max|d|^2 / |det D|`` of the explicitly inverted
+  ``D`` by ``1 / limit`` (:func:`prepare`);
 * the Schur complement must satisfy ``|s|^2 > 2 * limit^2 * (|ell|^2 + |rho|^2)``
-  (the factor 2 replaces ``|ell| + |rho|`` by the squared-magnitude bound), so
-  forming ``s`` amplifies rounding by less than ``eps**(-3/4)``.
+  (the factor 2 replaces ``|ell| + |rho|`` by the squared-magnitude bound), which
+  bounds the amplification of forming ``s`` by ``1 / limit``.
+
+The thresholds bound those two amplification factors (one order of the
+rounding error of the reduced quantities, ``eps * (1 / limit) = eps**(3/4)``);
+they are not a strict bound on the relative error of the inverse or of the
+final state, which also depends on the conditioning of the full matrix.  The
+accepted range is deliberately wide: over a wide sample of physical parameter
+sets, step lengths and states both ratios sit more than three orders of
+magnitude above the threshold, so the reduction is always the path taken there.
 
 Beyond either condition the *same* equation is solved from the *same* state and
 the *same* noise with partial pivoting on the full 3x3 matrix — never by
@@ -62,7 +70,7 @@ GUARD_LIMIT_RATIO: dict[str, float] = {
 SCHUR3_DEVICE_SOURCE = r"""
 // ---------------------------------------------------------------------------
 // Private Schur-complement step of the three-mode Cayley equation.
-// L = [[ell, B], [C, D]] with ell = ell0 + lin * |a|^2.  See the Python module
+// L = [[ell, B], [C, D]] with ell = ell0 + lin * (|a|^2 - 1).  See the Python module
 // docstring for the reduction and for the two guards.
 // ---------------------------------------------------------------------------
 static __device__ __forceinline__ $T$ s3_abssq_$S$($CT$ v) {
@@ -253,7 +261,9 @@ static __device__ __forceinline__ void s3_solve_$S$(
     $CT$* out1,
     $CT$* out2
 ) {
-    $CT$ ell = s3_add_$S$(k->ell0, s3_scale_$S$(k->lin, amplitude));
+    $CT$ ell = s3_add_$S$(
+        k->ell0, s3_scale_$S$(k->lin, amplitude - ($T$)1.0)
+    );
     $CT$ s = s3_sub_$S$(ell, k->rho);
     $T$ limit = s3_limit_$S$();
     $T$ scale2 = s3_abssq_$S$(ell) + s3_abssq_$S$(k->rho);
