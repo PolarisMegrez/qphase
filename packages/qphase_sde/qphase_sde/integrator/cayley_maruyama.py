@@ -10,6 +10,7 @@ from qphase.core.protocols import PluginConfigBase
 from qphase_sde.integrator.base import ChunkStepResult, Integrator
 from qphase_sde.model import SDEModel
 from qphase_sde.numerics import ops
+from qphase_sde.numerics.noise_layout import STEP_TRAJECTORY
 
 __all__ = ["CayleyMaruyama", "CayleyMaruyamaConfig"]
 
@@ -151,6 +152,24 @@ class CayleyMaruyama(Integrator):
         supports = getattr(model, "supports_fused_chunk", None)
         return callable(supports) and bool(supports(self.name, backend))
 
+    def chunk_noise_capability(
+        self, model: Any, backend: BackendBase
+    ) -> tuple[str, bool]:
+        """Return the noise convention of the model's fused chunk entry.
+
+        The integrator is the layer that owns the call into the model, so it is
+        the layer that answers which physical noise layout and which in-kernel
+        scaling the model's fused chunk entry accepts. A model without the
+        declaration keeps the historical ``(C, B, Z)`` block.
+        """
+        if not self.supports_chunk_step(model, backend):
+            return STEP_TRAJECTORY, False
+        query = getattr(model, "fused_chunk_noise", None)
+        if not callable(query):
+            return STEP_TRAJECTORY, False
+        layout, applies_scale = query(self.name, backend)
+        return str(layout), bool(applies_scale)
+
     def step_chunk(
         self,
         y: Any,
@@ -163,10 +182,12 @@ class CayleyMaruyama(Integrator):
         n_steps: int,
         save_offsets: tuple[int, ...],
         record_modes: tuple[int, ...],
+        noise_layout: Any | None = None,
     ) -> ChunkStepResult:
         """Advance a model-provided fused chunk."""
         if not self.supports_chunk_step(model, backend):
             raise RuntimeError("fused Cayley-Maruyama chunk path is unavailable")
+        extra = {} if noise_layout is None else {"noise_layout": noise_layout}
         final_state, saved_states = model.fused_step_chunk(
             self.name,
             y,
@@ -178,6 +199,7 @@ class CayleyMaruyama(Integrator):
             n_steps=n_steps,
             save_offsets=save_offsets,
             record_modes=record_modes,
+            **extra,
         )
         return ChunkStepResult(final_state=final_state, saved_states=saved_states)
 

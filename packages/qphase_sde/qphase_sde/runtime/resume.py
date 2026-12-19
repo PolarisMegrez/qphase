@@ -88,6 +88,8 @@ from typing import Any
 import numpy as np
 from qphase.core.errors import ErrorCode, QPhaseRuntimeError
 
+from qphase_sde.planning.plans import balanced_intervals, batch_intervals
+
 __all__ = [
     "NON_SCIENTIFIC_WHITELIST",
     "SDE_RESUME_ALGORITHM",
@@ -106,11 +108,14 @@ __all__ = [
     "verify_staged_refs",
 ]
 
-#: Protocol of the snapshot record written by this build.
-SDE_SNAPSHOT_PROTOCOL: str = "qphase_sde.snapshot/1"
+#: Protocol of the snapshot record written by this build. Version 2 records the
+#: balanced scan split and the physical noise layout of the frozen plans: a
+#: generation written before M11 names work units of a fixed-stride tiling and
+#: is refused instead of being re-sliced.
+SDE_SNAPSHOT_PROTOCOL: str = "qphase_sde.snapshot/2"
 
 #: Algorithm that produced the cursor and the reducer state.
-SDE_RESUME_ALGORITHM: str = "qphase_sde.resume/1"
+SDE_RESUME_ALGORITHM: str = "qphase_sde.resume/2"
 
 #: Committed keys of one generation (the staged tile keys use a prefix).
 SNAPSHOT_KEYS: tuple[str, ...] = (
@@ -332,13 +337,29 @@ def layout_payload(plan: Any) -> dict[str, Any]:
     A resume that would run the same science under a different tile, batch or
     chunk geometry is refused: the committed cursor names absolute work units
     of the *committed* layout, and a changed layout would silently re-slice
-    them.
+    them. The scan and trajectory splits are recorded as the intervals
+    themselves, not as a largest-tile size: two plans whose largest tile, total
+    tile count and batch count agree but whose boundaries differ cover other
+    absolute scan points and are different layouts.
     """
+    scan_size = int(getattr(plan, "scan_size", 1))
+    tile_count = int(plan.tile_count)
     return {
         "tile_size": int(plan.scan_tile_size),
-        "tile_count": int(plan.tile_count),
+        "tile_count": tile_count,
+        "tile_intervals": [
+            [int(start), int(stop)]
+            for start, stop in balanced_intervals(scan_size, tile_count)
+        ],
         "trajectory_batch_size": int(plan.trajectory_batch_size),
         "trajectory_batch_count": int(plan.trajectory_batch_count),
+        "trajectory_batch_intervals": [
+            [int(start), int(stop)]
+            for start, stop in batch_intervals(
+                int(getattr(plan, "n_traj_per_point", plan.trajectory_batch_size)),
+                int(plan.trajectory_batch_size),
+            )
+        ],
         "logical_rng_group_size": int(plan.logical_rng_group_size),
         "chunk_steps": int(plan.chunk_steps),
         "time_chunk_steps": (

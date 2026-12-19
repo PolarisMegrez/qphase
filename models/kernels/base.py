@@ -23,6 +23,18 @@ class ModelKernelPlugin(ABC):
     backend_name: ClassVar[str]
     operations: ClassVar[frozenset[str]]
     config_schema: ClassVar[type[ModelKernelConfig]] = ModelKernelConfig
+    #: Physical addressing the fused chunk entry reads out of its noise input.
+    #: ``step_trajectory`` is the historical ``(C, B, Z)`` block; a provider
+    #: that declares ``logical_group_block`` reads one contiguous
+    #: ``(C, c_g, Z)`` block per logical RNG group instead and accepts the
+    #: addressing descriptor the runtime hands it. Providers that declare
+    #: nothing keep the historical convention; the runtime never sends a
+    #: descriptor they did not ask for.
+    chunk_noise_layout: ClassVar[str] = "step_trajectory"
+    #: Whether the fused chunk entry applies the ``sqrt(dt)`` scale itself.
+    #: It must multiply the raw deviate before the diffusion factor, in the
+    #: same order the engine used, so the Wiener increment stays bit-identical.
+    chunk_noise_scale: ClassVar[bool] = False
 
     def __init__(self, config: ModelKernelConfig | None = None, **kwargs: Any) -> None:
         if config is not None and kwargs:
@@ -33,6 +45,10 @@ class ModelKernelPlugin(ABC):
             raise TypeError(
                 "kernel plugins must declare scheme, backend, and operations"
             )
+
+    def chunk_noise_capability(self) -> tuple[str, bool]:
+        """Return the declared ``(layout, applies_scale)`` of this provider."""
+        return str(self.chunk_noise_layout), bool(self.chunk_noise_scale)
 
     def release_device_buffers(self) -> None:
         """Drop device buffers this provider retains between calls.
@@ -87,3 +103,22 @@ class ModelKernelRegistry:
         except (AttributeError, LookupError, TypeError):
             return False
         return True
+
+    def noise_capability(
+        self, scheme: str, backend: Any, operation: str
+    ) -> tuple[str, bool]:
+        """Return the provider's declared noise convention for one operation.
+
+        An operation no provider implements, or a provider that declares
+        nothing, answers the historical convention.
+        """
+        try:
+            provider = self.resolve(scheme, backend, operation)
+        except (AttributeError, LookupError, TypeError):
+            return "step_trajectory", False
+        owner = getattr(provider, "__self__", None)
+        query = getattr(owner, "chunk_noise_capability", None)
+        if not callable(query):
+            return "step_trajectory", False
+        layout, applies_scale = query()
+        return str(layout), bool(applies_scale)

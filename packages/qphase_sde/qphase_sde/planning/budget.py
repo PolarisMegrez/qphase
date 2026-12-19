@@ -217,6 +217,7 @@ def chunk_working_entries(
     rng_handle_host_bytes: int = 0,
     rng_handle_device_bytes: int = 0,
     rng_handle_note: str = "",
+    rng_group_block_layout: bool = False,
 ) -> tuple[MemoryEntry, ...]:
     """Return the simultaneously live working objects of one scan point.
 
@@ -402,18 +403,44 @@ def chunk_working_entries(
                 "is shifted for a chunk shorter than its capacity, B*(L+1)*D",
             )
         )
-    entries.append(
-        place(
-            time_chunk_steps * min(batch, max(1, group_size)) * noise_dim * real_bytes,
-            "rng.randn_fallback_temp",
-            RNG,
-            "non-contiguous per-group fill: the randn_into fallback "
-            "standard_normal(...) temporary of one logical group's shape "
-            "(C*min(B,group)*Z); groups are filled one at a time, so one "
-            "temporary is shared across the tile",
-            per_point=False,
+    if rng_group_block_layout:
+        # The fused provider reads one contiguous block per logical RNG group,
+        # so every generator writes its own block in place: the per-group
+        # strided-fill temporary does not exist, and neither does a second
+        # noise copy or an offset table (the addressing is closed-form). The
+        # buffer itself is the ``rng.noise_normal`` entry above.
+        entries.append(
+            MemoryEntry(
+                source=RNG,
+                item="rng.group_block_layout",
+                device_bytes=0,
+                host_bytes=0,
+                note=(
+                    "the fused chunk entry declared the logical-group block "
+                    "noise layout: each generator fills its own contiguous "
+                    "(C, c_g, Z) block, so no per-group temporary and no "
+                    "layout copy exists; the bytes are the rng.noise_normal "
+                    "block"
+                ),
+                per_point=False,
+            )
         )
-    )
+    else:
+        entries.append(
+            place(
+                time_chunk_steps
+                * min(batch, max(1, group_size))
+                * noise_dim
+                * real_bytes,
+                "rng.randn_fallback_temp",
+                RNG,
+                "non-contiguous per-group fill: the randn_into fallback "
+                "standard_normal(...) temporary of one logical group's shape "
+                "(C*min(B,group)*Z); groups are filled one at a time, so one "
+                "temporary is shared across the tile",
+                per_point=False,
+            )
+        )
     if int(column_map_channels) > 0 and int(column_map_itemsize) > 0:
         entries.append(
             place(

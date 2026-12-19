@@ -60,9 +60,20 @@ class ChunkIntegrator(Protocol):
     ``save_offsets`` may be empty when a chunk lies entirely inside a warm-up
     interval. Implementations must still advance the final state and return a
     saved-state array with a zero-length sample axis.
+
+    ``noise_layout`` is passed only when the model's fused chunk entry declared
+    the physical noise addressing it reads (see
+    :mod:`qphase_sde.numerics.noise_layout`); an integrator that does not
+    implement ``chunk_noise_capability`` receives the historical convention,
+    which is one ``(C, B, Z)`` standard-normal block already scaled by
+    ``sqrt(dt)``.
     """
 
     def supports_chunk_step(self, model: Any, backend: Any) -> bool: ...
+
+    def chunk_noise_capability(self, model: Any, backend: Any) -> tuple[str, bool]:
+        """Return ``(layout, applies_scale)`` of this fused chunk entry."""
+        ...
 
     def step_chunk(
         self,
@@ -76,6 +87,7 @@ class ChunkIntegrator(Protocol):
         n_steps: int,
         save_offsets: tuple[int, ...],
         record_modes: tuple[int, ...],
+        noise_layout: Any | None = None,
     ) -> ChunkStepResult: ...
 
 

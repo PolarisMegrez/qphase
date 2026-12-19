@@ -10,9 +10,11 @@ from qphase.backend.base import BackendBase
 
 from models.kernels.base import ModelKernelPlugin
 from models.kernels.cupy_utils import (
+    CHUNK_NOISE_LOGICAL_GROUP_BLOCK,
     broadcast_param,
     compile_cached_kernel,
     get_lru_buffer,
+    resolve_chunk_noise,
 )
 from models.kernels.cupy_utils import (
     synchronize_current_stream as _synchronize_current_stream,
@@ -298,6 +300,12 @@ void __$KERNEL_NAME$_func__(
     const $CT$* __restrict__ diffusion_factor,
 $PARAMETER_DECLARATIONS$
     $T$ dt,
+    $T$ noise_scale,
+    int noise_layout,
+    int rows_per_point,
+    int group_size,
+    int groups_per_point,
+    int tail_group_rows,
     int n_steps,
     int n,
     const int* __restrict__ save_offsets,
@@ -315,11 +323,35 @@ $PARAMETER_DECLARATIONS$
     }
 $PARAMETER_LOCALS$
     int save_cursor = 0;
+    // Addressing of this row's deviates, resolved once per thread: layout 0
+    // keeps the historical (step, row, component) block, layout 1 reads one
+    // contiguous block per logical RNG group, whose step stride is the group's
+    // real row count (a short tail group is never padded).
+    long long block_base = 0;
+    int group_rows = n;
+    int row_in_group = i;
+    if (noise_layout == 1) {
+        int point = i / rows_per_point;
+        int row = i - point * rows_per_point;
+        int local = row / group_size;
+        row_in_group = row - local * group_size;
+        group_rows = (local == groups_per_point - 1) ? tail_group_rows : group_size;
+        block_base = (long long)(i - row_in_group) * (long long)n_steps;
+    }
     for (int step = 0; step < n_steps; ++step) {
-        int noise_base = (step * n + i) * (2 * QP_N_MODES);
+        long long noise_base = (
+            noise_layout == 1
+            ? (block_base + (long long)step * group_rows + row_in_group)
+                * (2 * QP_N_MODES)
+            : ((long long)step * n + i) * (2 * QP_N_MODES)
+        );
+        $T$ dW_row[2 * QP_N_MODES];
+        for (int component = 0; component < 2 * QP_N_MODES; ++component) {
+            dW_row[component] = dW[noise_base + component] * noise_scale;
+        }
         advance_qpsgen_$S$(
             state,
-            &dW[noise_base],
+            dW_row,
             &diffusion_factor[i * QP_N_MODES * QP_N_MODES],
 $PARAMETER_VALUES$
             dt
@@ -363,6 +395,8 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
     operations = frozenset({"step", "step_chunk"})
     kernel_slug: ClassVar[str]
     mode_count: ClassVar[int]
+    chunk_noise_layout = CHUNK_NOISE_LOGICAL_GROUP_BLOCK
+    chunk_noise_scale = True
 
     def __init__(self, model: Any) -> None:
         self._model = model
@@ -481,18 +515,27 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
         n_steps: int,
         save_offsets: tuple[int, ...],
         record_modes: tuple[int, ...],
+        noise_layout: Any | None = None,
     ) -> tuple[Any, Any]:
         del t, backend
         import cupy as cp
 
         n = int(y.shape[0])
         expected_state = (n, self.mode_count)
-        expected_noise = (n_steps, n, 2 * self.mode_count)
-        if tuple(y.shape) != expected_state or tuple(noise.shape) != expected_noise:
+        if tuple(y.shape) != expected_state:
             raise ValueError(
-                f"{self.kernel_slug} Cayley chunk expects state {expected_state} "
-                f"and noise {expected_noise}; got {y.shape} and {noise.shape}"
+                f"{self.kernel_slug} Cayley chunk expects state {expected_state}; "
+                f"got {y.shape}"
             )
+        noise_dim = 2 * self.mode_count
+        layout_code, addressing, scale = resolve_chunk_noise(
+            noise,
+            label=f"{self.kernel_slug} Cayley chunk",
+            n_steps=n_steps,
+            n_rows=n,
+            noise_dim=noise_dim,
+            noise_layout=noise_layout,
+        )
         if not record_modes or len(set(record_modes)) != len(record_modes):
             raise ValueError("record_modes must be non-empty and unique")
         if any(mode < 0 or mode >= self.mode_count for mode in record_modes):
@@ -536,6 +579,9 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
                 diffusion_factor,
                 *parameters,
                 rdtype.type(dt),
+                rdtype.type(scale),
+                layout_code,
+                *addressing,
                 n_steps,
                 n,
                 offsets,

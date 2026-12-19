@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import time as _time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -33,6 +33,11 @@ from qphase.backend.xputil import convert_to_numpy, get_xp
 from qphase_sde.contracts.streaming import TimeChunk, TimeChunkEnd, TimeTileChunk
 from qphase_sde.integrator.base import Integrator
 from qphase_sde.model import NoiseSpec, SDEModel
+from qphase_sde.numerics.noise_layout import (
+    LOGICAL_GROUP_BLOCK,
+    FusedNoiseLayout,
+    fused_chunk_noise_capability,
+)
 from qphase_sde.observer.base import (
     ObserverContext,
     ObserverDecision,
@@ -54,7 +59,10 @@ from qphase_sde.runtime.resume import SdeCheckpointIncompatibleError
 from qphase_sde.runtime.rng import (
     _AdaptiveNoiseRNG,
     _GroupedRNG,
+    chunk_noise_layout,
     draw_standard_normal_into,
+    engine_noise_scale_forced,
+    fill_logical_group_blocks,
 )
 from qphase_sde.state import TrajectorySet
 
@@ -125,6 +133,10 @@ class _RunSetup:
     use_chunked: bool
     buf_cache: SDEBufferCache
     n_traj: int
+    #: Scan points whose rows the grouped RNG handles cover, in row order. The
+    #: fused chunk addressing needs it to find a trajectory's logical group
+    #: without a per-row table; one point means "one point's rows".
+    rng_group_points: int = 1
 
 
 def _prepare_run(
@@ -147,6 +159,7 @@ def _prepare_run(
     observers: dict[str, Any] | None,
     chunk_limit: int | None = None,
     chunked: bool | None = None,
+    rng_group_points: int = 1,
 ) -> _RunSetup:
     """Resolve backend, state, RNG, observers and safety guards of one pass."""
     be = backend or engine._default_backend
@@ -274,7 +287,12 @@ def _prepare_run(
                 rng = (
                     handles[0]
                     if len(handles) == 1
-                    else _GroupedRNG(handles, group_size, counts)
+                    else _GroupedRNG(
+                        handles,
+                        group_size,
+                        counts,
+                        points=max(1, int(rng_group_points)),
+                    )
                 )
             elif per_traj_seeds is not None and len(per_traj_seeds) == n_traj:
                 rng = [be.rng(int(s)) for s in per_traj_seeds]
@@ -409,6 +427,7 @@ def _prepare_run(
         use_chunked=use_chunked,
         buf_cache=buf_cache,
         n_traj=n_traj,
+        rng_group_points=max(1, int(rng_group_points)),
     )
 
 
@@ -444,6 +463,11 @@ class _FixedStepAdvancer:
         self.next_state_check_step = setup.state_check_interval
         self._save_capacity = max(0, int(save_capacity))
         self._save_buffer: Any | None = None
+        self.rng_group_points = int(setup.rng_group_points)
+        #: Physical noise layout the fused chunk entry reads, resolved once.
+        self.chunk_noise_capability: tuple[str, bool] = fused_chunk_noise_capability(
+            self.integrator, self.model, self.be
+        )
 
     @property
     def n_columns(self) -> int:
@@ -492,15 +516,52 @@ class _FixedStepAdvancer:
         offsets: tuple[int, ...] | list[int],
         target: Any | None,
     ) -> Any:
-        """One fused integrator call: the kernel returns the saved states."""
+        """One fused integrator call: the kernel returns the saved states.
+
+        The noise of the chunk is drawn once per logical RNG group. A provider
+        that declared the logical-group block layout lets every generator write
+        its own contiguous block and apply the same ``sqrt(dt)`` scale inside
+        the fused entry; every other provider, backend or stream keeps the
+        historical ``(C, B, Z)`` block and the engine-side scaling, so the
+        input convention of an undeclared consumer never changes.
+        """
         chunk_step = self.integrator.step_chunk
         noise_dtype = self.y.real.dtype if hasattr(self.y, "real") else self.y.dtype
-        noise_shape = (n_steps, self.n_traj, self.model.noise_dim)
-        raw_noise = self.buf_cache.get(noise_shape, noise_dtype)
+        layout_name, applies_scale = self.chunk_noise_capability
+        if engine_noise_scale_forced():
+            applies_scale = False
+        layout: FusedNoiseLayout | None = None
+        if layout_name == LOGICAL_GROUP_BLOCK:
+            plan = chunk_noise_layout(
+                self.rng,
+                n_steps=n_steps,
+                n_rows=self.n_traj,
+                noise_dim=int(self.model.noise_dim),
+                points=self.rng_group_points,
+            )
+            if plan is not None:
+                layout = plan
+        raw_noise: Any = None
         try:
-            draw_standard_normal_into(self.be, self.rng, raw_noise)
-            dt_sqrt = self.be.asarray(self.dt**0.5, dtype=raw_noise.dtype)
-            raw_noise *= dt_sqrt
+            if layout is None:
+                raw_noise = self.buf_cache.get(
+                    (n_steps, self.n_traj, self.model.noise_dim), noise_dtype
+                )
+                draw_standard_normal_into(self.be, self.rng, raw_noise)
+                dt_sqrt = self.be.asarray(self.dt**0.5, dtype=raw_noise.dtype)
+                raw_noise *= dt_sqrt
+            else:
+                raw_noise = self.buf_cache.get((layout.n_elements,), noise_dtype)
+                fill_logical_group_blocks(self.be, self.rng, raw_noise, layout)
+                if applies_scale:
+                    # Hand the fused entry the very scalar this path would
+                    # have multiplied in: the entry applies it before the
+                    # diffusion factor, in the same order, so every Wiener
+                    # increment stays bit-identical.
+                    layout = replace(layout, scale=float(self.dt**0.5))
+                else:
+                    dt_sqrt = self.be.asarray(self.dt**0.5, dtype=noise_dtype)
+                    raw_noise *= dt_sqrt
             result = chunk_step(
                 self.y,
                 self.t,
@@ -511,9 +572,11 @@ class _FixedStepAdvancer:
                 n_steps=n_steps,
                 save_offsets=tuple(int(offset) for offset in offsets),
                 record_modes=self.record_modes,
+                **({} if layout is None else {"noise_layout": layout}),
             )
         finally:
-            self.buf_cache.put(raw_noise)
+            if raw_noise is not None:
+                self.buf_cache.put(raw_noise)
         self.y = result.final_state
         self.k = self.k + n_steps
         self.t = self.t0 + self.k * self.dt
@@ -654,6 +717,7 @@ def run_sde(
     rng_group_seeds: tuple[int, ...] | None = None,
     rng_group_size: int | None = None,
     rng_group_counts: tuple[int, ...] | None = None,
+    rng_group_points: int = 1,
     observers: dict[str, Any] | None = None,
     output_stride: int | None = None,
     published_out: dict[str, Any] | None = None,
@@ -721,6 +785,10 @@ def run_sde(
     rng_group_counts : tuple[int, ...], optional
         Explicit per-group trajectory counts when the last group is
         short; ``None`` derives uniform groups from ``rng_group_size``.
+    rng_group_points : int
+        Scan points whose rows the grouped seeds cover, in row order; the same
+        group pattern repeats once per point. The fused chunk addressing reads
+        a trajectory's logical group from it.
     observers : dict[str, Any], optional
         Online observers (SDEObserverProtocol) checked against the live
         state at their configured cadence. Observers never mutate the
@@ -786,6 +854,7 @@ def run_sde(
         rng_group_size=rng_group_size,
         rng_group_counts=rng_group_counts,
         observers=observers,
+        rng_group_points=rng_group_points,
     )
     be = setup.be
     dt = setup.dt
@@ -1159,6 +1228,9 @@ def run_sde_streamed(
         observers=observers,
         chunk_limit=max(1, int(chunk_steps)),
         chunked=True,
+        # The grouped seeds cover the tile point-major: point p owns rows
+        # [p * n_traj_per_point, (p + 1) * n_traj_per_point).
+        rng_group_points=max(1, int(point_count)),
     )
     be = setup.be
     dt = setup.dt
@@ -1800,6 +1872,10 @@ def run_simulate(
         observers=observers,
         output_stride=None if output is None else int(output.stride),
         published_out=published_out,
+        rng_group_points=max(
+            1,
+            1 if scan_tile is None else int(getattr(scan_tile, "count", 1)),
+        ),
     )
     published: TrajectorySet | None = None
     if published_out:

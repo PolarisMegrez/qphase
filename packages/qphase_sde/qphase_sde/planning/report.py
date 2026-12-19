@@ -126,10 +126,10 @@ def _report_payload(
 ) -> dict[str, Any]:
     """Assemble the §4.2 manifest from one resolved plan and its declarations."""
     time_plan = plan.time_plan
-    scan_tail = plan.scan_size - plan.scan_tile_size * (plan.tile_count - 1)
-    batch_tail = plan.n_traj_per_point - plan.trajectory_batch_size * (
-        plan.trajectory_batch_count - 1
-    )
+    tile_intervals = plan.tile_intervals
+    batch_ranges = plan.trajectory_batch_intervals
+    scan_tail = tile_intervals[-1][1] - tile_intervals[-1][0]
+    batch_tail = batch_ranges[-1][1] - batch_ranges[-1][0]
     return {
         "planner_version": PLANNER_VERSION,
         "job": job,
@@ -182,6 +182,12 @@ def _report_payload(
                 "tile_size": plan.scan_tile_size,
                 "tile_count": plan.tile_count,
                 "tail_tile_size": scan_tail,
+                "tile_lengths": [
+                    int(stop - start) for start, stop in tile_intervals
+                ],
+                "tile_intervals": [
+                    [int(start), int(stop)] for start, stop in tile_intervals
+                ],
             },
             "trajectory": {
                 "n_traj_per_point": plan.n_traj_per_point,
@@ -189,6 +195,9 @@ def _report_payload(
                 "batch_count": plan.trajectory_batch_count,
                 "tail_batch_size": batch_tail,
                 "logical_rng_group_size": plan.logical_rng_group_size,
+                "batch_intervals": [
+                    [int(start), int(stop)] for start, stop in batch_ranges
+                ],
             },
             "time": {
                 "steps": plan.steps,
@@ -251,6 +260,7 @@ def _report_payload(
                 "n_modes": int(getattr(model, "n_modes", 0)),
                 "noise_dim": int(getattr(model, "noise_dim", 0)),
             },
+            "noise": _noise_capability_report(model, integrator, backend),
             "observers": sorted((observers or {}).keys()),
             "analysers": {
                 name: _analyser_capability_report(analyser)
@@ -282,6 +292,20 @@ def _adaptive_capability(integrator: Any) -> bool:
     """Whether the integrator declares adaptive stepping."""
     query = getattr(integrator, "supports_adaptive_step", None)
     return bool(callable(query) and query())
+
+
+def _noise_capability_report(
+    model: Any, integrator: Any, backend: Any
+) -> dict[str, Any]:
+    """Return the physical noise convention the fused chunk entry declares."""
+    from qphase_sde.numerics.noise_layout import fused_chunk_noise_capability
+
+    layout, applies_scale = fused_chunk_noise_capability(integrator, model, backend)
+    return {
+        "fused_chunk_layout": str(layout),
+        "fused_chunk_applies_scale": bool(applies_scale),
+        "logical_stream": "SeedSequence[master_seed, point_index, group_index]/uint64",
+    }
 
 
 def _writer_capability_report(storage_provider: Any) -> dict[str, Any]:

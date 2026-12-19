@@ -61,6 +61,7 @@ from qphase_sde.contracts.streaming import (
     TimeConsumerSchema,
     TimeStreamingInputSchema,
     TimeTileChunk,
+    require_declared_padding,
     time_consumer_support,
 )
 from qphase_sde.planning import (
@@ -73,6 +74,7 @@ from qphase_sde.planning import (
     resolve_time_grid,
     typed_batch_scope,
 )
+from qphase_sde.planning.plans import balanced_intervals, batch_intervals
 from qphase_sde.planning.streaming import CHUNK, TIME_REDUCTION, typed_time_scope
 from qphase_sde.result import SDEDataBundle
 from qphase_sde.runtime.graph_surgery import _post_batch_graph
@@ -1035,6 +1037,14 @@ class TimeConsumerSchedule:
             scheduler=self.scheduler,
         )
         context.raise_if_cancelled()
+        require_declared_padding(
+            node_chunk,
+            label=compiled.label,
+            entry="consume_tile",
+            supports_padded_window=bool(
+                getattr(compiled.capabilities, "supports_padded_window", False)
+            ),
+        )
         _TILE_DISPATCH_COUNTS[compiled.label] += 1
         compiled.consumer.consume_tile(node_chunk, tile_state, context)
         for point in points:
@@ -1289,6 +1299,18 @@ class TimeConsumerSchedule:
         )
         context = self._context(compiled, point)
         context.raise_if_cancelled()
+        # Whether a padded window may reach a consumer is the consumer's own
+        # declaration; a plugin that folds only its valid prefix says so, and
+        # every other one — including each transform view handed downstream —
+        # is refused here instead of folding padding as data.
+        require_declared_padding(
+            view,
+            label=compiled.label,
+            entry="consume",
+            supports_padded_window=bool(
+                getattr(compiled.capabilities, "supports_padded_window", False)
+            ),
+        )
         self._check_next_sample(compiled, point, chunk)
         result = compiled.consumer.consume(view, state, context)
         self._delivered_stop[key] = int(chunk.sample_stop)
@@ -2224,23 +2246,31 @@ def _restore_observer_batches(
 
 def _check_next_unit(
     resume: _SdeResume,
-    tiles: Sequence[int],
-    tile_size: int,
-    point_count: int,
-    batch_size: int,
+    tile_ranges: Sequence[tuple[int, int]],
+    batch_ranges: Sequence[tuple[int, int]],
     batches_per_tile: int,
     *,
     batch_index: int,
 ) -> None:
-    """Verify the cursor's next work unit matches this run's plan geometry."""
+    """Verify the cursor's next work unit matches this run's plan geometry.
+
+    Both dimensions are compared against this plan's own interval lists, never
+    against a fixed stride: a committed unit that names another scan range or
+    another trajectory range is refused even when the largest tile, the tile
+    count and the batch count agree.
+    """
     unit = resume.cursor.get("next_unit")
     if not isinstance(unit, Mapping):
         raise SdeCheckpointCorruptError(
             "the cursor names a tile to resume but carries no work-unit record"
         )
     tile_index = int(resume.next_tile_index or 0)
-    tile_start = int(tiles[tile_index])
-    tile_stop = min(tile_start + tile_size, point_count)
+    if not 0 <= tile_index < len(tile_ranges):
+        raise SdeCheckpointCorruptError(
+            f"the committed next work unit names tile {tile_index} of a plan "
+            f"that splits the scan into {len(tile_ranges)} tile(s)"
+        )
+    tile_start, tile_stop = tile_ranges[tile_index]
     if (int(unit["tile_start"]), int(unit["tile_stop"])) != (tile_start, tile_stop):
         raise SdeCheckpointIncompatibleError(
             f"the committed next work unit covers scan points "
@@ -2248,17 +2278,21 @@ def _check_next_unit(
             f"of this plan covers [{tile_start}, {tile_stop}); the scan tile "
             "geometry changed"
         )
-    expected_start = batch_index * batch_size
-    if int(unit["batch_start"]) != expected_start:
-        raise SdeCheckpointIncompatibleError(
-            f"the committed next work unit starts at trajectory "
-            f"{unit['batch_start']} but batch {batch_index} of this plan starts "
-            f"at {expected_start}; the trajectory batch geometry changed"
-        )
     if not 0 <= batch_index < batches_per_tile:
         raise SdeCheckpointCorruptError(
             f"the committed next work unit names batch {batch_index} of a tile "
             f"this plan splits into {batches_per_tile} batch(es)"
+        )
+    expected_start, expected_stop = batch_ranges[batch_index]
+    if (
+        int(unit["batch_start"]),
+        int(unit["batch_stop"]),
+    ) != (expected_start, expected_stop):
+        raise SdeCheckpointIncompatibleError(
+            f"the committed next work unit covers trajectories "
+            f"[{unit['batch_start']}, {unit['batch_stop']}) but batch "
+            f"{batch_index} of this plan covers [{expected_start}, "
+            f"{expected_stop}); the trajectory batch geometry changed"
         )
 
 
@@ -2397,7 +2431,6 @@ def run_streamed_job(
         )
         _require_streamable_runtime(plan, compiled, time_scope)
 
-    tile_size = max(1, int(plan.scan_tile_size))
     batch_size = max(1, int(plan.trajectory_batch_size))
     group_size = max(1, int(plan.logical_rng_group_size))
     store = getattr(context, "checkpoints", None)
@@ -2452,7 +2485,18 @@ def run_streamed_job(
     }
     tile_products: list[dict[str, Any]] = []
     result_meta: dict[str, Any] = {}
-    tiles = list(range(0, point_count, tile_size))
+    # The plan's own interval description: the same balanced scan split drives
+    # the planner, this loop, the progress report, the absolute point labels,
+    # the product concatenation, the cursor and the resume check. A scan of
+    # another size than the plan's falls back to the balanced split of the same
+    # tile count, never to a fixed stride.
+    tile_ranges = (
+        tuple(plan.tile_intervals)
+        if int(plan.scan_size) == point_count
+        else balanced_intervals(
+            point_count, max(1, min(int(plan.tile_count), point_count))
+        )
+    )
     batches_per_tile = max(1, -(-point_n_traj // batch_size))
 
     # -- resume state (§10) --------------------------------------------------
@@ -2500,18 +2544,16 @@ def run_streamed_job(
         trajectory_samples = int(
             resume.cursor["completed"].get("trajectory_samples", 0)
         )
-        if completed_tiles > len(tiles):
+        if completed_tiles > len(tile_ranges):
             raise SdeCheckpointIncompatibleError(
                 f"the cursor claims {completed_tiles} completed tile(s) but this "
-                f"scan is split into {len(tiles)} tile(s)"
+                f"scan is split into {len(tile_ranges)} tile(s)"
             )
         if resume_tile is not None:
             _check_next_unit(
                 resume,
-                tiles,
-                tile_size,
-                point_count,
-                batch_size,
+                tile_ranges,
+                batch_intervals(point_n_traj, batch_size),
                 batches_per_tile,
                 batch_index=resume_batch,
             )
@@ -2607,14 +2649,13 @@ def run_streamed_job(
             },
         )
 
-    for tile_index, tile_start in enumerate(tiles):
-        tile_stop = min(tile_start + tile_size, point_count)
+    for tile_index, (tile_start, tile_stop) in enumerate(tile_ranges):
         tile_points = tile_stop - tile_start
         if tile_index < completed_tiles:
             continue
         if reporter is not None:
             reporter.status(
-                f"SDE time-streamed tile {tile_index + 1}/{len(tiles)} "
+                f"SDE time-streamed tile {tile_index + 1}/{len(tile_ranges)} "
                 f"(points {tile_start + 1}-{tile_stop})",
                 stage="sampling",
             )
@@ -2880,20 +2921,18 @@ def run_streamed_job(
                 next_unit = (
                     {
                         "tile_index": int(tile_index + 1),
-                        "tile_start": int(tiles[tile_index + 1]),
-                        "tile_stop": int(
-                            min(tiles[tile_index + 1] + tile_size, point_count)
-                        ),
+                        "tile_start": int(tile_ranges[tile_index + 1][0]),
+                        "tile_stop": int(tile_ranges[tile_index + 1][1]),
                         "tile_points": int(
-                            min(tiles[tile_index + 1] + tile_size, point_count)
-                            - tiles[tile_index + 1]
+                            tile_ranges[tile_index + 1][1]
+                            - tile_ranges[tile_index + 1][0]
                         ),
                         "batch_index": 0,
                         "batch_start": 0,
                         "batch_stop": min(batch_size, point_n_traj),
                         "batch_count": min(batch_size, point_n_traj),
                     }
-                    if tile_index + 1 < len(tiles)
+                    if tile_index + 1 < len(tile_ranges)
                     else None
                 )
             else:

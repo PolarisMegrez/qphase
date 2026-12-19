@@ -77,6 +77,71 @@ def broadcast_param(value: Any, n: int, dtype: Any = None) -> Any:
     return cp.full((n,), float(value), dtype=dtype)
 
 
+#: Physical noise layouts a fused chunk entry may declare (see
+#: :mod:`qphase_sde.numerics.noise_layout`).
+CHUNK_NOISE_STEP_TRAJECTORY = "step_trajectory"
+CHUNK_NOISE_LOGICAL_GROUP_BLOCK = "logical_group_block"
+
+
+def resolve_chunk_noise(
+    noise: Any,
+    *,
+    label: str,
+    n_steps: int,
+    n_rows: int,
+    noise_dim: int,
+    noise_layout: Any | None,
+) -> tuple[int, tuple[int, int, int, int], float]:
+    """Validate one fused chunk's noise buffer against its declared layout.
+
+    Returns ``(layout_code, addressing, scale)``: the kernel's layout code
+    (``0`` for the historical ``(C, rows, Z)`` block, ``1`` for one contiguous
+    block per logical RNG group), the four addressing scalars
+    ``(rows_per_point, group_size, groups_per_point, tail_group_rows)`` — unused
+    by the historical layout — and the ``sqrt(dt)`` the entry applies to every
+    deviate itself (``1.0`` when the caller already scaled the buffer, which
+    multiplies each value by exactly one and therefore keeps it bit-identical).
+    """
+    if noise_layout is None:
+        expected = (int(n_steps), int(n_rows), int(noise_dim))
+        if tuple(noise.shape) != expected:
+            raise ValueError(
+                f"{label} noise must have shape {expected}; got {noise.shape}"
+            )
+        return 0, (1, 1, 1, 1), 1.0
+    name = str(noise_layout.name)
+    if name != CHUNK_NOISE_LOGICAL_GROUP_BLOCK:
+        raise ValueError(
+            f"{label} cannot read noise layout {name!r}; it implements "
+            f"{CHUNK_NOISE_LOGICAL_GROUP_BLOCK!r}"
+        )
+    declared = (
+        int(noise_layout.n_steps),
+        int(noise_layout.n_rows),
+        int(noise_layout.noise_dim),
+    )
+    advanced = (int(n_steps), int(n_rows), int(noise_dim))
+    if declared != advanced:
+        raise ValueError(
+            f"{label} noise layout declares {declared} but this call advances "
+            f"{advanced}"
+        )
+    elements = int(noise_layout.n_elements)
+    if tuple(noise.shape) != (elements,):
+        raise ValueError(
+            f"{label} noise layout needs one flat buffer of {elements} deviates; "
+            f"got shape {tuple(noise.shape)}"
+        )
+    addressing = (
+        int(noise_layout.rows_per_point),
+        int(noise_layout.group_size),
+        int(noise_layout.groups_per_point),
+        int(noise_layout.tail_group_rows),
+    )
+    scale = noise_layout.scale
+    return 1, addressing, 1.0 if scale is None else float(scale)
+
+
 def get_lru_buffer(
     cache: dict[Any, _BufferT],
     keys: list[Any],

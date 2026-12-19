@@ -153,6 +153,18 @@ class SDEModelPlugin(ABC):
     def supports_fused_chunk(self, scheme: str, backend: Any) -> bool:
         return self._kernel_registry.supports(scheme, backend, operation="step_chunk")
 
+    def fused_chunk_noise(self, scheme: str, backend: Any) -> tuple[str, bool]:
+        """Return the noise convention this model's fused chunk entry reads.
+
+        ``(layout, applies_scale)`` of the provider registered for the scheme
+        and backend; a model without such a provider answers the historical
+        ``("step_trajectory", False)``, which is the input convention the
+        engine has always used.
+        """
+        return self._kernel_registry.noise_capability(
+            scheme, backend, operation="step_chunk"
+        )
+
     def fused_step_chunk(
         self,
         scheme: str,
@@ -166,10 +178,12 @@ class SDEModelPlugin(ABC):
         n_steps: int,
         save_offsets: tuple[int, ...],
         record_modes: tuple[int, ...],
+        noise_layout: Any | None = None,
     ) -> tuple[Any, Any]:
         step_chunk = self._kernel_registry.resolve(
             scheme, backend, operation="step_chunk"
         )
+        extra = {} if noise_layout is None else {"noise_layout": noise_layout}
         return step_chunk(
             y,
             t,
@@ -180,6 +194,7 @@ class SDEModelPlugin(ABC):
             n_steps=n_steps,
             save_offsets=save_offsets,
             record_modes=record_modes,
+            **extra,
         )
 
     def to_diffusive_sde_model(self) -> FunctionalSDEModel:

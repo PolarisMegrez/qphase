@@ -259,10 +259,7 @@ def _run_scan_tiled_typed(
     flat_coordinates = grid.parameter_arrays(flatten=True)
     if plan.trajectory_batch_count > 1:
         tile_bundles: list[SDEDataBundle] = []
-        for tile_index, start in enumerate(
-            range(0, plan.scan_size, plan.scan_tile_size)
-        ):
-            stop = min(start + plan.scan_tile_size, plan.scan_size)
+        for tile_index, (start, stop) in enumerate(plan.tile_intervals):
             if reporter is not None:
                 reporter.status(
                     f"SDE typed scan tile {tile_index + 1}/{plan.tile_count} "
@@ -322,10 +319,7 @@ def _run_scan_tiled_typed(
     tile_trajectories: list[Any] = []
     streamed_observer_payloads: dict[str, list[Any]] = {}
     total_work = plan.scan_size * plan.n_traj_per_point * plan.steps
-    for tile_index, start in enumerate(
-        range(0, plan.scan_size, plan.scan_tile_size)
-    ):
-        stop = min(start + plan.scan_tile_size, plan.scan_size)
+    for tile_index, (start, stop) in enumerate(plan.tile_intervals):
         point_count = stop - start
         if reporter is not None:
             reporter.status(

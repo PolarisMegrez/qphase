@@ -19,6 +19,7 @@ from qphase.data import DataKind
 from qphase_sde.contracts.streaming import observer_streaming_declarations
 
 from ..contracts.quantities import SDEQuantity
+from ..numerics.noise_layout import LOGICAL_GROUP_BLOCK, fused_chunk_noise_capability
 from .budget import (
     INTEGRATION,
     RNG,
@@ -51,6 +52,7 @@ from .plans import (
     SDEMemoryEstimate,
     SDEMemoryPlanningError,
     _AnalyserWorkspace,
+    balanced_intervals,
     require_derivable_output_grid,
     resolve_time_grid,
 )
@@ -247,6 +249,18 @@ def build_execution_plan(
     # a host generator is a few hundred bytes of boxed state, a device
     # generator keeps its whole cuRAND state in device memory.
     rng_footprint = rng_handle_footprint(backend)
+    # Which physical noise addressing the fused chunk entry of this
+    # integrator/model/backend triple reads. A provider that declared one
+    # contiguous block per logical RNG group fills the same ``B*C*Z`` buffer in
+    # place, so the per-group strided-fill temporary is not billed; every other
+    # combination keeps it. The runtime resolves the same declaration through
+    # the same function, so the plan and the run cannot disagree.
+    chunk_noise_layout, _chunk_noise_scale = fused_chunk_noise_capability(
+        integrator, model, backend
+    )
+    chunk_noise_group_block = (
+        chunk_noise_layout == LOGICAL_GROUP_BLOCK and backend_name == "cupy"
+    )
     analysis_enabled = bool(analysers)
     # ``trajectory_output`` is the single switch that publishes trajectories.
     should_keep = output is not None
@@ -545,6 +559,7 @@ def build_execution_plan(
             rng_handle_host_bytes=rng_footprint.host_bytes,
             rng_handle_device_bytes=rng_footprint.device_bytes,
             rng_handle_note=rng_footprint.note,
+            rng_group_block_layout=chunk_noise_group_block,
         )
         working_cache[batch_size] = entries
         return entries
@@ -589,6 +604,11 @@ def build_execution_plan(
         return estimate
 
     def one_point_peaks(batch_size: int) -> tuple[int, int]:
+        """Device and host bytes one scan point at this batch size needs.
+
+        Kept next to the candidate table: a candidate whose *single* point
+        already exceeds a budget can never be tiled into a fit.
+        """
         estimate = workspace_for(batch_size)
         device_analyser = estimate.device_bytes + estimate.retained_device_bytes
         host_analyser = estimate.host_bytes + estimate.retained_host_bytes
@@ -598,12 +618,6 @@ def build_execution_plan(
             host_reserve + host_analyser + work_host,
         )
 
-    def batch_fits(batch_size: int) -> bool:
-        device_required, host_required = one_point_peaks(batch_size)
-        return (device_budget is None or device_required <= device_budget) and (
-            host_budget is None or host_required <= host_budget
-        )
-
     if adaptive_active and batching_mode == "required":
         raise ValueError(
             "adaptive stepping is incompatible with "
@@ -611,6 +625,9 @@ def build_execution_plan(
             "is shared across the fused ensemble, so trajectories cannot be "
             "split into physical batches"
         )
+    explicit_trajectory_batch = None if requested_batch is None else min(
+        n_traj, int(requested_batch)
+    )
     if requested_batch is not None:
         requested = int(requested_batch)
         if adaptive_active and batching_mode != "off" and requested < n_traj:
@@ -633,398 +650,608 @@ def build_execution_plan(
                 f"a multiple of {logical_rng_group} or set a smaller "
                 "rng_group_size."
             )
-        trajectory_batch = min(n_traj, requested)
-    elif (
-        batching_mode != "off"
+    if batching_mode == "required":
+        # Forced batching never keeps the whole ensemble in one physical batch.
+        # A requested size below ``n_traj`` is honoured; a request that would
+        # leave the ensemble unsplit falls back to the smallest legal split: one
+        # full logical RNG group plus any tail. An ensemble covered by a single
+        # group cannot be force-batched at all.
+        candidate = (
+            n_traj if explicit_trajectory_batch is None else explicit_trajectory_batch
+        )
+        if candidate == n_traj and n_traj > 1:
+            if logical_rng_group >= n_traj:
+                raise SDEMemoryPlanningError(
+                    f"trajectory_batching='required' cannot split an ensemble of "
+                    f"{n_traj} trajectories into whole logical RNG groups of "
+                    f"{logical_rng_group}; set a smaller rng_group_size."
+                )
+            candidate = logical_rng_group
+        required_batch = candidate
+    elif explicit_trajectory_batch is not None:
+        required_batch = explicit_trajectory_batch
+    else:
+        required_batch = n_traj
+    # Every candidate batch size of this job has to be a legal physical split
+    # before its geometry is computed: whole logical RNG groups, a typed reducer
+    # for every trajectory consumer when it batches, and no adaptive grid.
+    candidate_pool = sorted({n_traj, required_batch}, reverse=True)
+    automatic_search = (
+        batching_mode == "auto"
+        and explicit_trajectory_batch is None
         and incremental
         and not should_keep
         and (budget is not None or host_budget is not None)
-    ):
-        candidates = [n_traj]
-        candidates.extend(
-            range(
-                ((n_traj - 1) // logical_rng_group) * logical_rng_group,
-                logical_rng_group - 1,
-                -logical_rng_group,
+    )
+    if automatic_search:
+        candidate_pool = sorted(
+            {
+                n_traj,
+                *range(
+                    ((n_traj - 1) // logical_rng_group) * logical_rng_group,
+                    logical_rng_group - 1,
+                    -logical_rng_group,
+                ),
+            },
+            reverse=True,
+        )
+    for candidate in candidate_pool:
+        if candidate < n_traj and product_graph is not None:
+            typed_batch_scope(product_graph, analysers, validate=True)
+        if candidate < n_traj and (not incremental or should_keep):
+            raise SDEMemoryPlanningError(
+                "trajectory batching requires trajectory_output: null and every "
+                "analyser that directly consumes trajectories to provide a typed "
+                "reducer"
             )
-        )
-        trajectory_batch = next(
-            (candidate for candidate in candidates if batch_fits(candidate)), 0
-        )
-        if trajectory_batch == 0:
+        batching_probe = candidate // logical_rng_group * logical_rng_group
+        if candidate < n_traj and batching_probe != candidate:
+            raise SDEMemoryPlanningError(
+                "trajectory batching cannot fit one logical RNG group: the "
+                f"resolved batch size {candidate} is below or not a multiple of "
+                f"the group size {logical_rng_group}. Raise the memory budget "
+                "or set a smaller rng_group_size."
+            )
+        if candidate < logical_rng_group:
             raise SDEMemoryPlanningError(
                 "trajectory batching cannot fit one logical RNG group: the "
                 f"minimum candidate is {logical_rng_group} trajectories. Raise "
                 "the memory budget or set a smaller rng_group_size."
             )
-    if batching_mode == "off":
-        trajectory_batch = n_traj
-    if batching_mode == "required" and trajectory_batch == n_traj and n_traj > 1:
-        # Forced batching picks the smallest legal split: one full logical
-        # RNG group plus any tail. An ensemble covered by a single group
-        # cannot be force-batched at all.
-        if logical_rng_group >= n_traj:
-            raise SDEMemoryPlanningError(
-                f"trajectory_batching='required' cannot split an ensemble of "
-                f"{n_traj} trajectories into whole logical RNG groups of "
-                f"{logical_rng_group}; set a smaller rng_group_size."
-            )
-        trajectory_batch = logical_rng_group
-    if trajectory_batch < n_traj and product_graph is not None:
-        typed_batch_scope(product_graph, analysers, validate=True)
-    if trajectory_batch < n_traj and (not incremental or should_keep):
-        raise SDEMemoryPlanningError(
-            "trajectory batching requires trajectory_output: null and every "
-            "analyser that directly consumes trajectories to provide a typed "
-            "reducer"
-        )
-
-    if trajectory_batch < n_traj:
-        # Budget-derived and required-fallback sizes are estimates and round
-        # down to whole logical groups; explicit user requests were already
-        # validated as whole multiples above. The resolved batch is recorded
-        # in the plan payload.
-        trajectory_batch = trajectory_batch // logical_rng_group * logical_rng_group
-        if trajectory_batch < logical_rng_group:
-            raise SDEMemoryPlanningError(
-                "trajectory batching cannot fit one logical RNG group: the "
-                f"resolved batch size is below the group size "
-                f"{logical_rng_group}. Raise the memory budget or set a "
-                "smaller rng_group_size."
-            )
-    if adaptive_active and trajectory_batch < n_traj:
+    if adaptive_active and min(candidate_pool) < n_traj:
         raise SDEMemoryPlanningError(
             "adaptive stepping shares one error-controlled time grid across "
             "the whole ensemble, so trajectory batching would change the "
             "numerical result; raise the memory budget or disable adaptive "
             "stepping"
         )
-    trajectory_batch_count = math.ceil(n_traj / trajectory_batch)
 
-    batch_workspace = workspace_for(trajectory_batch)
-    product_device_per_point = batch_workspace.product_device_bytes
-    product_host_per_point = batch_workspace.product_host_bytes
-    finalize_device_per_point = batch_workspace.finalize_device_bytes
-    finalize_host_per_point = batch_workspace.finalize_host_bytes
-    (
-        working_device_per_point,
-        working_host_per_point,
-        working_device_fixed,
-        working_host_fixed,
-    ) = working_parts(trajectory_batch)
-    # The analyser workspace of one tile point is transient; the persistent
-    # product it leaves behind is accounted per scan point separately.
-    analyzer_device_per_point = batch_workspace.device_bytes
-    analyzer_host_per_point = batch_workspace.host_bytes
-    entries_now = working_entries(trajectory_batch)
+    def layout_for(batch: int) -> dict[str, Any]:
+        """Return the budget geometry of one physical trajectory batch size.
 
-    def source_parts(sources: set[str]) -> tuple[int, int, int, int]:
-        selected = [entry for entry in entries_now if entry.source in sources]
-        return (
-            sum(e.device_bytes for e in selected if e.per_point),
-            sum(e.host_bytes for e in selected if e.per_point),
-            sum(e.device_bytes for e in selected if not e.per_point),
-            sum(e.host_bytes for e in selected if not e.per_point),
-        )
-
-    (
-        advance_working_device,
-        advance_working_host,
-        advance_working_fixed_device,
-        advance_working_fixed_host,
-    ) = source_parts({INTEGRATION, RNG})
-    (
-        stats_working_device,
-        stats_working_host,
-        stats_working_fixed_device,
-        stats_working_fixed_host,
-    ) = source_parts({STATISTICS})
-    retained_host_trajectory = (
-        materialized_per_point * scan_size
-        if backend_name == "cupy" and should_keep and not streamed
-        else 0
-    )
-    can_tile = trajectory_batch_count > 1 or (analysis_enabled and not should_keep)
-    scan_products_device = product_device_per_point * scan_size
-    scan_products_host = product_host_per_point * scan_size
-
-    def stage_peaks(
-        tile: int,
-        deferred_device: int,
-        deferred_host: int,
-    ) -> dict[str, tuple[int, int]]:
-        """Device/host bytes of every budget stage at one tile size.
-
-        The stages mirror :func:`build_memory_budget` exactly: the persistent
-        per-point products of *every* scan point are alive next to the current
-        tile, the final merge holds the tile inputs and the concatenated
-        output, and the finalize/jackknife workspace is one batch/point — never
-        multiplied by the whole scan.
+        The scan is split into ``T = ceil(S / P)`` contiguous ranges whose
+        lengths differ by at most one (:func:`balanced_intervals`), with ``P``
+        the largest number of points one tile of this batch size may hold under
+        both budgets; every stage is then checked at the *largest* range's real
+        length. Nothing raises here: an infeasible candidate keeps its blocker
+        so the candidate table can report why it was dropped, and the located
+        error is raised only when no candidate fits.
         """
-        common_device = device_reserve + deferred_device
-        common_host = host_reserve + deferred_host + retained_host_trajectory
-        return {
-            "advance": (
-                device_reserve
-                + advance_working_device * tile
-                + advance_working_fixed_device
-                + scan_products_device,
-                host_reserve
-                + advance_working_host * tile
-                + advance_working_fixed_host
-                + scan_products_host,
-            ),
+        batch_count = math.ceil(n_traj / batch)
+        workspace = workspace_for(batch)
+        product_device_per_point = workspace.product_device_bytes
+        product_host_per_point = workspace.product_host_bytes
+        finalize_device_per_point = workspace.finalize_device_bytes
+        finalize_host_per_point = workspace.finalize_host_bytes
+        (
+            working_device_per_point,
+            working_host_per_point,
+            working_device_fixed,
+            working_host_fixed,
+        ) = working_parts(batch)
+        # The analyser workspace of one tile point is transient; the persistent
+        # product it leaves behind is accounted per scan point separately.
+        analyzer_device_per_point = workspace.device_bytes
+        analyzer_host_per_point = workspace.host_bytes
+        entries_now = working_entries(batch)
+
+        def source_parts(sources: set[str]) -> tuple[int, int, int, int]:
+            selected = [entry for entry in entries_now if entry.source in sources]
+            return (
+                sum(e.device_bytes for e in selected if e.per_point),
+                sum(e.host_bytes for e in selected if e.per_point),
+                sum(e.device_bytes for e in selected if not e.per_point),
+                sum(e.host_bytes for e in selected if not e.per_point),
+            )
+
+        (
+            advance_working_device,
+            advance_working_host,
+            advance_working_fixed_device,
+            advance_working_fixed_host,
+        ) = source_parts({INTEGRATION, RNG})
+        (
+            stats_working_device,
+            stats_working_host,
+            stats_working_fixed_device,
+            stats_working_fixed_host,
+        ) = source_parts({STATISTICS})
+        retained_host_trajectory = (
+            materialized_per_point * scan_size
+            if backend_name == "cupy" and should_keep and not streamed
+            else 0
+        )
+        can_tile = batch_count > 1 or (analysis_enabled and not should_keep)
+        scan_products_device = product_device_per_point * scan_size
+        scan_products_host = product_host_per_point * scan_size
+
+        def stage_peaks(
+            tile: int,
+            deferred_device: int,
+            deferred_host: int,
+        ) -> dict[str, tuple[int, int]]:
+            """Device/host bytes of every budget stage at one tile size.
+
+            The stages mirror :func:`build_memory_budget` exactly: the
+            persistent per-point products of *every* scan point are alive next
+            to the current tile, the final merge holds the tile inputs and the
+            concatenated output, and the finalize/jackknife workspace is one
+            batch/point — never multiplied by the whole scan.
+            """
+            common_device = device_reserve + deferred_device
+            common_host = host_reserve + deferred_host + retained_host_trajectory
+            return {
+                "advance": (
+                    device_reserve
+                    + advance_working_device * tile
+                    + advance_working_fixed_device
+                    + scan_products_device,
+                    host_reserve
+                    + advance_working_host * tile
+                    + advance_working_fixed_host
+                    + scan_products_host,
+                ),
+                "chunk_analysis": (
+                    common_device
+                    + (working_device_per_point + analyzer_device_per_point) * tile
+                    + working_device_fixed
+                    + scan_products_device,
+                    common_host
+                    + (working_host_per_point + analyzer_host_per_point) * tile
+                    + working_host_fixed
+                    + scan_products_host,
+                ),
+                "batch_finalize": (
+                    common_device
+                    + (stats_working_device + analyzer_device_per_point) * tile
+                    + stats_working_fixed_device
+                    + scan_products_device
+                    + finalize_device_per_point,
+                    common_host
+                    + (stats_working_host + analyzer_host_per_point) * tile
+                    + stats_working_fixed_host
+                    + scan_products_host
+                    + finalize_host_per_point,
+                ),
+                "scan_finalize": (
+                    common_device
+                    + 2 * scan_products_device
+                    + finalize_device_per_point,
+                    common_host + 2 * scan_products_host + finalize_host_per_point,
+                ),
+            }
+
+        stage_coefficients = {
+            "advance": (advance_working_device, advance_working_host),
             "chunk_analysis": (
-                common_device
-                + (working_device_per_point + analyzer_device_per_point) * tile
-                + working_device_fixed
-                + scan_products_device,
-                common_host
-                + (working_host_per_point + analyzer_host_per_point) * tile
-                + working_host_fixed
-                + scan_products_host,
+                working_device_per_point + analyzer_device_per_point,
+                working_host_per_point + analyzer_host_per_point,
             ),
             "batch_finalize": (
-                common_device
-                + (stats_working_device + analyzer_device_per_point) * tile
-                + stats_working_fixed_device
-                + scan_products_device
-                + finalize_device_per_point,
-                common_host
-                + (stats_working_host + analyzer_host_per_point) * tile
-                + stats_working_fixed_host
-                + scan_products_host
-                + finalize_host_per_point,
+                stats_working_device + analyzer_device_per_point,
+                stats_working_host + analyzer_host_per_point,
             ),
-            "scan_finalize": (
-                common_device + 2 * scan_products_device + finalize_device_per_point,
-                common_host + 2 * scan_products_host + finalize_host_per_point,
-            ),
+            "scan_finalize": (0, 0),
         }
 
-    stage_coefficients = {
-        "advance": (advance_working_device, advance_working_host),
-        "chunk_analysis": (
-            working_device_per_point + analyzer_device_per_point,
-            working_host_per_point + analyzer_host_per_point,
-        ),
-        "batch_finalize": (
-            stats_working_device + analyzer_device_per_point,
-            stats_working_host + analyzer_host_per_point,
-        ),
-        "scan_finalize": (0, 0),
-    }
-
-    def stage_capacity(
-        budget: int | None,
-        location: int,
-        deferred_device: int,
-        deferred_host: int,
-    ) -> int:
-        """Largest tile size at which every stage fits one budget."""
-        if budget is None:
-            return (1 << 63) - 1
-        fixed = stage_peaks(0, deferred_device, deferred_host)
-        limit = scan_size
-        for name, (device_fixed, host_fixed) in fixed.items():
-            base = device_fixed if location == 0 else host_fixed
-            coefficient = stage_coefficients[name][location]
-            if base > budget:
-                return 0
-            if coefficient > 0:
-                limit = min(limit, (budget - base) // coefficient)
-        return max(0, limit)
-
-    def capacity_now(deferred_device: int, deferred_host: int) -> int:
-        return min(
-            scan_size,
-            stage_capacity(device_budget, 0, deferred_device, deferred_host),
-            stage_capacity(host_budget, 1, deferred_device, deferred_host),
-        )
-
-    def raise_no_fit(deferred_device: int, deferred_host: int) -> None:
-        """Raise the located error of the budget that blocks one tile point."""
-        fixed = stage_peaks(0, deferred_device, deferred_host)
-        for location, budget, label in (
-            (0, device_budget, backend_name),
-            (1, host_budget, "host"),
-        ):
+        def stage_capacity(
+            budget: int | None,
+            location: int,
+            deferred_device: int,
+            deferred_host: int,
+        ) -> int:
+            """Largest tile size at which every stage fits one budget."""
             if budget is None:
-                continue
+                return (1 << 63) - 1
+            fixed = stage_peaks(0, deferred_device, deferred_host)
+            limit = scan_size
             for name, (device_fixed, host_fixed) in fixed.items():
                 base = device_fixed if location == 0 else host_fixed
                 coefficient = stage_coefficients[name][location]
-                required = base + coefficient
-                if base > budget or required > budget:
-                    if name == "scan_finalize" and scan_products_host:
+                if base > budget:
+                    return 0
+                if coefficient > 0:
+                    limit = min(limit, (budget - base) // coefficient)
+            return max(0, limit)
+
+        def capacity_now(deferred_device: int, deferred_host: int) -> int:
+            return min(
+                scan_size,
+                stage_capacity(device_budget, 0, deferred_device, deferred_host),
+                stage_capacity(host_budget, 1, deferred_device, deferred_host),
+            )
+
+        def raise_no_fit(deferred_device: int, deferred_host: int) -> None:
+            """Raise the located error of the budget that blocks one tile point."""
+            fixed = stage_peaks(0, deferred_device, deferred_host)
+            for location, budget, label in (
+                (0, device_budget, backend_name),
+                (1, host_budget, "host"),
+            ):
+                if budget is None:
+                    continue
+                for name, (device_fixed, host_fixed) in fixed.items():
+                    base = device_fixed if location == 0 else host_fixed
+                    coefficient = stage_coefficients[name][location]
+                    required = base + coefficient
+                    if base > budget or required > budget:
+                        if name == "scan_finalize" and scan_products_host:
+                            raise SDEMemoryPlanningError(
+                                "The SDE scan products do not fit the available SDE "
+                                f"working-set budget: "
+                                f"{2 * scan_products_host / _MIB:.1f} "
+                                f"MiB of retained/merged products for {scan_size} "
+                                f"scan points are alive at the final merge versus the "
+                                f"{budget / _MIB:.1f} MiB {label} budget. Persistent "
+                                "tile products grow with the number of scan points "
+                                "independently of the tile size. Reduce the scan "
+                                "size, use a smaller ensemble or raise the resource "
+                                "limit."
+                            )
                         raise SDEMemoryPlanningError(
-                            "The SDE scan products do not fit the available SDE "
-                            f"working-set budget: {2 * scan_products_host / _MIB:.1f} "
-                            f"MiB of retained/merged products for {scan_size} scan "
-                            f"points are alive at the final merge versus the "
-                            f"{budget / _MIB:.1f} MiB {label} budget. Persistent "
-                            "tile products grow with the number of scan points "
-                            "independently of the tile size. Reduce the scan "
-                            "size, use a smaller ensemble or raise the resource "
-                            "limit."
+                            _minimum_working_set_message(budget, required, label)
                         )
+            assert host_budget is not None
+            raise SDEMemoryPlanningError(
+                _minimum_working_set_message(
+                    host_budget,
+                    fixed["chunk_analysis"][1]
+                    + stage_coefficients["chunk_analysis"][1],
+                    "host",
+                )
+            )
+
+        capacity = capacity_now(0, 0)
+        deferred_analysers: tuple[str, ...] = ()
+        deferred_device_bytes = 0
+        deferred_host_bytes = 0
+        can_tile_now = can_tile
+        if can_tile and capacity >= 1:
+            # Balanced split: the largest tile carries ceil(S / T) points for
+            # T = ceil(S / capacity) contiguous ranges; the ranges differ by at
+            # most one point and the extra point goes last (31 points in 3
+            # tiles is 10 + 10 + 11).
+            tile_count = math.ceil(scan_size / capacity)
+            lengths = tuple(
+                stop - start
+                for start, stop in balanced_intervals(scan_size, tile_count)
+            )
+            tile_size = max(lengths)
+            if adaptive_active and tile_count > 1:
+                raise SDEMemoryPlanningError(
+                    "adaptive stepping shares one error-controlled time grid "
+                    "across the fused scan, so scan tiling would change the "
+                    "numerical result; raise the memory budget, reduce the scan "
+                    "size, or disable adaptive stepping"
+                )
+            if tile_size < scan_size and product_graph is not None:
+                tile_scope, final_scope = typed_scan_scope(product_graph, analysers)
+                trajectory_consumers = {
+                    binding.consumer
+                    for binding in product_graph.external_inputs
+                    if binding.product == "trajectories"
+                }
+                blocked = sorted(trajectory_consumers & final_scope)
+                if blocked:
                     raise SDEMemoryPlanningError(
-                        _minimum_working_set_message(budget, required, label)
+                        "scan tiling is required by the resource budget, but "
+                        "analysers "
+                        f"{[node.removeprefix('analyser.') for node in blocked]!r} "
+                        "consume trajectories without scan-tile support; "
+                        "trajectories cannot be merged across scan tiles. Reduce "
+                        "the scan size, raise the memory budget, or use analysers "
+                        "that support scan tiling."
                     )
-        assert host_budget is not None
-        raise SDEMemoryPlanningError(
-            _minimum_working_set_message(
-                host_budget,
-                fixed["chunk_analysis"][1] + stage_coefficients["chunk_analysis"][1],
-                "host",
-            )
-        )
+                published = product_graph.terminal_outputs()
+                for node in product_graph.nodes:
+                    published[node.node_id].update(node.publish_outputs)
+                table_products = sorted(
+                    output.name
+                    for node in product_graph.nodes
+                    for output in node.outputs
+                    if output.table is not None
+                    and output.name in published[node.node_id]
+                )
+                if table_products:
+                    raise SDEMemoryPlanningError(
+                        "scan tiling is required by the resource budget, but "
+                        f"products {table_products!r} are ragged/table terminals; "
+                        "ragged/table products require a domain-specific reducer "
+                        "(future work) and cannot be merged across scan tiles. "
+                        "Reduce the scan size or raise the memory budget so the "
+                        "scan fits one tile."
+                    )
+                if final_scope:
+                    deferred_analysers = tuple(
+                        sorted(node.removeprefix("analyser.") for node in final_scope)
+                    )
+                    # Deferred execution retains the merged tile-scope products
+                    # at full scan size until the final phase, whose analysers
+                    # then run once on full-scan inputs. Merged product sizes
+                    # are approximated by the accumulator-sized per-point
+                    # products of the tile-scope trajectory analysers; each
+                    # downstream tile-scope product is assumed no larger than
+                    # those (it derives from them). The final-phase workspace
+                    # is estimated against the merged input.
+                    downstream_count = sum(
+                        1
+                        for node in tile_scope
+                        if node.removeprefix("analyser.") not in trajectory_analysers
+                    )
+                    per_point_product_bytes = (
+                        workspace.retained_device_bytes
+                        + workspace.retained_host_bytes
+                    ) * (1 + downstream_count)
+                    merged_bytes = scan_size * per_point_product_bytes
+                    final_workspace = _analyzer_workspace_bytes(
+                        max(1, merged_bytes),
+                        {name: analysers[name] for name in deferred_analysers},
+                        n_traj=n_traj,
+                        total_n_traj=n_traj,
+                        saved_samples=record_samples,
+                        n_channels=n_record_modes,
+                        real_itemsize=real_itemsize,
+                        backend_name=backend_name,
+                        phases=node_phases,
+                        chunk_samples=delivery_samples,
+                        time_streamed=streamed,
+                    )
+                    deferred_device_bytes = final_workspace.device_bytes
+                    deferred_host_bytes = merged_bytes + final_workspace.host_bytes
+            if deferred_device_bytes or deferred_host_bytes:
+                adjusted_capacity = capacity_now(
+                    deferred_device_bytes, deferred_host_bytes
+                )
+                if adjusted_capacity < 1:
+                    tile_count = 1
+                    tile_size = 1
+                elif adjusted_capacity < tile_size:
+                    # The deferred post-merge work is charged against the same
+                    # budget: re-split the scan with the reduced capacity.
+                    tile_count = math.ceil(scan_size / adjusted_capacity)
+                    lengths = tuple(
+                        stop - start
+                        for start, stop in balanced_intervals(scan_size, tile_count)
+                    )
+                    tile_size = max(lengths)
+        elif not can_tile:
+            # One tile of the whole scan: no split, and a scan that cannot be
+            # tiled is a job whose record must fit the budget whole.
+            tile_count = 1
+            tile_size = scan_size
+        else:
+            # Not even one scan point fits: the candidate is infeasible and the
+            # error of its budget is raised by ``raise_blocked``.
+            tile_count = scan_size
+            tile_size = 1
+        peaks = stage_peaks(tile_size, deferred_device_bytes, deferred_host_bytes)
+        raw_device_peak = max(device for device, _ in peaks.values())
+        raw_host_peak = max(host for _, host in peaks.values())
+        device_peak = raw_device_peak if backend_name == "cupy" else 0
+        host_peak = raw_host_peak
+        materialized_overflow = False
+        if capacity < 1:
+            blocker: str | None = "not even one scan point fits the budget"
+        elif device_budget is not None and device_peak > device_budget:
+            blocker = "device peak over budget"
+            materialized_overflow = not can_tile
+        elif host_budget is not None and host_peak > host_budget:
+            blocker = "host peak over budget"
+            materialized_overflow = not can_tile
+        else:
+            blocker = None
 
-    capacity = capacity_now(0, 0)
-    if capacity < 1:
-        raise_no_fit(0, 0)
-    if can_tile:
-        tile_size = capacity
-    else:
-        tile_size = scan_size
-        peaks = stage_peaks(scan_size, 0, 0)
-        required_device = max(device for device, _ in peaks.values())
-        required_host = max(host for _, host in peaks.values())
-        device_exceeded = device_budget is not None and required_device > device_budget
-        host_exceeded = host_budget is not None and required_host > host_budget
-        if device_exceeded or host_exceeded:
-            required = required_device if device_exceeded else required_host
-            limiting_budget = device_budget if device_exceeded else host_budget
-            limiting_kind = budget_kind if device_exceeded else "host"
-            assert limiting_budget is not None
-            raise SDEMemoryPlanningError(
-                "The SDE result requires materializing the complete scan trajectory "
-                f"({required / _MIB:.1f} MiB estimated) but the {limiting_kind} "
-                f"budget is {limiting_budget / _MIB:.1f} MiB. Configure an "
-                "analyser with trajectory_output: null so qphase_sde can process "
-                "scan tiles, reduce the trajectory size, or increase the "
-                "resource limit."
-            )
-    tile_size = int(max(1, tile_size))
-    tile_count = math.ceil(scan_size / tile_size)
-    if adaptive_active and tile_count > 1:
-        raise SDEMemoryPlanningError(
-            "adaptive stepping shares one error-controlled time grid across "
-            "the fused scan, so scan tiling would change the numerical "
-            "result; raise the memory budget, reduce the scan size, or "
-            "disable adaptive stepping"
-        )
-    deferred_analysers: tuple[str, ...] = ()
-    deferred_device_bytes = 0
-    deferred_host_bytes = 0
-    if product_graph is not None and tile_size < scan_size:
-        tile_scope, final_scope = typed_scan_scope(product_graph, analysers)
-        trajectory_consumers = {
-            binding.consumer
-            for binding in product_graph.external_inputs
-            if binding.product == "trajectories"
-        }
-        blocked = sorted(trajectory_consumers & final_scope)
-        if blocked:
-            raise SDEMemoryPlanningError(
-                "scan tiling is required by the resource budget, but analysers "
-                f"{[node.removeprefix('analyser.') for node in blocked]!r} "
-                "consume trajectories without scan-tile support; trajectories "
-                "cannot be merged across scan tiles. Reduce the scan size, "
-                "raise the memory budget, or use analysers that support scan "
-                "tiling."
-            )
-        published = product_graph.terminal_outputs()
-        for node in product_graph.nodes:
-            published[node.node_id].update(node.publish_outputs)
-        table_products = sorted(
-            output.name
-            for node in product_graph.nodes
-            for output in node.outputs
-            if output.table is not None and output.name in published[node.node_id]
-        )
-        if table_products:
-            raise SDEMemoryPlanningError(
-                "scan tiling is required by the resource budget, but products "
-                f"{table_products!r} are ragged/table terminals; ragged/table "
-                "products require a domain-specific reducer (future work) and "
-                "cannot be merged across scan tiles. Reduce the scan size or "
-                "raise the memory budget so the scan fits one tile."
-            )
-        if final_scope:
-            deferred_analysers = tuple(
-                sorted(node.removeprefix("analyser.") for node in final_scope)
-            )
-            # Deferred execution retains the merged tile-scope products at
-            # full scan size until the final phase, whose analysers then run
-            # once on full-scan inputs. Merged product sizes are approximated
-            # by the accumulator-sized per-point products of the tile-scope
-            # trajectory analysers; each downstream tile-scope product is
-            # assumed no larger than those (it derives from them). The
-            # final-phase workspace is estimated against the merged input.
-            downstream_count = sum(
-                1
-                for node in tile_scope
-                if node.removeprefix("analyser.") not in trajectory_analysers
-            )
-            per_point_product_bytes = (
-                batch_workspace.retained_device_bytes
-                + batch_workspace.retained_host_bytes
-            ) * (1 + downstream_count)
-            merged_bytes = scan_size * per_point_product_bytes
-            final_workspace = _analyzer_workspace_bytes(
-                max(1, merged_bytes),
-                {name: analysers[name] for name in deferred_analysers},
-                n_traj=n_traj,
-                total_n_traj=n_traj,
-                saved_samples=record_samples,
-                n_channels=n_record_modes,
-                real_itemsize=real_itemsize,
-                backend_name=backend_name,
-                phases=node_phases,
-                chunk_samples=delivery_samples,
-                time_streamed=streamed,
-            )
-            deferred_device_bytes = final_workspace.device_bytes
-            deferred_host_bytes = merged_bytes + final_workspace.host_bytes
-
-    if can_tile:
-        adjusted_capacity = capacity_now(deferred_device_bytes, deferred_host_bytes)
-        if adjusted_capacity < 1:
+        def raise_blocked() -> None:
+            """Raise the located error this candidate is blocked by."""
+            if capacity < 1:
+                raise_no_fit(0, 0)
+            if not can_tile_now:
+                peaks_all = stage_peaks(scan_size, 0, 0)
+                required_device = max(device for device, _ in peaks_all.values())
+                required_host = max(host for _, host in peaks_all.values())
+                device_exceeded = (
+                    device_budget is not None and required_device > device_budget
+                )
+                host_exceeded = host_budget is not None and required_host > host_budget
+                if device_exceeded or host_exceeded:
+                    required = required_device if device_exceeded else required_host
+                    limiting_budget = (
+                        device_budget if device_exceeded else host_budget
+                    )
+                    limiting_kind = budget_kind if device_exceeded else "host"
+                    assert limiting_budget is not None
+                    raise SDEMemoryPlanningError(
+                        "The SDE result requires materializing the complete scan "
+                        f"trajectory ({required / _MIB:.1f} MiB estimated) but the "
+                        f"{limiting_kind} budget is "
+                        f"{limiting_budget / _MIB:.1f} MiB. Configure an "
+                        "analyser with trajectory_output: null so qphase_sde can "
+                        "process scan tiles, reduce the trajectory size, or "
+                        "increase the resource limit."
+                    )
+            if device_budget is not None and device_peak > device_budget:
+                raise SDEMemoryPlanningError(
+                    _minimum_working_set_message(
+                        device_budget, device_peak, backend_name
+                    )
+                )
+            if host_budget is not None and host_peak > host_budget:
+                if deferred_analysers:
+                    raise SDEMemoryPlanningError(
+                        "scan tiling defers analysers "
+                        f"{list(deferred_analysers)!r} to post-merge execution: the "
+                        "merged tile products plus final-phase workspace need an "
+                        f"estimated {deferred_host_bytes / _MIB:.1f} MiB of host "
+                        f"memory at full scan size, pushing the host estimate to "
+                        f"{host_peak / _MIB:.1f} MiB over the "
+                        f"{host_budget / _MIB:.1f} MiB host budget. Reduce the scan "
+                        "size, raise the memory budget, or use analysers that "
+                        "support scan tiling."
+                    )
+                raise SDEMemoryPlanningError(
+                    "The SDE analyser/retained trajectory requires "
+                    f"{host_peak / _MIB:.1f} MiB of host memory but the host budget "
+                    f"is {host_budget / _MIB:.1f} MiB. Reduce the saved trajectory, "
+                    "set trajectory_output: null, or use analysers that support "
+                    "trajectory batching."
+                )
             raise_no_fit(deferred_device_bytes, deferred_host_bytes)
-        tile_size = min(tile_size, adjusted_capacity)
-        tile_count = math.ceil(scan_size / tile_size)
 
-    peaks = stage_peaks(tile_size, deferred_device_bytes, deferred_host_bytes)
-    raw_device_peak = max(device for device, _ in peaks.values())
-    raw_host_peak = max(host for _, host in peaks.values())
-    device_peak = raw_device_peak if backend_name == "cupy" else 0
-    host_peak = raw_host_peak
-    peak = device_peak if backend_name == "cupy" else host_peak
-    if device_budget is not None and device_peak > device_budget:
-        raise SDEMemoryPlanningError(
-            _minimum_working_set_message(device_budget, device_peak, backend_name)
-        )
-    if host_budget is not None and host_peak > host_budget:
-        if deferred_analysers:
-            raise SDEMemoryPlanningError(
-                "scan tiling defers analysers "
-                f"{list(deferred_analysers)!r} to post-merge execution: the "
-                "merged tile products plus final-phase workspace need an "
-                f"estimated {deferred_host_bytes / _MIB:.1f} MiB of host memory "
-                f"at full scan size, pushing the host estimate to "
-                f"{host_peak / _MIB:.1f} MiB over the "
-                f"{host_budget / _MIB:.1f} MiB host budget. Reduce the scan "
-                "size, raise the memory budget, or use analysers that support "
-                "scan tiling."
+        return {
+            "batch": int(batch),
+            "batch_count": int(batch_count),
+            "workspace": workspace,
+            "can_tile": bool(can_tile),
+            "capacity": int(capacity),
+            "tile_count": int(tile_count),
+            "tile_size": int(tile_size),
+            "deferred_analysers": deferred_analysers,
+            "deferred_device_bytes": int(deferred_device_bytes),
+            "deferred_host_bytes": int(deferred_host_bytes),
+            "peaks": peaks,
+            "device_peak": int(device_peak),
+            "host_peak": int(host_peak),
+            "feasible": blocker is None,
+            "blocker": blocker,
+            "materialized_overflow": bool(materialized_overflow),
+            "raise_blocked": raise_blocked,
+            "working_device_per_point": working_device_per_point,
+            "working_host_per_point": working_host_per_point,
+            "working_device_fixed": working_device_fixed,
+            "working_host_fixed": working_host_fixed,
+            "analyzer_device_per_point": analyzer_device_per_point,
+            "analyzer_host_per_point": analyzer_host_per_point,
+            "product_device_per_point": product_device_per_point,
+            "product_host_per_point": product_host_per_point,
+            "finalize_device_per_point": finalize_device_per_point,
+            "finalize_host_per_point": finalize_host_per_point,
+            "retained_host_trajectory": int(retained_host_trajectory),
+        }
+
+    # -- joint selection of the physical batch and the scan split (§6.2) -----
+    if explicit_trajectory_batch is not None:
+        candidate_batches = [required_batch]
+        selection = "explicit trajectory_batch_size"
+    elif batching_mode == "off":
+        candidate_batches = [n_traj]
+        selection = "trajectory_batching off"
+    elif batching_mode == "required":
+        candidate_batches = [required_batch]
+        selection = "trajectory_batching required: one logical RNG group"
+    elif automatic_search:
+        # Every whole-group batch size up to the per-point ensemble, largest
+        # first; the scan split of each is derived from its own tile capacity.
+        candidate_batches = [n_traj]
+        candidate_batches.extend(
+            range(
+                ((n_traj - 1) // logical_rng_group) * logical_rng_group,
+                logical_rng_group - 1,
+                -logical_rng_group,
             )
-        raise SDEMemoryPlanningError(
-            "The SDE analyser/retained trajectory requires "
-            f"{host_peak / _MIB:.1f} MiB of host memory but the host budget is "
-            f"{host_budget / _MIB:.1f} MiB. Reduce the saved trajectory, set "
-            "trajectory_output: null, or use analysers that support "
-            "trajectory batching."
         )
+        selection = (
+            "largest parallel trajectory count under both budgets, then "
+            "fewest work units, then fewest tiles, then the largest batch"
+        )
+    else:
+        candidate_batches = [n_traj]
+        selection = "no trajectory batching candidate applies"
+    layouts = [layout_for(candidate) for candidate in candidate_batches]
+    feasible_layouts = [layout for layout in layouts if layout["feasible"]]
+    if not feasible_layouts:
+        if len(layouts) > 1:
+            # The automatic search over whole-group batch sizes found nothing:
+            # the smallest legal split already exceeds a budget, so the job
+            # cannot be batched at all.
+            raise SDEMemoryPlanningError(
+                "trajectory batching cannot fit one logical RNG group: the "
+                f"minimum candidate is {logical_rng_group} trajectories. Raise "
+                "the memory budget or set a smaller rng_group_size."
+            )
+        # A single configured candidate: report the budget that blocks it.
+        layouts[0]["raise_blocked"]()
+        raise SDEMemoryPlanningError(  # pragma: no cover - raise_blocked raises
+            "no trajectory batch and scan split of this job fits the budget"
+        )
+    if len(feasible_layouts) == 1:
+        layout = feasible_layouts[0]
+    else:
+        layout = min(
+            feasible_layouts,
+            key=lambda item: (
+                -item["batch"] * item["tile_size"],
+                item["tile_count"] * item["batch_count"],
+                item["tile_count"],
+                -item["batch"],
+            ),
+        )
+    trajectory_batch = int(layout["batch"])
+    trajectory_batch_count = int(layout["batch_count"])
+    tile_size = int(layout["tile_size"])
+    tile_count = int(layout["tile_count"])
+    deferred_analysers = layout["deferred_analysers"]
+    deferred_device_bytes = int(layout["deferred_device_bytes"])
+    deferred_host_bytes = int(layout["deferred_host_bytes"])
+    device_peak = int(layout["device_peak"])
+    host_peak = int(layout["host_peak"])
+    peak = device_peak if backend_name == "cupy" else host_peak
+    product_device_per_point = int(layout["product_device_per_point"])
+    product_host_per_point = int(layout["product_host_per_point"])
+    finalize_device_per_point = int(layout["finalize_device_per_point"])
+    finalize_host_per_point = int(layout["finalize_host_per_point"])
+    analyzer_device_per_point = int(layout["analyzer_device_per_point"])
+    analyzer_host_per_point = int(layout["analyzer_host_per_point"])
+    retained_host_trajectory = int(layout["retained_host_trajectory"])
+    # The candidate table of §6.2: every batch size considered, with the scan
+    # split the budgets allow for it, the parallel trajectory count, the work
+    # units (one commit and one fused pass per unit) and the worst case an
+    # interruption would redo. It is what makes the choice explainable without
+    # re-running the planner, and it records the alternatives a smaller batch
+    # would offer.
+    candidate_table: tuple[dict[str, Any], ...] = tuple(
+        {
+            "batch": int(item["batch"]),
+            "batch_count": int(item["batch_count"]),
+            "tile_capacity": int(item["capacity"]),
+            "tile_count": int(item["tile_count"]),
+            "max_tile_points": int(item["tile_size"]),
+            "parallel_trajectories": int(item["batch"] * item["tile_size"]),
+            "work_units": int(item["tile_count"] * item["batch_count"]),
+            "worst_replay_trajectory_steps": int(
+                item["batch"] * item["tile_size"] * steps
+            ),
+            "device_peak_bytes": int(item["device_peak"]),
+            "host_peak_bytes": int(item["host_peak"]),
+            "feasible": bool(item["feasible"]),
+            "blocker": item["blocker"],
+            "selected": bool(
+                item["batch"] == trajectory_batch
+                and item["tile_count"] == tile_count
+                and item["tile_size"] == tile_size
+            ),
+        }
+        for item in layouts
+    )
     analysis_scope = (
         "per_tile"
         if analysis_enabled
@@ -1129,6 +1356,8 @@ def build_execution_plan(
         time_streaming_resolved=time_plan.strategy,
         streaming_blockers=tuple(blocker.describe() for blocker in time_plan.blockers),
         checkpoint_plan=checkpoint_plan,
+        candidate_table=candidate_table,
+        candidate_selection=selection,
     )
 
 

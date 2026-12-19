@@ -78,6 +78,7 @@ __all__ = [
     "TileHistory",
     "observer_streaming_declarations",
     "owned_copy",
+    "require_declared_padding",
     "require_unpadded_window",
     "time_consumer_support",
 ]
@@ -585,6 +586,12 @@ class TimeConsumerCapabilities:
     cross-chunk state as portable values and that ``restore`` continues the
     stream exactly from it; the planner needs it on every time-phase node of a
     job that asks for the ``time`` resume level.
+    ``supports_padded_window`` states that the consumer folds only the first
+    ``valid_length`` samples of a chunk and ignores the trailing padding a
+    sampled-product producer may leave in it. A chunk whose ``valid_length`` is
+    below ``n_new`` is refused at every entry of a consumer that does not
+    declare it: whether padding is acceptable is a property of the consumer,
+    never something the runtime infers from the samples it happens to hold.
     For a transform, ``anchor_lag_samples``, ``output_dtype``,
     ``output_modes``, ``channel_names`` and ``units`` describe its output
     stream and must agree with its final declaration.
@@ -596,6 +603,10 @@ class TimeConsumerCapabilities:
     #: (``prepare_tile`` / ``consume_tile``). ``False`` keeps the per-point
     #: schedule; a third-party consumer needs no new method.
     batched_delivery: bool = False
+    #: Whether the consumer accepts a padded window (``valid_length < n_new``).
+    #: ``False`` — the default — makes the runtime refuse such a delivery at
+    #: every entry instead of letting a consumer fold padding as data.
+    supports_padded_window: bool = False
     max_lookahead_samples: int = 0
     max_history_samples: int = 0
     allows_empty_chunks: bool = True
@@ -1062,6 +1073,30 @@ def require_unpadded_window(chunk: Any, *, label: str, entry: str) -> None:
     raise ValueError(
         f"{label} {entry} carries {n_new} sample(s) but declares {valid} valid; "
         f"a padded window is not supported by the {entry} entry"
+    )
+
+
+def require_declared_padding(
+    chunk: Any, *, label: str, entry: str, supports_padded_window: bool
+) -> None:
+    """Refuse a padded window at any consumer that did not declare support.
+
+    Every consumer entry — the per-point one, the batched tile one and each
+    transform view handed downstream — checks the delivery against the
+    consumer's own ``supports_padded_window`` declaration, so the padding policy
+    of a plugin is an explicit capability rather than an inference from the
+    samples a call happens to carry.
+    """
+    if bool(supports_padded_window):
+        return
+    n_new = int(chunk.n_new)
+    valid = int(chunk.valid_length)
+    if valid == n_new:
+        return
+    raise ValueError(
+        f"{label} {entry} carries {n_new} sample(s) but declares {valid} valid; "
+        f"the consumer does not declare supports_padded_window, so a padded "
+        f"window is refused at the {entry} entry"
     )
 
 

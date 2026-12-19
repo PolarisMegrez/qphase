@@ -30,17 +30,92 @@ __all__ = [
     "CheckpointPlan",
     "CheckpointRequest",
     "NodeExecutionPlan",
+    "ScanInterval",
     "SnapshotGrid",
     "StreamedPlanUnavailableError",
     "TimeBlocker",
     "TimePlan",
     "_AnalyserWorkspace",
+    "balanced_intervals",
+    "batch_intervals",
     "require_derivable_output_grid",
     "resolve_time_grid",
 ]
 
 #: Version of the planning logic recorded in every plan payload.
-PLANNER_VERSION: str = "qphase_sde.planner/2"
+PLANNER_VERSION: str = "qphase_sde.planner/3"
+
+
+@dataclass(frozen=True)
+class ScanInterval:
+    """One contiguous, half-open range of scan points of a plan."""
+
+    index: int
+    start: int
+    stop: int
+
+    @property
+    def length(self) -> int:
+        """Number of scan points the range covers."""
+        return int(self.stop) - int(self.start)
+
+    def to_dict(self) -> dict[str, int]:
+        """Return JSON-compatible interval metadata."""
+        return {
+            "index": int(self.index),
+            "start": int(self.start),
+            "stop": int(self.stop),
+            "length": self.length,
+        }
+
+
+def balanced_intervals(total: int, count: int) -> tuple[tuple[int, int], ...]:
+    """Split ``total`` items into ``count`` contiguous ranges, balanced.
+
+    The ranges cover ``[0, total)`` in order, are non-empty and their lengths
+    differ by at most one; the extra items go to the **last** ranges
+    (``31`` points in ``3`` tiles is ``10 + 10 + 11``). One description of the
+    split drives the planner, the executor, the progress report, the absolute
+    point labels, the product concatenation, the cursor and the resume check:
+    two plans that agree on the largest tile but not on the boundaries are
+    different layouts.
+    """
+    items = int(total)
+    parts = int(count)
+    if parts < 1:
+        raise ValueError(f"a scan split needs at least one interval, got {parts}")
+    if items < parts:
+        raise ValueError(
+            f"{items} scan point(s) cannot fill {parts} non-empty tile(s)"
+        )
+    base, extra = divmod(items, parts)
+    lengths = (base,) * (parts - extra) + (base + 1,) * extra
+    intervals: list[tuple[int, int]] = []
+    start = 0
+    for length in lengths:
+        intervals.append((start, start + length))
+        start += length
+    return tuple(intervals)
+
+
+def batch_intervals(
+    n_traj: int, batch_size: int
+) -> tuple[tuple[int, int], ...]:
+    """Split ``n_traj`` trajectories into the physical batch ranges of a point.
+
+    The last range carries the real tail length (never padding). This is the
+    one description of the batch split the cursor, the resume check and the
+    runtime iterate; nothing multiplies a batch index by a fixed size.
+    """
+    total = int(n_traj)
+    step = int(batch_size)
+    if step < 1:
+        raise ValueError(f"a trajectory batch size must be positive, got {step}")
+    if total < 1:
+        raise ValueError(f"a scan point needs at least one trajectory, got {total}")
+    return tuple(
+        (start, min(start + step, total)) for start in range(0, total, step)
+    )
 
 
 class SDEMemoryPlanningError(RuntimeError):
@@ -490,6 +565,36 @@ class SDEExecutionPlan:
     time_streaming_resolved: str = "materialized"
     streaming_blockers: tuple[str, ...] = ()
     checkpoint_plan: CheckpointPlan | None = None
+    #: The joint candidate table of §6.2: every physical batch size the planner
+    #: considered with the scan split its own tile capacity allows, the
+    #: parallel trajectory count, the work units and the worst-case replay.
+    candidate_table: tuple[dict[str, Any], ...] = ()
+    #: One-line rule the selected candidate won by.
+    candidate_selection: str = ""
+
+    @property
+    def tile_intervals(self) -> tuple[tuple[int, int], ...]:
+        """Contiguous, balanced scan ranges of this plan (one per tile)."""
+        return balanced_intervals(self.scan_size, self.tile_count)
+
+    @property
+    def trajectory_batch_intervals(self) -> tuple[tuple[int, int], ...]:
+        """Physical trajectory batch ranges of one scan point."""
+        return batch_intervals(self.n_traj_per_point, self.trajectory_batch_size)
+
+    def tiles(self) -> tuple[ScanInterval, ...]:
+        """Return the scan ranges of this plan as indexed records."""
+        return tuple(
+            ScanInterval(index=index, start=start, stop=stop)
+            for index, (start, stop) in enumerate(self.tile_intervals)
+        )
+
+    def batches(self) -> tuple[ScanInterval, ...]:
+        """Return the trajectory batch ranges of one point as indexed records."""
+        return tuple(
+            ScanInterval(index=index, start=start, stop=stop)
+            for index, (start, stop) in enumerate(self.trajectory_batch_intervals)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-compatible plan metadata.
@@ -506,6 +611,13 @@ class SDEExecutionPlan:
         payload["deferred_analysers"] = list(self.deferred_analysers)
         payload["streaming_blockers"] = list(self.streaming_blockers)
         payload["node_plans"] = [node.to_dict() for node in self.node_plans]
+        payload["tile_intervals"] = [list(item) for item in self.tile_intervals]
+        payload["trajectory_batch_intervals"] = [
+            list(item) for item in self.trajectory_batch_intervals
+        ]
+        payload["candidate_table"] = [dict(item) for item in self.candidate_table]
+        if not self.candidate_selection:
+            payload.pop("candidate_selection")
         if self.time_plan is not None:
             payload["time_plan"] = self.time_plan.to_dict()
         if self.budget is not None:

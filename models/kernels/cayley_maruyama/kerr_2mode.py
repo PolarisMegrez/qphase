@@ -9,9 +9,11 @@ from qphase.backend.base import BackendBase
 
 from models.kernels.base import ModelKernelPlugin
 from models.kernels.cupy_utils import (
+    CHUNK_NOISE_LOGICAL_GROUP_BLOCK,
     broadcast_param,
     compile_cached_kernel,
     get_lru_buffer,
+    resolve_chunk_noise,
 )
 from models.kernels.cupy_utils import (
     synchronize_current_stream as _synchronize_current_stream,
@@ -149,6 +151,12 @@ void __kerr_2mode_cayley_chunk_func__(
     const $T$* __restrict__ gamma_b,
     const $T$* __restrict__ g,
     $T$ dt,
+    $T$ noise_scale,
+    int noise_layout,
+    int rows_per_point,
+    int group_size,
+    int groups_per_point,
+    int tail_group_rows,
     int n_steps,
     int n,
     const int* __restrict__ save_offsets,
@@ -169,11 +177,34 @@ void __kerr_2mode_cayley_chunk_func__(
     $T$ gb = ($T$)gamma_b[i];
     $T$ coupling = ($T$)g[i];
     int save_cursor = 0;
+    // Addressing of this row's deviates, resolved once per thread: layout 0
+    // keeps the historical (step, row, component) block, layout 1 reads one
+    // contiguous block per logical RNG group, whose step stride is the group's
+    // real row count (a short tail group is never padded).
+    long long block_base = 0;
+    int group_rows = n;
+    int row_in_group = i;
+    if (noise_layout == 1) {
+        int point = i / rows_per_point;
+        int row = i - point * rows_per_point;
+        int local = row / group_size;
+        row_in_group = row - local * group_size;
+        group_rows = (local == groups_per_point - 1) ? tail_group_rows : group_size;
+        block_base = (long long)(i - row_in_group) * (long long)n_steps;
+    }
 
     for (int step = 0; step < n_steps; ++step) {
-        int noise_base = (step * n + i) * 4;
+        long long noise_base = (
+            noise_layout == 1
+            ? (block_base + (long long)step * group_rows + row_in_group) * 4
+            : ((long long)step * n + i) * 4
+        );
+        $T$ dW_row[4];
+        for (int component = 0; component < 4; ++component) {
+            dW_row[component] = dW[noise_base + component] * noise_scale;
+        }
         advance_kerr_2mode_$S$(
-            &alpha, &beta, &dW[noise_base],
+            &alpha, &beta, dW_row,
             wa, wb, ch, ga, gb, coupling, dt
         );
         if (save_cursor < n_saves && step + 1 == save_offsets[save_cursor]) {
@@ -190,6 +221,10 @@ void __kerr_2mode_cayley_chunk_func__(
 }
 """
 )
+
+#: Noise conventions this provider's fused chunk entry implements.
+_CHUNK_NOISE_LAYOUT = CHUNK_NOISE_LOGICAL_GROUP_BLOCK
+_CHUNK_NOISE_SCALE = True
 
 _BUFFER_CACHE: dict[tuple[int, Any], Any] = {}
 _BUFFER_KEYS: list[tuple[int, Any]] = []
@@ -292,8 +327,16 @@ def fused_step_chunk(
     n_steps: int,
     save_offsets: tuple[int, ...],
     record_modes: tuple[int, ...],
+    noise_layout: Any | None = None,
 ) -> tuple[Any, Any]:
-    """Advance a fixed two-mode Kerr chunk and return final and saved states."""
+    """Advance a fixed two-mode Kerr chunk and return final and saved states.
+
+    ``noise_layout`` selects the physical addressing of the noise buffer: with
+    ``None`` the historical ``(n_steps, n, 4)`` block already scaled by
+    ``sqrt(dt)``; with a ``logical_group_block`` descriptor one contiguous
+    block per logical RNG group, and the descriptor's ``scale`` applied to
+    every deviate here instead of by the caller.
+    """
     del backend
     import cupy as cp
 
@@ -306,11 +349,14 @@ def fused_step_chunk(
         raise ValueError("record_modes must be non-empty and unique")
     if any(mode not in (0, 1) for mode in record_modes):
         raise ValueError("Kerr2 chunk record_modes must contain only 0 or 1")
-    if tuple(noise.shape) != (n_steps, n, 4):
-        raise ValueError(
-            "Kerr2 Cayley chunk noise must have shape "
-            f"({n_steps}, {n}, 4); got {noise.shape}"
-        )
+    layout_code, addressing, scale = resolve_chunk_noise(
+        noise,
+        label="Kerr2 Cayley chunk",
+        n_steps=n_steps,
+        n_rows=n,
+        noise_dim=4,
+        noise_layout=noise_layout,
+    )
     if any(offset < 1 or offset > n_steps for offset in save_offsets):
         raise ValueError("save_offsets must be within the chunk")
     if tuple(sorted(set(save_offsets))) != save_offsets:
@@ -347,6 +393,9 @@ def fused_step_chunk(
             d_w,
             *params_device,
             rdtype.type(dt),
+            rdtype.type(scale),
+            layout_code,
+            *addressing,
             n_steps,
             n,
             offsets,
@@ -367,6 +416,8 @@ class Kerr2ModeCayleyCuPyKernel(ModelKernelPlugin):
     scheme = "cayley_maruyama"
     backend_name = "cupy"
     operations = frozenset({"step", "step_chunk"})
+    chunk_noise_layout = _CHUNK_NOISE_LAYOUT
+    chunk_noise_scale = _CHUNK_NOISE_SCALE
 
     def release_device_buffers(self) -> None:
         """Drop the chunk/step buffers and launch references of this kernel."""
@@ -396,6 +447,7 @@ class Kerr2ModeCayleyCuPyKernel(ModelKernelPlugin):
         n_steps: int,
         save_offsets: tuple[int, ...],
         record_modes: tuple[int, ...],
+        noise_layout: Any | None = None,
     ) -> tuple[Any, Any]:
         del t
         return fused_step_chunk(
@@ -407,4 +459,5 @@ class Kerr2ModeCayleyCuPyKernel(ModelKernelPlugin):
             n_steps=n_steps,
             save_offsets=save_offsets,
             record_modes=record_modes,
+            noise_layout=noise_layout,
         )
