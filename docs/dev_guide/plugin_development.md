@@ -283,6 +283,39 @@ shared transform once, and leaves branches that cannot batch on the original
 per-point schedule. Both producers use it for their root reductions; a
 third-party plugin needs neither method.
 
+A consumer that folds only the **valid prefix** of a window must say so with
+`capabilities().supports_padded_window = True` (the default is `False`). The
+runtime checks that declaration at every entry — the per-point `consume`, the
+batched `consume_tile` and every view a transform hands downstream — and
+refuses a window with `valid_length < n_new` *before* calling a consumer that
+does not declare it, instead of letting padding be folded as data. Both
+production statistics plugins declare it and still reject a padded window with
+`contracts.streaming.require_unpadded_window`.
+
+### Model kernel providers: noise layout and scale
+
+A fused chunk kernel may declare two optional capabilities through its model
+kernel provider (`models/kernels/base.py`): `chunk_noise_layout()` names the
+physical layout it reads and `chunk_noise_scale()` whether the kernel applies
+the `sqrt(dt)` of the Wiener increments itself. Undeclared is the historical
+convention: the step-major `(C, B, Z)` block scaled by the engine, which keeps
+every provider that says nothing unchanged. A provider that declares the
+logical-group block receives one contiguous `(C, c_g, Z)` block per logical RNG
+group (each group still drawn by one call of the same generator, so the stream
+and the next draw are bit-identical); the addresses are computed at run time
+from the real group sizes and noise dimension, never from constants. A
+declaration mismatch in either direction is refused with an error rather than
+read with the wrong convention. Planning bills the fallback temporary only for
+providers that do not declare the layout — and, because the backends write a
+float64 target in place only when it is contiguous, a float32 noise buffer is
+billed the float64 draw plus its cast copy in either layout. The plan report
+records the resolved declaration (`fused_chunk_layout`,
+`noise_scale_execution`: `in_kernel` or `engine`, `fused_chunk_layout_reason`)
+and each run's metadata records what it really read (`noise_layout`: declared,
+resolved, `reason` for a fallback, `scale_execution`), so a change of the
+physical layout or of the multiplication place is visible in the plan and the
+run rather than only in the numbers.
+
 A **transform** (``kind="transform"``, output a `TimeSeriesDataset`) returns
 `TimeChunk` views from `consume`/`finalize` and declares its output contract:
 `anchor_lag_samples` (trailing anchors that lack future samples),

@@ -1373,3 +1373,90 @@ def test_a_non_identity_column_mapping_bills_the_whole_chunk_copy():
     assert "input_history.column_map_copy" not in {
         entry.item for entry in mapped.budget.stage("advance").entries
     }
+
+
+class _Float32Backend(_Backend):
+    config = SimpleNamespace(float_dtype="float32")
+
+    def rng_handle_footprint(self, rng=None):
+        from qphase.backend.rng_state import RngHandleFootprint
+
+        del rng
+        return RngHandleFootprint(device_bytes=64 * 1024, note="planner double")
+
+
+class _GroupBlockIntegrator(_Integrator):
+    """A fused chunk entry that declares the logical-group block layout."""
+
+    def supports_chunk_step(self, model, backend):
+        return True
+
+    def chunk_noise_capability(self, model, backend):
+        from qphase_sde.numerics.noise_layout import LOGICAL_GROUP_BLOCK
+
+        return LOGICAL_GROUP_BLOCK, True
+
+
+def _float32_streamed_plan(mib, *, group_block):
+    config = EngineConfig(
+        t0=0.0,
+        t1=2048 * 0.01,
+        dt=0.01,
+        n_traj=128,
+        seed=127,
+        rng_group_size=128,
+        analysis_stride=2048,
+        time_streaming="required",
+        trajectory_batching="off",
+        trajectory_output=None,
+    )
+    return build_execution_plan(
+        config=config,
+        grid=None,
+        model=_Model(),
+        backend=_Float32Backend(),
+        integrator=_GroupBlockIntegrator() if group_block else _Integrator(),
+        analysers=_declared(),
+        resources=SimpleNamespace(gpu_memory_fraction=1.0),
+        device_memory=(int(mib) * MIB, int(mib) * MIB),
+        product_graph=_chain_graph(),
+        job="noise",
+    )
+
+
+def test_a_float32_group_block_plan_bills_the_draw_temporary_and_rejects_tight():
+    """M12a B3: a float32 target pays the float64 draw and the cast copy.
+
+    The planner bills the same temporary in the declared logical-group block
+    layout that it bills in the strided layout, so a budget below the peak is
+    refused instead of being admitted on a 6 MiB noise buffer alone.
+    """
+    elements = 2048 * 128 * 6
+    declared = _float32_streamed_plan(4096, group_block=True)
+    entries = {
+        entry.item: entry
+        for stage in declared.budget.stages
+        for entry in stage.entries
+    }
+    assert declared.memory.estimated_device_peak_bytes > 0
+    assert entries["rng.noise_normal"].device_bytes == elements * 4
+    assert entries["rng.group_block_layout"].device_bytes == elements * (8 + 4)
+    strided = _float32_streamed_plan(4096, group_block=False)
+    strided_entries = {
+        entry.item: entry for stage in strided.budget.stages for entry in stage.entries
+    }
+    assert strided_entries["rng.randn_fallback_temp"].device_bytes == elements * (8 + 4)
+    # The smallest budget that fits the declared plan is found, and one MiB
+    # below it the job is refused: the temporary is part of the decision.
+    low, high = 0, 4096
+    while low < high:
+        middle = (low + high) // 2
+        try:
+            _float32_streamed_plan(middle, group_block=True)
+            high = middle
+        except SDEMemoryPlanningError:
+            low = middle + 1
+    assert low > 0
+    _float32_streamed_plan(low, group_block=True)
+    with pytest.raises(SDEMemoryPlanningError, match="working-set budget"):
+        _float32_streamed_plan(low - 1, group_block=True)

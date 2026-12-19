@@ -191,7 +191,9 @@ _LAUNCH_REFERENCES: list[tuple[Any, tuple[Any, ...]]] = []
 
 def _release_cached_buffers() -> None:
     """Drop every device buffer cached across chunk calls of this kernel."""
-    _synchronize_current_stream()
+    _synchronize_current_stream(
+        device_active=bool(_CHUNK_BUFFER_CACHE or _LAUNCH_REFERENCES)
+    )
     _CHUNK_BUFFER_CACHE.clear()
     _CHUNK_BUFFER_KEYS.clear()
     _LAUNCH_REFERENCES.clear()

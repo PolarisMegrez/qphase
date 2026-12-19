@@ -625,9 +625,14 @@ def build_execution_plan(
             "is shared across the fused ensemble, so trajectories cannot be "
             "split into physical batches"
         )
-    explicit_trajectory_batch = None if requested_batch is None else min(
-        n_traj, int(requested_batch)
+    explicit_trajectory_batch = (
+        None if requested_batch is None else min(n_traj, int(requested_batch))
     )
+    if batching_mode == "off":
+        # ``off`` fixes the physical batch to the whole ensemble: it is the
+        # single candidate and an explicit trajectory_batch_size never splits
+        # it, so the request is dropped before any candidate is built.
+        explicit_trajectory_batch = None
     if requested_batch is not None:
         requested = int(requested_batch)
         if adaptive_active and batching_mode != "off" and requested < n_traj:
@@ -668,6 +673,8 @@ def build_execution_plan(
                 )
             candidate = logical_rng_group
         required_batch = candidate
+    elif batching_mode == "off":
+        required_batch = n_traj
     elif explicit_trajectory_batch is not None:
         required_batch = explicit_trajectory_batch
     else:
@@ -681,6 +688,7 @@ def build_execution_plan(
         and explicit_trajectory_batch is None
         and incremental
         and not should_keep
+        and not adaptive_active
         and (budget is not None or host_budget is not None)
     )
     if automatic_search:
@@ -695,10 +703,22 @@ def build_execution_plan(
             },
             reverse=True,
         )
+    legal_candidates: list[int] = []
     for candidate in candidate_pool:
+        # In automatic search an illegal split is simply not a candidate: the
+        # search only adopts a batch the budget actually admits, so an illegal
+        # entry must not reject the legal ones (the whole ensemble in
+        # particular). A configured single candidate keeps its exact error.
         if candidate < n_traj and product_graph is not None:
-            typed_batch_scope(product_graph, analysers, validate=True)
+            try:
+                typed_batch_scope(product_graph, analysers, validate=True)
+            except SDEMemoryPlanningError:
+                if not automatic_search:
+                    raise
+                continue
         if candidate < n_traj and (not incremental or should_keep):
+            if automatic_search:
+                continue
             raise SDEMemoryPlanningError(
                 "trajectory batching requires trajectory_output: null and every "
                 "analyser that directly consumes trajectories to provide a typed "
@@ -706,6 +726,8 @@ def build_execution_plan(
             )
         batching_probe = candidate // logical_rng_group * logical_rng_group
         if candidate < n_traj and batching_probe != candidate:
+            if automatic_search:
+                continue
             raise SDEMemoryPlanningError(
                 "trajectory batching cannot fit one logical RNG group: the "
                 f"resolved batch size {candidate} is below or not a multiple of "
@@ -713,11 +735,15 @@ def build_execution_plan(
                 "or set a smaller rng_group_size."
             )
         if candidate < logical_rng_group:
+            if automatic_search:
+                continue
             raise SDEMemoryPlanningError(
                 "trajectory batching cannot fit one logical RNG group: the "
                 f"minimum candidate is {logical_rng_group} trajectories. Raise "
                 "the memory budget or set a smaller rng_group_size."
             )
+        legal_candidates.append(candidate)
+    candidate_pool = legal_candidates
     if adaptive_active and min(candidate_pool) < n_traj:
         raise SDEMemoryPlanningError(
             "adaptive stepping shares one error-controlled time grid across "
@@ -1149,30 +1175,28 @@ def build_execution_plan(
         }
 
     # -- joint selection of the physical batch and the scan split (§6.2) -----
-    if explicit_trajectory_batch is not None:
-        candidate_batches = [required_batch]
-        selection = "explicit trajectory_batch_size"
-    elif batching_mode == "off":
+    if batching_mode == "off":
         candidate_batches = [n_traj]
         selection = "trajectory_batching off"
+    elif explicit_trajectory_batch is not None:
+        candidate_batches = [required_batch]
+        selection = "explicit trajectory_batch_size"
     elif batching_mode == "required":
         candidate_batches = [required_batch]
         selection = "trajectory_batching required: one logical RNG group"
     elif automatic_search:
-        # Every whole-group batch size up to the per-point ensemble, largest
-        # first; the scan split of each is derived from its own tile capacity.
-        candidate_batches = [n_traj]
-        candidate_batches.extend(
-            range(
-                ((n_traj - 1) // logical_rng_group) * logical_rng_group,
-                logical_rng_group - 1,
-                -logical_rng_group,
-            )
-        )
+        # Every legal whole-group batch size up to the per-point ensemble,
+        # largest first; the scan split of each is derived from its own tile
+        # capacity. Candidates the graph or reducers cannot batch are not in
+        # ``candidate_pool`` and are never tried.
+        candidate_batches = list(candidate_pool)
         selection = (
             "largest parallel trajectory count under both budgets, then "
             "fewest work units, then fewest tiles, then the largest batch"
         )
+    elif adaptive_active:
+        candidate_batches = [n_traj]
+        selection = "adaptive stepping: the whole ensemble is the only candidate"
     else:
         candidate_batches = [n_traj]
         selection = "no trajectory batching candidate applies"
@@ -1189,7 +1213,18 @@ def build_execution_plan(
                 "the memory budget or set a smaller rng_group_size."
             )
         # A single configured candidate: report the budget that blocks it.
-        layouts[0]["raise_blocked"]()
+        try:
+            layouts[0]["raise_blocked"]()
+        except SDEMemoryPlanningError as error:
+            if adaptive_active:
+                raise SDEMemoryPlanningError(
+                    f"{error} Adaptive stepping shares one error-controlled "
+                    "time grid across the fused ensemble, so trajectory "
+                    "batching cannot be used to fit this budget: raise the "
+                    "memory budget, reduce the scan size, or disable adaptive "
+                    "stepping."
+                ) from error
+            raise
         raise SDEMemoryPlanningError(  # pragma: no cover - raise_blocked raises
             "no trajectory batch and scan split of this job fits the budget"
         )

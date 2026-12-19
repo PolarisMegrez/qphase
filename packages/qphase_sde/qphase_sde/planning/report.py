@@ -298,12 +298,25 @@ def _noise_capability_report(
     model: Any, integrator: Any, backend: Any
 ) -> dict[str, Any]:
     """Return the physical noise convention the fused chunk entry declares."""
-    from qphase_sde.numerics.noise_layout import fused_chunk_noise_capability
+    from qphase_sde.numerics.noise_layout import (
+        LOGICAL_GROUP_BLOCK,
+        fused_chunk_noise_resolution,
+    )
 
-    layout, applies_scale = fused_chunk_noise_capability(integrator, model, backend)
+    layout, applies_scale, reason = fused_chunk_noise_resolution(
+        integrator, model, backend
+    )
     return {
         "fused_chunk_layout": str(layout),
         "fused_chunk_applies_scale": bool(applies_scale),
+        # Where the ``sqrt(dt)`` scale is applied: inside the fused chunk entry
+        # when the provider declared it, otherwise by the engine on the noise
+        # buffer before the call. A plan says which one, so a change of the
+        # multiplication place is visible in the plan rather than only in the
+        # numbers it produces.
+        "noise_scale_execution": "in_kernel" if applies_scale else "engine",
+        "logical_group_block_layout": str(layout) == LOGICAL_GROUP_BLOCK,
+        "fused_chunk_layout_reason": reason,
         "logical_stream": "SeedSequence[master_seed, point_index, group_index]/uint64",
     }
 

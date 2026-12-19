@@ -410,7 +410,11 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
 
     def release_device_buffers(self) -> None:
         """Drop the per-shape step/chunk buffers and launch references."""
-        _synchronize_current_stream()
+        _synchronize_current_stream(
+            device_active=bool(
+                self._step_buffers or self._chunk_buffers or _LAUNCH_REFERENCES
+            )
+        )
         self._step_buffers.clear()
         self._step_buffer_keys.clear()
         self._chunk_buffers.clear()

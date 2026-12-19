@@ -109,9 +109,15 @@ __all__ = [
 ]
 
 #: Protocol of the snapshot record written by this build. Version 2 records the
-#: balanced scan split and the physical noise layout of the frozen plans: a
-#: generation written before M11 names work units of a fixed-stride tiling and
-#: is refused instead of being re-sliced.
+#: balanced scan split, the trajectory batch split and the chunk/logical-group
+#: geometry of the frozen plans: a generation written before M11 names work
+#: units of a fixed-stride tiling and is refused instead of being re-sliced.
+#: The physical noise layout, the place where the ``sqrt(dt)`` scale is applied
+#: and the reason a declared layout fell back are recorded in the plan report
+#: (``fused_chunk_layout``, ``noise_scale_execution``,
+#: ``fused_chunk_layout_reason``) and in the run metadata (``noise_layout``),
+#: not in this snapshot layout: the layout is fixed by the plan and by the
+#: replay-only policy, so it does not need a snapshot protocol version.
 SDE_SNAPSHOT_PROTOCOL: str = "qphase_sde.snapshot/2"
 
 #: Algorithm that produced the cursor and the reducer state.

@@ -393,3 +393,57 @@ def test_the_cursor_is_checked_against_the_plans_own_intervals():
             SimpleNamespace(cursor={}, next_tile_index=0), tiles, batches, 4,
             batch_index=0,
         )
+
+
+class _NonIncrementalAnalyser(_GridAnalyser):
+    """A trajectory analyser with no incremental reducer across batches."""
+
+    create_result_accumulator = None  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize("requested", [None, 128, 127])
+def test_batching_off_keeps_the_whole_ensemble_whatever_batch_is_asked(requested):
+    """M12a B1: ``off`` is the whole ensemble; an explicit batch is ignored.
+
+    The three independent reproductions — no batch, a legal batch and an
+    illegal one — all plan one physical point of ``n_traj`` trajectories.
+    """
+    extra: dict[str, Any] = {"trajectory_batching": "off"}
+    if requested is not None:
+        extra["trajectory_batch_size"] = requested
+    plan = _plan(points=31, n_traj=640, rng_group_size=128, **extra)
+    assert plan.trajectory_batch_size == 640
+    assert plan.trajectory_batch_count == 1
+    assert plan.trajectory_batch_intervals == ((0, 640),)
+    assert plan.candidate_selection == "trajectory_batching off"
+    table = plan.to_dict()["candidate_table"]
+    assert [row["batch"] for row in table] == [640]
+    assert table[0]["selected"]
+
+
+def test_batching_off_keeps_the_ensemble_with_retained_trajectories():
+    """``off`` plus a published trajectory is one unbatched point, not an error."""
+    plan = _plan(
+        points=31,
+        n_traj=640,
+        rng_group_size=128,
+        trajectory_batching="off",
+        trajectory_batch_size=128,
+        trajectory_output={"stride": 1},
+    )
+    assert plan.trajectory_batch_size == 640
+    assert plan.trajectory_batch_count == 1
+
+
+def test_batching_off_keeps_the_ensemble_without_an_incremental_reducer():
+    """``off`` plus a non-reducible analyser needs no batching, so it plans."""
+    plan = _plan(
+        points=31,
+        n_traj=640,
+        rng_group_size=128,
+        trajectory_batching="off",
+        trajectory_batch_size=128,
+        analysers={"stats": _NonIncrementalAnalyser()},
+    )
+    assert plan.trajectory_batch_size == 640
+    assert plan.trajectory_batch_count == 1

@@ -104,7 +104,7 @@ integrator:
 
 **注意**：即使启用了自适应步进，引擎也会对结果进行插值，以按照 `dt` 和 `return_stride` 定义的固定间隔保存数据。这确保了输出数据始终位于规则的时间网格上，便于后续分析。
 
-**限制**：自适应步进暂不支持资源分区执行。误差控制的时间网格在整个融合 ensemble 上共享，因此 planner 会拒绝 `adaptive` 与 trajectory 分批（`trajectory_batching: required`，或显式小于 `n_traj` 的 `trajectory_batch_size`）的组合，也会拒绝资源预算被迫划分的 scan tile。自适应任务必须能以单 batch、单 scan tile 放入预算；与固定步长运行不同，其结果不保证在重新分区后保持不变。
+**限制**：自适应步进暂不支持资源分区执行。误差控制的时间网格在整个融合 ensemble 上共享，因此 planner 会拒绝 `adaptive` 与 trajectory 分批（`trajectory_batching: required`，或显式小于 `n_traj` 的 `trajectory_batch_size`）的组合，也会拒绝资源预算被迫划分的 scan tile；`auto` 只尝试整批整片，预算容纳就通过。自适应任务必须能以单 batch、单 scan tile 放入预算；与固定步长运行不同，其结果不保证在重新分区后保持不变。
 
 ## 自定义模型
 
@@ -150,8 +150,20 @@ Hermitian 二次型，并保留到四阶的逐轨迹矩摘要。
 
 `trajectory_batching` 可取 `auto`（默认）、`off` 或 `required`；
 `trajectory_batch_size` 是诊断/benchmark 用的可选覆盖，生产任务通常应留空，由当前
-主机/设备资源决定。若单条 trajectory 加 analyser accumulator 仍无法放入预算，
-planner 会在积分前给出内存估算错误。增大 `analysis_stride` 会缩小记录信号和 FFT，
+主机/设备资源决定。`auto` 且未显式给定时，planner 枚举逻辑 RNG group 的所有整倍数
+到整点批量，把 S 个扫描点切成 `T = ceil(S / P)` 个长度相差至多 1 的连续区间（多出
+的点放最后），选择并行轨迹数 `P x B` 最大的候选；并列时依次取更少工作单元、更少分片
+与更大批量。只有合法候选参与搜索：图或归约器不支持分批时，该候选被从搜索中剔除，
+而不是让整个任务被拒绝。`required` 保持原语义：物理批量不超过一个逻辑 RNG group；
+显式的 `trajectory_batch_size` 只作为单一候选被尊重。`off` 表示整个 ensemble 就是一个
+物理点：它是唯一候选，显式的 `trajectory_batch_size` 被忽略。自适应步进下 `auto` 同样
+只以整批整片为候选，能放进预算就通过，否则报预算错误。若单条 trajectory 加 analyser
+accumulator 仍无法放入预算，planner 会在积分前给出内存估算错误。
+
+`checkpoint.level: batch` 下，一个工作单元是同一分片的同一物理批；CuPy 只能按批重放，
+恢复时正在跑的单元整体重做，因此加大物理批量是拿恢复粒度换吞吐，计划通过所报告的
+单元几何给出预计提交间隔。快照带 planner 版本与执行布局，另一套切分写出的快照会被
+拒绝而不是被重新切片。增大 `analysis_stride` 会缩小记录信号和 FFT，
 更粗的 `trajectory_output.stride` 会缩小发布轨迹，但都不会减少积分步数。
 
 显式设置 `trajectory_output: {stride: N}` 时，CuPy 路径先在设备上完成 analyser，再把需要保留的轨迹

@@ -129,7 +129,7 @@ integrator:
 
 **Note**: Even with adaptive stepping, the engine will interpolate the results to save data at fixed intervals defined by `dt` and `return_stride`. This ensures that your output data is always on a regular time grid, simplifying analysis.
 
-**Limitation**: Adaptive stepping does not support resource-partitioned execution. The error-controlled time grid is shared across the whole fused ensemble, so the planner rejects `adaptive` combined with trajectory batching (`trajectory_batching: required`, or an explicit `trajectory_batch_size` below `n_traj`) and with any scan tiling forced by the resource budget. An adaptive job must fit the budget as a single batch and a single scan tile; unlike fixed-step runs, results are not guaranteed to be invariant under repartitioning.
+**Limitation**: Adaptive stepping does not support resource-partitioned execution. The error-controlled time grid is shared across the whole fused ensemble, so the planner rejects `adaptive` combined with trajectory batching (`trajectory_batching: required`, or an explicit `trajectory_batch_size` below `n_traj`) and with any scan tiling forced by the resource budget. `auto` therefore only tries the whole ensemble as one batch and one tile, and accepts it when the budget admits it. An adaptive job must fit the budget as a single batch and a single scan tile; unlike fixed-step runs, results are not guaranteed to be invariant under repartitioning.
 
 ## Defining Models
 
@@ -198,11 +198,35 @@ reduces the number of integration steps.
 `trajectory_batching` accepts `auto` (default), `off`, or `required`.
 `trajectory_batch_size` is an optional diagnostic/benchmark override; normal
 jobs should leave it unset so current host/device resources determine the batch.
+With `auto` (and no explicit `trajectory_batch_size`) the planner enumerates the
+whole multiples of the logical RNG group up to one point batch, splits the scan
+points into `T = ceil(S / P)` contiguous intervals whose lengths differ by at
+most one (the extra points go last), and keeps the candidate with the largest
+parallel trajectory count `P x B`; ties are broken by fewer work units, fewer
+tiles and then the larger batch. Only legal candidates take part: a graph or
+reducer that cannot be batched is dropped from the search rather than
+rejecting the whole job. `required` keeps its historical meaning: the physical
+batch never exceeds one logical RNG group. An explicit `trajectory_batch_size`
+is honoured as a single candidate. `off` means the whole ensemble is one
+physical point: it is the only candidate and an explicit `trajectory_batch_size`
+is ignored. Under `adaptive` stepping, `auto` likewise has the whole ensemble
+as its only candidate; the job is accepted when that single batch and single
+tile fit the budget and refused with the budget error otherwise.
+
+With `checkpoint.level: batch` one work unit is one physical batch of one scan
+tile. A CuPy job replays the interrupted unit on resume, so a larger physical
+batch buys throughput with a coarser resume granularity; the plan publishes the
+expected commit interval through the unit geometry it reports. Snapshots carry
+the planner version and the execution layout, and a snapshot written by another
+split (same tile count, different boundaries) is refused instead of re-sliced.
 
 The selected tile size, estimated byte counts, resource budget, and random
 stream strategy are recorded in result metadata under `execution_plan`, together
 with the time dimension (`time_plan`), the per-node execution phases
-(`node_plans`) and the device/host memory decomposition (`budget`).
+(`node_plans`), the scan split actually decided (`tile_intervals`,
+`tile_lengths`, `trajectory_batch_intervals`), the candidate table the planner
+compared (`candidate_table`) with the winning rule (`candidate_selection`) and
+the device/host memory decomposition (`budget`).
 
 ## CPU Time-Streaming Example
 

@@ -225,7 +225,7 @@ _CHUNK_BUFFER_KEYS: list[tuple[int, int, int, Any]] = []
 
 def _release_cached_buffers() -> None:
     """Drop every device buffer cached across chunk calls of this kernel."""
-    _synchronize_current_stream()
+    _synchronize_current_stream(device_active=bool(_CHUNK_BUFFER_CACHE))
     _CHUNK_BUFFER_CACHE.clear()
     _CHUNK_BUFFER_KEYS.clear()
 

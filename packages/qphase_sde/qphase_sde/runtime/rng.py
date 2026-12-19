@@ -205,6 +205,7 @@ def chunk_noise_layout(
     n_rows: int,
     noise_dim: int,
     points: int,
+    record: dict[str, Any] | None = None,
 ) -> FusedNoiseLayout | None:
     """Return the logical-group block layout one chunk's noise buffer uses.
 
@@ -215,29 +216,48 @@ def chunk_noise_layout(
     prefix of one group.
     """
     global _STRIDED_FALLBACKS
-    if _FORCE_STEP_MAJOR or not isinstance(rng, _GroupedRNG):
+
+    def _fallback(reason: str) -> None:
+        global _STRIDED_FALLBACKS
+        _STRIDED_FALLBACKS += 1
+        if record is not None:
+            record["layout"] = "step_trajectory"
+            record["reason"] = reason
+
+    if _FORCE_STEP_MAJOR:
+        if record is not None:
+            record["layout"] = "step_trajectory"
+            record["reason"] = "forced_step_major"
+        return None
+    if not isinstance(rng, _GroupedRNG):
+        if record is not None:
+            record["layout"] = "step_trajectory"
+            record["reason"] = "no_grouped_stream"
         return None
     counts = rng.resolved_counts()
     if sum(counts) != int(n_rows):
         raise ValueError("grouped RNG shape does not match the fused scan tile")
     point_count = int(points)
     if point_count < 1 or len(counts) % point_count:
-        _STRIDED_FALLBACKS += 1
+        _fallback("group_count_not_a_multiple_of_points")
         return None
     groups_per_point = len(counts) // point_count
     pattern = counts[:groups_per_point]
     if counts != pattern * point_count:
-        _STRIDED_FALLBACKS += 1
+        _fallback("group_pattern_not_repeating_per_point")
         return None
     group_size = int(rng.group_size)
     if any(count != group_size for count in pattern[:-1]):
-        _STRIDED_FALLBACKS += 1
+        _fallback("group_shorter_than_group_size")
         return None
     tail = int(pattern[-1])
     if tail > group_size:
         raise ValueError(
             f"logical group {pattern} holds more than {group_size} rows"
         )
+    if record is not None:
+        record["layout"] = LOGICAL_GROUP_BLOCK
+        record["reason"] = "declared"
     return FusedNoiseLayout(
         name=LOGICAL_GROUP_BLOCK,
         n_steps=int(n_steps),

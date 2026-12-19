@@ -468,6 +468,12 @@ class _FixedStepAdvancer:
         self.chunk_noise_capability: tuple[str, bool] = fused_chunk_noise_capability(
             self.integrator, self.model, self.be
         )
+        # Resolved on the first fused chunk: the physical noise layout actually
+        # used, why it was chosen (or why it fell back) and whether the
+        # ``sqrt(dt)`` scale was applied inside the entry or by the engine.
+        self.noise_layout_resolved: str | None = None
+        self.noise_layout_reason: str | None = None
+        self.noise_scale_execution: str | None = None
 
     @property
     def n_columns(self) -> int:
@@ -531,6 +537,7 @@ class _FixedStepAdvancer:
         if engine_noise_scale_forced():
             applies_scale = False
         layout: FusedNoiseLayout | None = None
+        resolution: dict[str, Any] = {}
         if layout_name == LOGICAL_GROUP_BLOCK:
             plan = chunk_noise_layout(
                 self.rng,
@@ -538,9 +545,21 @@ class _FixedStepAdvancer:
                 n_rows=self.n_traj,
                 noise_dim=int(self.model.noise_dim),
                 points=self.rng_group_points,
+                record=resolution,
             )
             if plan is not None:
                 layout = plan
+        else:
+            resolution["layout"] = "step_trajectory"
+            resolution["reason"] = "declared_step_trajectory"
+        # What this chunk really used, kept on the advancer so the run metadata
+        # can state the resolved physical layout, where the scale was applied
+        # and — when the declared layout fell back — why.
+        self.noise_layout_resolved = str(resolution.get("layout", "step_trajectory"))
+        self.noise_layout_reason = str(resolution.get("reason", "declared"))
+        self.noise_scale_execution = (
+            "in_kernel" if (layout is not None and applies_scale) else "engine"
+        )
         raw_noise: Any = None
         try:
             if layout is None:
@@ -690,6 +709,26 @@ def _select_columns(samples: Any, columns: tuple[int, ...], width: int) -> Any:
     if tuple(columns) == tuple(range(int(width))):
         return samples
     return samples[:, :, list(columns)]
+
+
+def _noise_layout_meta(advancer: Any) -> dict[str, Any] | None:
+    """Return the physical noise layout one run really used, if it ran a chunk.
+
+    ``declared`` is the provider's own declaration, ``resolved`` what the run
+    read (a declared layout can fall back to the historical ``(C, B, Z)`` block
+    when the group structure does not repeat per scan point),
+    ``scale_execution`` where the ``sqrt(dt)`` scale was applied and ``reason``
+    why the resolved layout was chosen.
+    """
+    if advancer.noise_layout_resolved is None:
+        return None
+    return {
+        "declared": str(advancer.chunk_noise_capability[0]),
+        "declared_scale_in_kernel": bool(advancer.chunk_noise_capability[1]),
+        "resolved": advancer.noise_layout_resolved,
+        "reason": advancer.noise_layout_reason,
+        "scale_execution": advancer.noise_scale_execution,
+    }
 
 
 def run_sde(
@@ -1123,6 +1162,9 @@ def run_sde(
             observer.note_end_of_run(float(advancer.t), advancer.k)
             observer_payloads[name] = observer.finalize()
         meta["observers"] = observer_payloads
+    noise_layout = _noise_layout_meta(advancer)
+    if noise_layout is not None:
+        meta["noise_layout"] = noise_layout
 
     return TrajectorySet(
         data=out,
@@ -1524,6 +1566,9 @@ def run_sde_streamed(
         for name, observer in observer_items:
             observer.note_end_of_run(float(advancer.t), advancer.k)
             observer_payloads[name] = observer.finalize()
+    noise_layout = _noise_layout_meta(advancer)
+    if noise_layout is not None:
+        meta["noise_layout"] = noise_layout
     del be, config
     return StreamedRun(
         products=products,
@@ -1929,6 +1974,12 @@ def run_simulate(
         meta["params"] = model.parameters
     elif hasattr(model, "params"):
         meta["params"] = dict(model.params)
+    # The physical noise layout this run really read, where the scale was
+    # applied and — for a fallback — why, carried up from the trajectory set
+    # so a run can be reproduced from its own metadata next to the plan's
+    # declared capability.
+    if traj_set.meta.get("noise_layout") is not None:
+        meta["noise_layout"] = dict(traj_set.meta["noise_layout"])
 
     return SimulatedRun(
         trajectory=traj_set,

@@ -403,41 +403,49 @@ def chunk_working_entries(
                 "is shifted for a chunk shorter than its capacity, B*(L+1)*D",
             )
         )
+    # One generator's per-handle draw is the unit of the randn temporary: both
+    # backends fill a target in place only when it is a contiguous float64
+    # array (``randn_into``); any other target materializes the float64 draw
+    # and, for a narrower dtype, the cast copy while both are alive. The
+    # logical-group block layout hands each generator a contiguous float64 view
+    # of the noise buffer, so only a narrower target still pays.
+    rng_draw_elements = (
+        int(time_chunk_steps) * min(batch, max(1, group_size)) * int(noise_dim)
+    )
+    rng_write_temp_bytes = rng_draw_elements * (
+        8 + (0 if real_bytes == 8 else real_bytes)
+    )
     if rng_group_block_layout:
         # The fused provider reads one contiguous block per logical RNG group,
-        # so every generator writes its own block in place: the per-group
-        # strided-fill temporary does not exist, and neither does a second
-        # noise copy or an offset table (the addressing is closed-form). The
-        # buffer itself is the ``rng.noise_normal`` entry above.
+        # so each generator writes its own (C, c_g, Z) block in place: the
+        # strided-fill copy, the second noise copy and the offset table do not
+        # exist (the addressing is closed-form). The buffer itself is the
+        # ``rng.noise_normal`` entry above.
         entries.append(
-            MemoryEntry(
-                source=RNG,
-                item="rng.group_block_layout",
-                device_bytes=0,
-                host_bytes=0,
-                note=(
-                    "the fused chunk entry declared the logical-group block "
-                    "noise layout: each generator fills its own contiguous "
-                    "(C, c_g, Z) block, so no per-group temporary and no "
-                    "layout copy exists; the bytes are the rng.noise_normal "
-                    "block"
-                ),
+            place(
+                0 if real_bytes == 8 else rng_write_temp_bytes,
+                "rng.group_block_layout",
+                RNG,
+                "the fused chunk entry declared the logical-group block "
+                "noise layout: each generator fills its own contiguous "
+                "(C, c_g, Z) block, so no layout copy exists; a float64 "
+                "target is written in place (no temporary), a narrower "
+                "target still pays the float64 draw plus the cast copy "
+                "(C*min(B,group)*Z*(8+itemsize))",
                 per_point=False,
             )
         )
     else:
         entries.append(
             place(
-                time_chunk_steps
-                * min(batch, max(1, group_size))
-                * noise_dim
-                * real_bytes,
+                rng_write_temp_bytes,
                 "rng.randn_fallback_temp",
                 RNG,
                 "non-contiguous per-group fill: the randn_into fallback "
                 "standard_normal(...) temporary of one logical group's shape "
-                "(C*min(B,group)*Z); groups are filled one at a time, so one "
-                "temporary is shared across the tile",
+                "(C*min(B,group)*Z) in float64, plus the cast copy for a "
+                "narrower target while both are alive; groups are filled one "
+                "at a time, so one temporary is shared across the tile",
                 per_point=False,
             )
         )

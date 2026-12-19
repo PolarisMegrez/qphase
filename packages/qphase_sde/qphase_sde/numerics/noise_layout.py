@@ -47,6 +47,7 @@ __all__ = [
     "STEP_TRAJECTORY",
     "FusedNoiseLayout",
     "fused_chunk_noise_capability",
+    "fused_chunk_noise_resolution",
 ]
 
 #: Historical layout: one ``(C, B, Z)`` block, trajectory axis in the middle.
@@ -179,25 +180,39 @@ class FusedNoiseLayout:
         )
 
 
-def fused_chunk_noise_capability(
+def fused_chunk_noise_resolution(
     integrator: Any, model: Any, backend: Any
-) -> tuple[str, bool]:
-    """Return ``(layout, applies_scale)`` of one integrator/model/backend triple.
+) -> tuple[str, bool, str]:
+    """Return ``(layout, applies_scale, reason)`` of one integrator/model/backend.
 
     The answer is the greedy default (``step_trajectory``, no in-kernel scale)
     whenever the triple cannot run a fused chunk at all or declares nothing:
     an integrator without a fused chunk entry, a model whose provider does not
     implement the new addressing, and any backend whose provider is not the one
-    that declared it all keep the historical input convention.
+    that declared it all keep the historical input convention.  ``reason`` names
+    which of those fallbacks decided the layout, or ``"declared"`` when the
+    provider's own declaration was used, so a plan and a run can say *why* the
+    historical convention applies instead of only that it does.
     """
     supports = getattr(integrator, "supports_chunk_step", None)
     if not (callable(supports) and bool(supports(model, backend))):
-        return STEP_TRAJECTORY, False
+        return STEP_TRAJECTORY, False, "no_fused_chunk_entry"
     query = getattr(integrator, "chunk_noise_capability", None)
     if not callable(query):
-        return STEP_TRAJECTORY, False
+        return STEP_TRAJECTORY, False, "no_noise_capability_declaration"
     layout, applies_scale = query(model, backend)
     name = str(layout)
     if name not in (STEP_TRAJECTORY, LOGICAL_GROUP_BLOCK):
         raise ValueError(f"integrator declared unknown fused noise layout {name!r}")
-    return name, bool(applies_scale)
+    reason = "declared" if name == LOGICAL_GROUP_BLOCK else "declared_step_trajectory"
+    return name, bool(applies_scale), reason
+
+
+def fused_chunk_noise_capability(
+    integrator: Any, model: Any, backend: Any
+) -> tuple[str, bool]:
+    """Return ``(layout, applies_scale)`` of one integrator/model/backend triple."""
+    layout, applies_scale, _reason = fused_chunk_noise_resolution(
+        integrator, model, backend
+    )
+    return layout, applies_scale

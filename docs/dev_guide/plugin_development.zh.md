@@ -253,6 +253,28 @@ class MyAnalyser(Analyser):
 终止状态，每个节点仍恰好收到一份正确输入，共享 transform 只求值一次，不能安全批量的
 分支继续走原逐点调度。两个插件对自己的根归约使用该入口；第三方插件无须实现。
 
+只折叠窗口**有效前缀**的消费者必须用 `capabilities().supports_padded_window = True`
+声明（默认 `False`）。运行时在每个入口统一判定——逐点 `consume`、批量 `consume_tile`
+以及 transform 交给后继的每个视图——对未声明的消费者在调用前就以
+`valid_length < n_new` 拒绝，绝不把填充当数据折叠。两个生产统计插件声明了该能力，
+但仍以 `contracts.streaming.require_unpadded_window` 拒绝填充窗口。
+
+### 模型内核提供者：噪声布局与缩放
+
+融合分块内核可通过其模型内核提供者（`models/kernels/base.py`）声明两项可选能力：
+`chunk_noise_layout()` 说明它读取的物理布局，`chunk_noise_scale()` 说明内核是否自己
+乘 Wiener 增量的 `sqrt(dt)`。不声明即历史约定：步优先的 `(C, B, Z)` 块由引擎缩放，
+所有不作声明的提供者行为不变。声明逻辑组块布局的提供者每个逻辑 RNG group 收到一段
+连续的 `(C, c_g, Z)` 块（每组仍由同一生成器的一次调用抽取，随机流与下一次抽样逐位
+相同）；地址按真实组大小与噪声维数在运行期计算，不写死常数。两个方向上的声明不匹配
+都会以错误拒绝，而不是按错误约定读取。规划只对未声明该布局的提供者计入回退临时量；
+此外后端只对连续的 float64 目标原地写入，所以 float32 噪声缓冲在两种布局下都计入
+float64 抽取与转换副本。计划报告记录解析出的声明（`fused_chunk_layout`、
+`noise_scale_execution` 取 `in_kernel` 或 `engine`、`fused_chunk_layout_reason`），
+每次运行的元数据记录实际读取的布局（`noise_layout`：declared、resolved、回退的
+`reason`、`scale_execution`），因此物理布局或缩放执行位置的变化在计划与运行里都可见，
+而不只体现在数值上。
+
 另一个可选钩子 `time_streaming_modes()` 声明时间消费者读取哪些**输入通道**：不实现时
 按 `config.modes` 选列；返回 `None` 表示读取全部输入通道（`coherence_carrier` 即如此：
 它的 `modes` 是「测量哪些裸模读出」，而读出矩阵需要完整的已记录模式向量）。

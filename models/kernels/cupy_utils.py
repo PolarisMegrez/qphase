@@ -10,37 +10,38 @@ _BufferT = TypeVar("_BufferT")
 _CUPY_KERNEL_CACHE: dict[tuple[str, str, str, tuple[str, ...]], Any] = {}
 
 
-def _cupy_runtime_ready() -> bool:
-    """Whether a CUDA device can be driven at all in this process.
-
-    Only this question is answered by swallowing an error: a process without
-    CuPy, or one whose driver exposes no device, never queued device work, so
-    there is nothing to wait for. Anything that fails later is a real failure.
-    """
-    try:
-        import cupy as cp
-    except ImportError:
-        return False
-    try:
-        return bool(cp.cuda.runtime.getDeviceCount() > 0)
-    except Exception:  # noqa: BLE001 - no driver means nothing was queued
-        return False
-
-
-def synchronize_current_stream() -> None:
+def synchronize_current_stream(*, device_active: bool | None = None) -> None:
     """Wait for queued device work, and report the failure of that work.
 
     The CUDA API is asynchronous: a launch or a computation reports its error
     at the next synchronization, not at the call that queued it. Swallowing the
     error here would let a caller drop the buffers a failing kernel is still
     reading and report the batch as finished, so a real synchronization failure
-    is raised to the caller. Only the absence of a CuPy runtime with a device
-    is a no-op.
-    """
-    if not _cupy_runtime_ready():
-        return
-    import cupy as cp
+    is raised to the caller.
 
+    Whether there is anything to wait for is decided by a fact, never by
+    swallowing a failure:
+
+    * ``device_active=True`` — the caller queued device work through its own
+      CuPy buffers in this process; it is synchronized without any device query;
+    * ``device_active=False`` — the caller proved it submitted no device work
+      (a CPU-only run, or a provider that never launched); there is nothing to
+      wait for;
+    * ``device_active=None`` — the caller has no such fact. A process without
+      CuPy has no CUDA stream at all, so that is the no-op; a query or a
+      synchronization that fails is raised, because neither proves that nothing
+      was queued.
+    """
+    if device_active is False:
+        return
+    try:
+        import cupy as cp
+    except ImportError:
+        if device_active is True:
+            raise
+        return
+    if device_active is None and not bool(cp.cuda.runtime.getDeviceCount() > 0):
+        return
     cp.cuda.get_current_stream().synchronize()
 
 

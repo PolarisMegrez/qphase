@@ -170,6 +170,49 @@ def test_the_synchronization_helper_skips_a_process_without_a_device(
     cupy_utils.synchronize_current_stream()
 
 
+def test_the_synchronization_helper_propagates_a_device_query_failure(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Without a fact about queued work a failed query is never a silent return.
+
+    ``getDeviceCount`` failing cannot prove that no device work was queued, so
+    swallowing it would let a failing batch release its buffers and be reported
+    as finished.
+    """
+    cupy = pytest.importorskip("cupy")
+    from models.kernels import cupy_utils
+
+    def failing_count() -> Any:
+        raise _InjectedSyncError("injected device query failure")
+
+    monkeypatch.setattr(cupy.cuda.runtime, "getDeviceCount", failing_count)
+
+    def forbidden() -> Any:
+        raise AssertionError("a failed query must not synchronize")
+
+    monkeypatch.setattr(cupy.cuda, "get_current_stream", forbidden)
+    with pytest.raises(_InjectedSyncError, match="injected device query"):
+        cupy_utils.synchronize_current_stream()
+
+
+def test_the_synchronization_helper_trusts_a_caller_with_no_device_work(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A caller that proved it queued nothing neither queries nor synchronizes."""
+    cupy = pytest.importorskip("cupy")
+    from models.kernels import cupy_utils
+
+    def forbidden_query() -> Any:
+        raise AssertionError("a CPU-only path must not query a device")
+
+    def forbidden_sync() -> Any:
+        raise AssertionError("a CPU-only path must not synchronize")
+
+    monkeypatch.setattr(cupy.cuda.runtime, "getDeviceCount", forbidden_query)
+    monkeypatch.setattr(cupy.cuda, "get_current_stream", forbidden_sync)
+    cupy_utils.synchronize_current_stream(device_active=False)
+
+
 @requires_cuda
 def test_the_synchronization_helper_propagates_a_failure(
     monkeypatch: pytest.MonkeyPatch,
@@ -185,6 +228,52 @@ def test_the_synchronization_helper_propagates_a_failure(
     monkeypatch.setattr(cupy.cuda, "get_current_stream", lambda: _FailingStream())
     with pytest.raises(_InjectedSyncError, match="injected cuda"):
         cupy_utils.synchronize_current_stream()
+
+
+@requires_cuda
+def test_a_provider_cleans_up_from_its_own_device_work_fact(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The cleanup branch follows the provider's own queued device work.
+
+    A provider that holds cached device buffers proved it queued work, so its
+    cleanup synchronizes without consulting a device count; a provider whose
+    caches are empty proved it queued nothing, so its cleanup neither queries
+    nor synchronizes — a CPU-only run never touches the CUDA runtime.
+    """
+    cupy = pytest.importorskip("cupy")
+    from models.kernels.cayley_maruyama import vdp_2mode
+
+    def forbidden_query() -> Any:
+        raise AssertionError("the cleanup branch must not query a device count")
+
+    monkeypatch.setattr(cupy.cuda.runtime, "getDeviceCount", forbidden_query)
+
+    class _FailingStream:
+        def synchronize(self) -> None:
+            raise _InjectedSyncError("injected cuda synchronization failure")
+
+    vdp_2mode._BUFFER_CACHE.clear()
+    vdp_2mode._BUFFER_KEYS.clear()
+    vdp_2mode._CHUNK_BUFFER_CACHE.clear()
+    vdp_2mode._CHUNK_BUFFER_KEYS.clear()
+    # No queued work: no query and no synchronization.
+    monkeypatch.setattr(cupy.cuda, "get_current_stream", forbidden_query)
+    vdp_2mode.VDP2ModeCayleyCuPyKernel().release_device_buffers()
+    # Queued work (its cached device buffer): the synchronization runs and a
+    # real failure propagates.
+    vdp_2mode._BUFFER_CACHE[(2, cupy.complex128)] = cupy.zeros(
+        (2, 2), dtype=cupy.complex128
+    )
+    vdp_2mode._BUFFER_KEYS.append((2, cupy.complex128))
+    monkeypatch.setattr(cupy.cuda, "get_current_stream", lambda: _FailingStream())
+    with pytest.raises(_InjectedSyncError, match="injected cuda"):
+        vdp_2mode.VDP2ModeCayleyCuPyKernel().release_device_buffers()
+    # A failed synchronization keeps the buffers: a failing kernel may still be
+    # reading them, and the job has failed rather than completed the batch.
+    assert vdp_2mode._BUFFER_CACHE
+    vdp_2mode._BUFFER_CACHE.clear()
+    vdp_2mode._BUFFER_KEYS.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -231,7 +320,8 @@ def test_a_sync_failure_fails_the_batch_and_commits_nothing_further(
         calls["released"] += 1
         return original_release(self, *args, **kwargs)
 
-    def failing_sync() -> None:
+    def failing_sync(*, device_active: Any = None) -> None:
+        del device_active
         calls["sync"] += 1
         if calls["sync"] > 1:
             raise _InjectedSyncError("injected cuda synchronization failure")
@@ -273,7 +363,8 @@ def test_a_sync_failure_keeps_the_body_exception_as_its_context(
     def failing_finalize(self: Any, *args: Any, **kwargs: Any) -> Any:
         raise _InjectedBodyError("injected failure in the run body")
 
-    def failing_sync() -> None:
+    def failing_sync(*, device_active: Any = None) -> None:
+        del device_active
         raise _InjectedSyncError("injected cuda synchronization failure")
 
     monkeypatch.setattr(

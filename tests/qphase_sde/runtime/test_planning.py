@@ -1576,3 +1576,30 @@ def test_observable_transform_batch_output_fits_only_when_batched():
     batched = plan("auto", None, auto_limit)
     assert batched.trajectory_batch_count > 1
     assert batched.trajectory_batch_size < 256
+
+
+def test_adaptive_auto_accepts_the_whole_ensemble_the_budget_admits():
+    """M12a B2: auto tries only the whole unbatched ensemble.
+
+    A budget that fits the full ensemble with one tile must be accepted by
+    ``trajectory_batching='auto'`` under adaptive stepping: the enumerated
+    smaller batches are not candidates at all, so they cannot reject a job the
+    whole ensemble fits.
+    """
+    config = _adaptive_config(
+        n_traj=128, rng_group_size=64, trajectory_batching="auto"
+    )
+    kwargs = {
+        "resources": SimpleNamespace(memory_limit_mib=4096),
+        "device_memory": None,
+    }
+    plan = _adaptive_plan(config, **kwargs)
+    off = _adaptive_plan(
+        _adaptive_config(n_traj=128, rng_group_size=64, trajectory_batching="off"),
+        **kwargs,
+    )
+    assert plan.trajectory_batch_size == 128
+    assert plan.trajectory_batch_count == 1
+    assert plan.tile_count == 1
+    assert plan.trajectory_batch_size == off.trajectory_batch_size
+    assert "adaptive" in plan.candidate_selection
