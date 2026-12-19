@@ -13,6 +13,9 @@ from models.kernels.cupy_utils import (
     compile_cached_kernel,
     get_lru_buffer,
 )
+from models.kernels.cupy_utils import (
+    synchronize_current_stream as _synchronize_current_stream,
+)
 
 _DEVICE_SOURCE = r"""
 static __device__ __forceinline__ $CT$ cx_make_$S$($T$ x, $T$ y) {
@@ -199,6 +202,18 @@ _MAX_BUFFERS = 2
 _CHUNK_BUFFER_CACHE: dict[tuple[int, int, int, Any], tuple[Any, Any]] = {}
 _CHUNK_BUFFER_KEYS: list[tuple[int, int, int, Any]] = []
 _LAUNCH_REFERENCES: list[tuple[Any, ...]] = []
+
+
+def _release_cached_buffers() -> None:
+    """Drop every device buffer cached across chunk calls of this kernel."""
+    _synchronize_current_stream()
+    _BUFFER_CACHE.clear()
+    _BUFFER_KEYS.clear()
+    _CHUNK_BUFFER_CACHE.clear()
+    _CHUNK_BUFFER_KEYS.clear()
+    _LAUNCH_REFERENCES.clear()
+
+
 _PARAMETER_NAMES = ("omega_a", "omega_b", "chi", "gamma_a", "gamma_b", "g")
 
 
@@ -326,6 +341,7 @@ def fused_step_chunk(
             cp.empty_like(y),
             cp.empty((n, max(1, n_saves), n_record_modes), dtype=y.dtype),
         ),
+        max_entries=1,
     )
     threads = 64
     kernel(
@@ -356,6 +372,10 @@ class CrossKerr2ModeCayleyCuPyKernel(ModelKernelPlugin):
     scheme = "cayley_maruyama"
     backend_name = "cupy"
     operations = frozenset({"step", "step_chunk"})
+
+    def release_device_buffers(self) -> None:
+        """Drop the chunk/step buffers and launch references of this kernel."""
+        _release_cached_buffers()
 
     def step(
         self,

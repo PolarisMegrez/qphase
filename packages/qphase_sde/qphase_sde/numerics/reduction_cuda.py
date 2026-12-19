@@ -62,6 +62,8 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
+import numpy as np
+
 from ..contracts.reduction import (
     GENERIC_IMPLEMENTATION,
     ReductionSpec,
@@ -88,7 +90,7 @@ __all__ = [
 
 #: Version of the emitted source templates. Every change of the emitted code
 #: that can alter a result changes it, and it enters every cache key.
-TEMPLATE_VERSION = "sde_reduction_templates/2"
+TEMPLATE_VERSION = "sde_reduction_templates/3"
 
 #: Version of the state layout the kernels write. The fused path writes the
 #: *same* arrays as the generic path, so this is the version of that shared
@@ -108,6 +110,18 @@ MOMENT_MODE_LIMIT = 8
 
 #: Bounded number of compiled kernels a process keeps.
 _KERNEL_CACHE_LIMIT = 64
+
+#: Sample dtype the generated complex templates read. Every emitted complex
+#: template indexes one sample as two adjacent ``real_t`` scalars
+#: (``row_stride * 2``), so it reads nothing but ``complex128`` and nothing
+#: else may reach it: a real record — a real initial condition on a complex
+#: backend, or a mismatched history buffer — is a rejected configuration, never
+#: a reinterpretation of the bytes.
+COMPLEX_SAMPLE_DTYPE = np.dtype(np.complex128)
+
+#: Accumulator dtype of every generated template (the compensated float64
+#: layout the generic path writes as well).
+ACCUMULATOR_DTYPE = np.dtype(np.float64)
 
 _KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
 _LAUNCH_COUNTS: Counter[str] = Counter()
@@ -207,14 +221,14 @@ _MULTITIME_SIGNATURE = """extern "C" __global__ void {name}(
     int row_stride,
     int sample_stride,
     int column_stride,
-    int chunk_start,
+    long long chunk_start,
     const real_t* __restrict__ history,
     int history_row_stride,
     int history_sample_stride,
     int history_column_stride,
-    int history_start,
+    long long history_start,
     int history_len,
-    int anchor_first,
+    long long anchor_first,
     int n_anchors,
     double* __restrict__ sums,
     double* __restrict__ sums_error,
@@ -229,7 +243,7 @@ _MOMENT_SIGNATURE = """extern "C" __global__ void {name}(
     int row_stride,
     int sample_stride,
     int column_stride,
-    int anchor_first,
+    long long anchor_first,
     int n_anchors,
     double* __restrict__ sums,
     double* __restrict__ sums_error,
@@ -246,7 +260,7 @@ _CHANNELS_SIGNATURE = """extern "C" __global__ void {name}(
     int row_stride,
     int sample_stride,
     int column_stride,
-    int first,
+    long long first,
     int n_samples,
     double* __restrict__ sums,
     double* __restrict__ sums_error,
@@ -593,6 +607,128 @@ def _kernel_name(kind: str, key: tuple[Any, ...]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# input validation
+# ---------------------------------------------------------------------------
+
+
+def _require_declared_complex128(spec: ReductionSpec, *, family: str) -> None:
+    """Refuse to compile a complex template for another declared dtype.
+
+    The generated complex templates read ``complex128`` only (the request is
+    written as ``complex128`` in the code key and as ``double`` in the emitted
+    source). A description that declares another sample dtype names a stream
+    these templates cannot read, so it is refused instead of producing a kernel
+    whose declared precision and actual reads disagree.
+    """
+    declared = str(spec.input.dtype)
+    if declared != str(COMPLEX_SAMPLE_DTYPE):
+        raise ValueError(
+            f"the {family} template reads {COMPLEX_SAMPLE_DTYPE} samples; the "
+            f"description declares {declared!r}"
+        )
+
+
+def _require_sample_view(
+    samples: Any,
+    *,
+    what: str,
+    dtype: np.dtype,
+    columns: Sequence[int] = (),
+) -> None:
+    """Reject a sample view the emitted source would misinterpret.
+
+    The generated templates address a view through ``shape`` and ``strides``
+    only, so every fact they assume is checked here, before a kernel is
+    launched and therefore before any element is read: the exact sample dtype
+    (a complex template reads two adjacent ``real_t`` scalars per element and
+    would read a real element as a complex pair), three axes, non-negative
+    strides and the columns the source indexes. Nothing is converted — a view
+    that does not fit the plan is refused and the caller sees why.
+    """
+    actual = np.dtype(getattr(samples, "dtype", None))
+    if actual != dtype:
+        raise TypeError(
+            f"{what} carries {actual} samples but the generated kernel reads "
+            f"{dtype}; the plan was sized for {dtype} samples and the fused "
+            "reduction is refused rather than reinterpreting the bytes"
+        )
+    shape = tuple(int(size) for size in samples.shape)
+    if len(shape) != 3:
+        raise ValueError(
+            f"{what} must be a (rows, samples, columns) view; got shape {shape}"
+        )
+    if shape[0] < 1:
+        raise ValueError(f"{what} carries no row to reduce")
+    if shape[1] < 1:
+        raise ValueError(f"{what} carries no sample to reduce")
+    for axis, stride in enumerate(int(step) for step in samples.strides):
+        if stride < 0:
+            raise ValueError(
+                f"{what} has a negative stride on axis {axis}; the generated "
+                "kernel walks every axis forward"
+            )
+    if columns:
+        needed = max(int(column) for column in columns)
+        if needed >= shape[2]:
+            raise ValueError(
+                f"{what} carries {shape[2]} column(s) but the generated kernel "
+                f"reads column {needed}"
+            )
+
+
+def _require_accumulator(
+    array: Any,
+    *,
+    what: str,
+    rows: int,
+    tail_shape: tuple[int, ...] | None = None,
+    min_width: int | None = None,
+) -> None:
+    """Reject an accumulator the generated kernel would write out of bounds.
+
+    The block writes its part sums with linear indexing
+    (``row * stride + offset``), so the array must be the compensated float64
+    layout of the generic path, carry the row count of the sample view and be
+    C-contiguous over its rows. ``tail_shape`` is the exact per-row shape a
+    template writes, ``min_width`` the smallest per-row element count a grouped
+    template needs when the accumulator holds every group.
+    """
+    actual = np.dtype(getattr(array, "dtype", None))
+    if actual != ACCUMULATOR_DTYPE:
+        raise TypeError(
+            f"{what} carries {actual} accumulators but the generated kernel "
+            f"writes {ACCUMULATOR_DTYPE}"
+        )
+    shape = tuple(int(size) for size in array.shape)
+    if not shape:
+        raise ValueError(f"{what} is a scalar; a (rows, ...) accumulator is needed")
+    if shape[0] != int(rows):
+        raise ValueError(
+            f"{what} carries {shape[0]} row(s) but the sample view carries "
+            f"{int(rows)}"
+        )
+    if tail_shape is not None and shape[1:] != tuple(tail_shape):
+        raise ValueError(
+            f"{what} has shape {shape}; the generated kernel writes "
+            f"({int(rows)}, {', '.join(str(dim) for dim in tail_shape)})"
+        )
+    if min_width is not None:
+        per_row = 1
+        for dim in shape[1:]:
+            per_row *= dim
+        if per_row < int(min_width):
+            raise ValueError(
+                f"{what} holds {per_row} accumulator(s) per row but the "
+                f"generated kernel writes {int(min_width)}; shape {shape}"
+            )
+    if not bool(getattr(getattr(array, "flags", None), "c_contiguous", True)):
+        raise ValueError(
+            f"{what} is not C-contiguous; the generated kernel writes its "
+            f"part sums with linear indexing (shape {shape})"
+        )
+
+
+# ---------------------------------------------------------------------------
 # bound reductions
 # ---------------------------------------------------------------------------
 
@@ -604,6 +740,11 @@ class FusedReduction:
     add one sample window into the accumulator arrays the caller passes, so one
     instance serves every scan point and every trajectory batch of a run.
     """
+
+    #: Sample dtype every generated template of this reduction reads. A caller
+    #: about to deliver a stream of another dtype refuses the run before the
+    #: first sample instead of letting the kernel reinterpret the buffer.
+    sample_dtype: np.dtype = COMPLEX_SAMPLE_DTYPE
 
     def __init__(self, *, kind: str, spec: ReductionSpec) -> None:
         self.kind = kind
@@ -633,6 +774,7 @@ def _moment_reduction(
     spec: ReductionSpec, column_map: Sequence[int] | None = None
 ) -> FusedReduction:
     """Build the occupation-moment kernel of one description."""
+    _require_declared_complex128(spec, family="occupation-moment")
     modes = int(spec.observable.channels)
     if modes < 1:
         raise ValueError("the moment reduction needs at least one mode")
@@ -703,6 +845,25 @@ class MomentReduction(FusedReduction):
         if count <= 0:
             return
         entry = self._kernels[0]
+        rows = int(samples.shape[0]) if len(samples.shape) > 0 else 0
+        _require_sample_view(
+            samples,
+            what="the occupation-moment sample view",
+            dtype=self.sample_dtype,
+            columns=tuple(entry["columns"]),
+        )
+        modes = len(entry["columns"])
+        for name, array, tail in (
+            ("sums", sums, (modes,)),
+            ("sums_error", sums_error, (modes,)),
+            ("products", products, (modes, modes)),
+            ("products_error", products_error, (modes, modes)),
+            ("block_sums", block_sums, (modes,)),
+            ("block_sums_error", block_sums_error, (modes,)),
+            ("block_products", block_products, (modes, modes)),
+            ("block_products_error", block_products_error, (modes, modes)),
+        ):
+            _require_accumulator(array, what=name, rows=rows, tail_shape=tail)
         self._launch(
             entry,
             int(samples.shape[0]),
@@ -755,7 +916,35 @@ class MultitimeReduction(FusedReduction):
         count = int(last) - int(first)
         if count <= 0:
             return
+        source_columns = tuple(
+            dict.fromkeys(
+                int(source)
+                for entry in self._kernels
+                for source in entry["source_columns"]
+            )
+        )
+        history_columns = tuple(
+            dict.fromkeys(
+                int(column)
+                for entry in self._kernels
+                for column in entry["history_columns"]
+            )
+        )
+        _require_sample_view(
+            samples,
+            what="the delayed-product sample view",
+            dtype=self.sample_dtype,
+            columns=source_columns,
+        )
         rows = int(samples.shape[0])
+        width = max(int(entry["group"][-1]) + 1 for entry in self._kernels)
+        for name, array in (
+            ("sums", sums),
+            ("sums_error", sums_error),
+            ("block_sums", block_sums),
+            ("block_sums_error", block_sums_error),
+        ):
+            _require_accumulator(array, what=name, rows=rows, min_width=width)
         row_stride = _row_stride(samples)
         sample_stride = _sample_stride(samples)
         column_stride = _column_stride(samples)
@@ -766,6 +955,18 @@ class MultitimeReduction(FusedReduction):
             history_sample_stride = sample_stride
             history_column_stride = column_stride
         else:
+            _require_sample_view(
+                history,
+                what="the delayed-product history view",
+                dtype=self.sample_dtype,
+                columns=history_columns,
+            )
+            if int(history.shape[0]) != rows:
+                raise ValueError(
+                    f"the delayed-product history carries "
+                    f"{int(history.shape[0])} row(s) but the sample view "
+                    f"carries {rows}"
+                )
             history_base = history
             history_row_stride = _row_stride(history)
             history_sample_stride = _sample_stride(history)
@@ -820,7 +1021,25 @@ class ChannelReduction(FusedReduction):
         count = int(last) - int(first)
         if count <= 0:
             return
+        _require_sample_view(
+            samples,
+            what="the real-channel sample view",
+            dtype=self.sample_dtype,
+            columns=tuple(
+                column
+                for entry in self._kernels
+                for column in entry["columns"]
+            ),
+        )
         rows = int(samples.shape[0])
+        width = max(int(entry["group"][-1]) + 1 for entry in self._kernels)
+        for name, array in (
+            ("sums", sums),
+            ("sums_error", sums_error),
+            ("block_sums", block_sums),
+            ("block_sums_error", block_sums_error),
+        ):
+            _require_accumulator(array, what=name, rows=rows, min_width=width)
         row_stride = _row_stride(samples)
         sample_stride = _sample_stride(samples)
         column_stride = _column_stride(samples)
@@ -999,6 +1218,7 @@ def _multitime_reduction(
     spec: ReductionSpec, column_map: Sequence[int] | None = None
 ) -> FusedReduction:
     """Build the delayed-product kernels of one description."""
+    _require_declared_complex128(spec, family="delayed-product")
     compiled = spec.observable.compiled
     if compiled is None:
         raise ValueError("the delayed-product description carries no compiled")
@@ -1056,6 +1276,11 @@ def _multitime_reduction(
             source_columns=source_columns,
         )
         kernel = _compile(kind="multitime", key=key, source=source, name=name)
+        factor_columns = [
+            int(column)
+            for factors in products
+            for column, _lag, _conjugate in factors
+        ]
         reduction._kernels.append(
             {
                 "name": name,
@@ -1063,6 +1288,13 @@ def _multitime_reduction(
                 "group": tuple(group),
                 "block_dim": block_dim,
                 "shared_bytes": block_dim * len(group) * 8,
+                "history_columns": tuple(factor_columns),
+                "source_columns": tuple(
+                    column
+                    if source_columns is None
+                    else source_columns[column]
+                    for column in factor_columns
+                ),
             }
         )
     return reduction
@@ -1079,6 +1311,7 @@ def _channels_reduction(spec: ReductionSpec) -> FusedReduction:
         len(columns), CHANNEL_GROUP_LIMIT
     )
     reduction = ChannelReduction(kind="channels", spec=spec)
+    reduction.sample_dtype = np.dtype(dtype)
     for group in groups:
         selected = tuple(columns[index] for index in group)
         key = channels_code_key(columns=columns, group=group, dtype=dtype)

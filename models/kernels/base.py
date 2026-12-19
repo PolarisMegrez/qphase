@@ -34,6 +34,18 @@ class ModelKernelPlugin(ABC):
                 "kernel plugins must declare scheme, backend, and operations"
             )
 
+    def release_device_buffers(self) -> None:
+        """Drop device buffers this provider retains between calls.
+
+        A backend kernel may cache output or parameter buffers to avoid
+        reallocating them on every call. Such a cache must not outlive the
+        tile/batch that filled it: the runtime calls this hook after the batch
+        released its consumers, so a cached sample or noise block is never held
+        next to the next batch's own allocation. Providers without caches keep
+        the no-op default.
+        """
+        return None
+
 
 class ModelKernelRegistry:
     """Resolve model-local kernels by scheme, backend, and operation."""
@@ -48,6 +60,10 @@ class ModelKernelRegistry:
         if key in self._providers:
             raise ValueError(f"duplicate model kernel provider for {key}")
         self._providers[key] = provider
+
+    def providers(self) -> tuple[ModelKernelPlugin, ...]:
+        """Return every registered provider of this model."""
+        return tuple(self._providers.values())
 
     def resolve(self, scheme: str, backend: Any, operation: str) -> Any:
         backend_name = str(backend.backend_name()).lower()

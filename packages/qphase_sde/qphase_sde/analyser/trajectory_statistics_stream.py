@@ -255,7 +255,10 @@ class TrajectoryStatisticsTimeConsumer:
                 f"trajectory_statistics needs at least one anchor but the "
                 f"stream carries {planned} sample(s) with a maximum lag of {lag}"
             )
-        boundaries = block_boundaries(anchors, int(config.time_blocks))
+
+        boundaries = _shared_boundaries(
+            block_boundaries(anchors, int(config.time_blocks))
+        )
         core = StatisticsAccumulatorCore(
             n_traj=int(schema.n_traj),
             n_channels=len(names),
@@ -345,7 +348,10 @@ class TrajectoryStatisticsTimeConsumer:
             return None
         names = tuple(analyser.channel_names())
         units = statistics_units(config)
-        boundaries = block_boundaries(anchors, int(config.time_blocks))
+
+        boundaries = _shared_boundaries(
+            block_boundaries(anchors, int(config.time_blocks))
+        )
         provider = getattr(analyser, "reduction_spec", None)
         reduction = provider(ref) if callable(provider) else None
         mapped = (
@@ -407,7 +413,7 @@ class TrajectoryStatisticsTimeConsumer:
                 n_traj=n_traj,
                 n_channels=n_channels,
                 blocks=blocks,
-                boundaries=boundaries.copy(),
+                boundaries=boundaries,
                 covariance=False,
                 backend=backend,
                 arrays=arrays,
@@ -422,7 +428,7 @@ class TrajectoryStatisticsTimeConsumer:
                     compiled=compiled,
                     input_modes=modes,
                     columns=tuple(range(len(modes))),
-                    boundaries=boundaries.copy(),
+                    boundaries=boundaries,
                     core=core,
                     fused=fused,
                     reduction=reduction,
@@ -452,6 +458,16 @@ class TrajectoryStatisticsTimeConsumer:
             raise TypeError(
                 "trajectory-statistics batched delivery needs a TimeTileChunk, "
                 f"got {type(chunk).__name__}"
+            )
+        if int(chunk.valid_length) != int(chunk.n_new):
+            # The batched entry reduces every delivered sample of the tile; a
+            # padded window (valid_length < n_new) is a different stream and is
+            # refused instead of folded as if it were valid data.
+            raise ValueError(
+                f"trajectory-statistics batched delivery carries "
+                f"{int(chunk.n_new)} sample(s) but declares "
+                f"{int(chunk.valid_length)} valid; a padded tile window is not "
+                "supported by the batched entry"
             )
         if int(chunk.n_points) != state.n_points:
             raise ValueError(
@@ -542,31 +558,38 @@ class TrajectoryStatisticsTimeConsumer:
         history_samples = None if history is None else history.samples
         history_start = 0 if history is None else int(history.sample_start)
         history_len = 0 if history is None else int(history.n_samples)
-        for block in range(state.blocks):
-            segment_start = int(state.boundaries[block])
-            segment_stop = int(state.boundaries[block + 1])
-            overlap = min(anchor_stop, segment_stop) - max(
-                anchor_start, segment_start
-            )
-            if overlap <= 0:
-                continue
-            first = max(anchor_start, segment_start) - anchor_start
-            last = min(anchor_stop, segment_stop) - anchor_start
-            state.fused.fold(
-                values,
-                first=first,
-                last=last,
-                sums=state.backing["sums"],
-                sums_error=state.backing["sums_error"],
-                block_sums=state.backing["block_sums"][block],
-                block_sums_error=state.backing["block_sums_error"][block],
-                anchor_first=anchor_start,
-                sample_start=int(chunk.sample_start),
-                history=history_samples,
-                history_start=history_start,
-                history_len=history_len,
-            )
-            state.backing["block_counts"][:, block] += int(overlap)
+        # ``time_chunk_samples`` bounds how many anchors one backend operation
+        # reduces, exactly as in the per-point entry; the statistical segment
+        # boundaries stay this plugin's own grid, so a window and a segment
+        # overlap in their own right and neither defines the other.
+        step = max(1, int(cast(Any, self.analyser.config).time_chunk_samples))
+        for window_start in range(anchor_start, anchor_stop, step):
+            window_stop = min(anchor_stop, window_start + step)
+            for block in range(state.blocks):
+                segment_start = int(state.boundaries[block])
+                segment_stop = int(state.boundaries[block + 1])
+                overlap = min(window_stop, segment_stop) - max(
+                    window_start, segment_start
+                )
+                if overlap <= 0:
+                    continue
+                first = max(window_start, segment_start) - window_start
+                last = min(window_stop, segment_stop) - window_start
+                state.fused.fold(
+                    values,
+                    first=first,
+                    last=last,
+                    sums=state.backing["sums"],
+                    sums_error=state.backing["sums_error"],
+                    block_sums=state.backing["block_sums"][block],
+                    block_sums_error=state.backing["block_sums_error"][block],
+                    anchor_first=window_start,
+                    sample_start=int(chunk.sample_start),
+                    history=history_samples,
+                    history_start=history_start,
+                    history_len=history_len,
+                )
+                state.backing["block_counts"][:, block] += int(overlap)
         state.backing["counts"] += int(n_anchors)
         for point_state in state.states:
             point_state.next_anchor = anchor_stop
@@ -598,21 +621,28 @@ class TrajectoryStatisticsTimeConsumer:
             return
         anchor_start = window.anchor_start
         anchor_stop = window.anchor_stop
-        step = int(config.time_chunk_samples)
-        if state.fused is not None:
-            if _fold_fused(state, window.samples, anchor_start, anchor_stop):
-                state.next_anchor = anchor_stop
-                return
-        values = (
-            evaluate_multitime(state.compiled, window.samples)
-            if state.compiled is not None
-            else _selected(window.samples, state.columns)
-        )
+        # ``time_chunk_samples`` is the largest number of anchors one backend
+        # operation may fold: every implementation, the generated kernel and
+        # the generic fold alike, reduces the anchor range in windows of that
+        # size, and only the *segment* boundaries stay a matter of each
+        # plugin's own grid. The generic fold therefore never materialises an
+        # evaluated window wider than the configured bound, which is what the
+        # planner bills.
+        step = max(1, int(config.time_chunk_samples))
+        lag = int(state.max_lag)
         for first in range(anchor_start, anchor_stop, step):
             last = min(anchor_stop, first + step)
-            state.core.fold(
-                values[:, first - anchor_start : last - anchor_start, :], first, last
+            samples = _anchor_slice(
+                window.samples, first - anchor_start, last - anchor_start, lag
             )
+            if state.fused is not None and _fold_fused(state, samples, first, last):
+                continue
+            values = (
+                evaluate_multitime(state.compiled, samples)
+                if state.compiled is not None
+                else _selected(samples, state.columns)
+            )
+            state.core.fold(values, first, last)
         state.next_anchor = anchor_stop
 
     def finalize(
@@ -769,6 +799,30 @@ def _selected(samples: Any, columns: tuple[int, ...]) -> Any:
     if tuple(columns) == tuple(range(int(samples.shape[2]))):
         return samples
     return samples[:, :, list(columns)]
+
+
+def _shared_boundaries(boundaries: np.ndarray) -> np.ndarray:
+    """Return one immutable boundary array shared by every state of a node.
+
+    A synchronized tile segments every scan point identically, so one array
+    is created per prepared node and handed to every point state and its
+    batch core; a per-point ``.copy()`` would duplicate the same data once
+    per scan point (M10a P1-2).
+    """
+    shared = np.asarray(boundaries, dtype=COUNT_DTYPE)
+    shared.flags.writeable = False
+    return shared
+
+def _anchor_slice(samples: Any, first: int, last: int, lag: int) -> Any:
+    """Return the sample view of the anchors ``[first, last)`` of one window.
+
+    The window carries ``lag`` trailing samples beyond its last anchor, so the
+    anchors ``[first, last)`` are the view ``[first, last + lag)``: a borrowed
+    view of the same buffer, never a copy, and never wider than the configured
+    anchor bound.
+    """
+    stop = min(int(samples.shape[1]), int(last) + int(lag))
+    return samples[:, int(first) : stop, :]
 
 
 def _fold_fused(

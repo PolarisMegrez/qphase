@@ -467,8 +467,14 @@ def test_a_plugin_without_a_description_keeps_the_generic_path():
     scope = _scope({"third_party": analyser}, record_modes=(0, 1))
     node = next(item for item in scope.phases if item.label == "third_party")
     assert node.reduction is not None
-    assert node.reduction["implementation"] == GENERIC_IMPLEMENTATION
-    assert node.reduction["fallback_reason"] == "no_reduction_description"
+    # The fallback carries the same nested shape as a resolved description, so
+    # a reader of ``execution.implementation`` can never read a missing field as
+    # a selected fast path.
+    assert node.reduction["execution"]["implementation"] == GENERIC_IMPLEMENTATION
+    assert node.reduction["execution"]["fallback_reason"] == (
+        "no_reduction_description"
+    )
+    assert node.reduction["facts"] == {}
 
 
 def test_a_description_that_cannot_be_resolved_never_fails_the_plan():
@@ -492,8 +498,10 @@ def test_a_description_that_cannot_be_resolved_never_fails_the_plan():
 
     scope = _scope({"broken": _Broken()}, record_modes=(0, 1))
     node = next(item for item in scope.phases if item.label == "broken")
-    assert node.reduction["implementation"] == GENERIC_IMPLEMENTATION
-    assert node.reduction["fallback_reason"].startswith("description_unavailable")
+    assert node.reduction["execution"]["implementation"] == GENERIC_IMPLEMENTATION
+    assert node.reduction["execution"]["fallback_reason"].startswith(
+        "description_unavailable"
+    )
 
 
 def test_a_description_of_the_wrong_type_is_refused():

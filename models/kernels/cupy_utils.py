@@ -10,6 +10,16 @@ _BufferT = TypeVar("_BufferT")
 _CUPY_KERNEL_CACHE: dict[tuple[str, str, str, tuple[str, ...]], Any] = {}
 
 
+def synchronize_current_stream() -> None:
+    """Wait for queued device work when a cupy runtime is present, else no-op."""
+    try:
+        import cupy as cp
+
+        cp.cuda.get_current_stream().synchronize()
+    except Exception:  # noqa: BLE001 - CPU-only process has nothing queued
+        return None
+
+
 def compile_cached_kernel(
     name: str, dtype: str, code: str, *, options: tuple[str, ...] = ()
 ) -> Any:
@@ -51,14 +61,18 @@ def get_lru_buffer(
     *,
     max_entries: int = 2,
 ) -> _BufferT:
-    """Return a cached device buffer while bounding retained shape variants."""
+    """Return a cached device buffer while bounding retained shape variants.
+
+    The oldest entry is dropped *before* the replacement is allocated, so a
+    shape transition never holds the old and the new buffer at the same time.
+    """
     if key in cache:
         keys.remove(key)
         keys.append(key)
         return cache[key]
+    while keys and len(keys) >= max_entries:
+        del cache[keys.pop(0)]
     value = factory()
     cache[key] = value
     keys.append(key)
-    while len(keys) > max_entries:
-        del cache[keys.pop(0)]
     return value

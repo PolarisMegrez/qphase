@@ -412,7 +412,7 @@ class MomentStatisticsTimeConsumer:
                     dt=float(schema.dt),
                     n_traj=n_traj,
                     blocks=n_blocks,
-                    boundaries=boundaries.copy(),
+                    boundaries=boundaries,
                     backend=backend,
                     fused=fused,
                     reduction=reduction,
@@ -442,6 +442,16 @@ class MomentStatisticsTimeConsumer:
             raise TypeError(
                 "moment-statistics batched delivery needs a TimeTileChunk, "
                 f"got {type(chunk).__name__}"
+            )
+        if int(chunk.valid_length) != int(chunk.n_new):
+            # The batched entry reduces every delivered sample of the tile;
+            # a padded window (valid_length < n_new) is a different stream and
+            # is refused instead of folded as if it were valid data.
+            raise ValueError(
+                f"moment-statistics batched delivery carries "
+                f"{int(chunk.n_new)} sample(s) but declares "
+                f"{int(chunk.valid_length)} valid; a padded tile window is not "
+                "supported by the batched entry"
             )
         if int(chunk.n_points) != state.n_points:
             raise ValueError(
@@ -689,13 +699,22 @@ class MomentStatisticsTimeConsumer:
     # -- internals --------------------------------------------------------
 
     def _boundaries(self, planned_samples: int, blocks: int) -> np.ndarray:
-        """Statistical segment boundaries of the whole valid record."""
+        """Statistical segment boundaries of the whole valid record.
+
+        One immutable array is created per prepared node and shared by every
+        point state and its batch core of a tile: the segmentation of a
+        synchronized tile is one fact, so a second copy of it would be a second
+        array for data the states only ever read (M10a P1-2).
+        """
         from .moment_statistics import _block_boundaries
 
         config = cast(Any, self.analyser.config)
-        return _block_boundaries(
+        boundaries = _block_boundaries(
             int(planned_samples), int(blocks), int(config.min_block_samples)
         )
+        boundaries = np.asarray(boundaries, dtype=np.int64)
+        boundaries.flags.writeable = False
+        return boundaries
 
     def _fold(
         self,

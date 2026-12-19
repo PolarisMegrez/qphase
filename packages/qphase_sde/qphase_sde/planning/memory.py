@@ -149,6 +149,23 @@ def _stream_real_itemsize(dtype: str | None, fallback: int) -> int:
     return _DTYPE_REAL_ITEMSIZE.get(str(dtype or "").lower(), int(fallback))
 
 
+def _stream_sample_itemsize(
+    dtype: str | None, complex_fallback: int, real_fallback: int
+) -> int:
+    """Full itemsize of one sample of a stream dtype name.
+
+    A complex sample occupies two reals; a real channel stream occupies one.
+    Unknown or missing dtype names fall back to the job's complex sample size.
+    """
+    name = str(dtype or "").lower()
+    real = _DTYPE_REAL_ITEMSIZE.get(name)
+    if real is None:
+        return int(complex_fallback)
+    if name.startswith("complex"):
+        return int(2 * real)
+    return int(real)
+
+
 def _node_stream_phase(phase: Any | None) -> bool:
     """Whether a resolved node phase is a time-phase consumer of the stream."""
     if phase is None:
@@ -156,6 +173,30 @@ def _node_stream_phase(phase: Any | None) -> bool:
     from .streaming import CHUNK, TIME_REDUCTION
 
     return str(getattr(phase, "phase", "")) in {CHUNK, TIME_REDUCTION}
+
+
+def resolved_node_reduction(
+    phase: Any | None, *, time_streamed: bool
+) -> Any | None:
+    """Return the reduction description of a node that really streams.
+
+    The planner resolves the node's *actual* execution implementation here, in
+    one place, for both the budget decision and the reported node plan: only a
+    node of a time-streamed plan whose phase is a chunk or time-reduction
+    consumer runs the fused streaming reduction. A materialized plan hands the
+    same node the whole record through ``execute``, which allocates the
+    plugin's own temporaries — its moment ``abs``/contraction arrays, its
+    ``evaluate_multitime`` window and ``core.fold`` — so the description is
+    dropped. An estimator that sized itself from the fused kernel's zero
+    scratch would bill nothing for a path that allocates; dropping the
+    description makes it bill the materialized formula instead, and the
+    reported node plan no longer claims a fused implementation that never runs.
+    """
+    if phase is None or not bool(time_streamed):
+        return None
+    if not _node_stream_phase(phase):
+        return None
+    return getattr(phase, "reduction", None)
 
 
 def _node_workspace_request(
@@ -189,6 +230,10 @@ def _node_workspace_request(
     counts are separate parameters on purpose: an unpublished intermediate
     transform is billed by its delivery capacity, only a product that really
     holds the whole stream by the complete length.
+
+    The reduction description is forwarded only when the node really runs the
+    fused streaming reduction (:func:`resolved_node_reduction`); a materialized
+    node keeps the estimator's own formula.
     """
     from qphase_sde.contracts.analyser import AnalyserWorkspaceRequest
 
@@ -213,11 +258,7 @@ def _node_workspace_request(
         total_n_traj=int(total_n_traj),
         chunk_samples=int(chunk_samples),
         time_streamed=streamed,
-        reduction=(
-            None
-            if phase is None
-            else getattr(phase, "reduction", None)
-        ),
+        reduction=resolved_node_reduction(phase, time_streamed=streamed),
     )
 
 

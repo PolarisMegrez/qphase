@@ -718,7 +718,9 @@ def test_fifty_million_step_plan_only_smoke():
     by_item = {
         entry["item"]: entry for stage in budget["stages"] for entry in stage["entries"]
     }
-    assert by_item["input_history.record"]["device_bytes"] == 128 * 2048 * 3 * 16
+    assert by_item["integration.chunk_sample_block"]["device_bytes"] == (
+        128 * 2048 * 3 * 16
+    )
     assert by_item["rng.noise_normal"]["device_bytes"] == 128 * 2048 * 6 * 8
     assert by_item["chunk_analysis.real_channels"]["device_bytes"] == (
         128 * 2048 * 12 * 8

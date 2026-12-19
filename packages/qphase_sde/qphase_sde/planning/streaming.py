@@ -1323,22 +1323,32 @@ def _node_reduction(analyser: Any, schema: TimeStreamingInputSchema) -> dict[str
     A plugin without the optional hook, and a description that cannot be
     resolved against this node's input, both keep the generic streaming
     implementation and say so; neither can fail the plan.
+
+    The fallback description carries the *same* nested shape as a resolved one
+    (``execution.implementation``, ``execution.fallback_reason``): a reader that
+    looks the implementation up under ``execution`` must never mistake a
+    missing field for a selected fast path.
     """
     try:
         description = reduction_support(analyser, schema)
     except Exception as error:  # noqa: BLE001 - reported, never fatal to a plan
-        return {
-            "implementation": "generic_streaming",
-            "fallback_reason": (
-                f"description_unavailable:{type(error).__name__}:{error}"
-            ),
-        }
+        return _fallback_reduction(
+            f"description_unavailable:{type(error).__name__}:{error}"
+        )
     if description is None:
-        return {
-            "implementation": "generic_streaming",
-            "fallback_reason": "no_reduction_description",
-        }
+        return _fallback_reduction("no_reduction_description")
     return description.to_dict()
+
+
+def _fallback_reduction(reason: str) -> dict[str, Any]:
+    """Return the generic fallback description in the resolved shape."""
+    return {
+        "execution": {
+            "implementation": "generic_streaming",
+            "fallback_reason": reason,
+        },
+        "facts": {},
+    }
 
 
 def _has_reducer(analyser: Any, capabilities: Any) -> bool:

@@ -603,6 +603,11 @@ class TimeConsumerSchedule:
     ) -> None:
         self.consumers = tuple(consumers)
         self.plan = plan
+        #: Sample dtype the plan sized the reduction kernels for. The actual
+        #: stream is checked against it before the first sample is consumed, so
+        #: a record of another dtype (a real initial condition on a complex
+        #: backend) is refused instead of being read as complex pairs.
+        self.dtype = str(dtype)
         self.backend = backend
         # ``point_indices`` are the *absolute* scan indices of this tile; the
         # integration pass numbers its fused rows locally, so the two are kept
@@ -686,6 +691,43 @@ class TimeConsumerSchedule:
                     capacity=compiled.history_capacity,
                     modes=compiled.modes,
                 )
+
+    def require_stream_dtype(self, dtype: Any) -> None:
+        """Refuse a stream whose sample dtype the prepared kernels cannot read.
+
+        Called before the first sample of a run is delivered. Every prepared
+        state whose reduction is a generated kernel declares the sample dtype
+        that kernel reads; a record of another dtype — a real initial condition
+        on a complex backend is the concrete case — cannot be handed to it, so
+        the run is refused here with the node and both dtypes named, and no
+        sample is ever consumed. States on the generic streaming fold are not
+        affected: they reduce whatever dtype they are given, exactly as before.
+        """
+        actual = np.dtype(dtype)
+        for node_id, state in self._tile_states.items():
+            self._require_state_dtype(node_id, state, actual)
+        for (node_id, _point), state in self._states.items():
+            self._require_state_dtype(node_id, state, actual)
+
+    def _require_state_dtype(self, node_id: str, state: Any, actual: Any) -> None:
+        """Check one prepared state's fused reduction against the stream."""
+        fused = getattr(state, "fused", None)
+        if fused is None:
+            return
+        required = np.dtype(
+            getattr(fused, "sample_dtype", np.complex128)
+        )
+        if required == actual:
+            return
+        compiled = self._by_id.get(node_id)
+        label = "" if compiled is None else f" of analyser {compiled.label!r}"
+        raise TypeError(
+            f"the time-streamed run delivers {actual} samples but the "
+            f"{getattr(fused, 'kind', 'fused')} reduction{label} reads "
+            f"{required} samples; the plan was sized for the declared "
+            f"{self.dtype} stream, so the run is refused before the first "
+            "sample instead of reinterpreting the record"
+        )
 
     def _prepare_tile_state(
         self, compiled: CompiledTimeConsumer, dtype: str
@@ -2691,6 +2733,15 @@ def run_streamed_job(
                         snapshot_sink=sink,
                     )
                 finally:
+                    # A model kernel may cache output/noise buffers across
+                    # calls; drop them at the batch boundary before the next
+                    # batch allocates its own, so no block of this batch is
+                    # carried into the next one.
+                    release_kernel_buffers = getattr(
+                        model, "release_kernel_buffers", None
+                    )
+                    if callable(release_kernel_buffers):
+                        release_kernel_buffers()
                     state_schedule.release()
             for name in observers:
                 payload = run.observer_payloads.get(name)

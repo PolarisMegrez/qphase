@@ -48,7 +48,14 @@ _RNG_HANDLE_SAFETY_FACTOR = 2
 
 @dataclass(frozen=True)
 class MemoryEntry:
-    """One simultaneously live object of a stage, at one memory location."""
+    """One simultaneously live object of a stage, at one memory location.
+
+    ``per_point`` entries are alive once per scan point of the current tile and
+    are therefore multiplied by the tile size in every stage. An entry that is
+    allocated once and filled sequentially for the points of the tile — the
+    per-group ``randn_into`` fallback temporary, the column-mapping copy of one
+    point's chunk — is billed once (``per_point=False``).
+    """
 
     source: str
     item: str
@@ -56,6 +63,7 @@ class MemoryEntry:
     host_bytes: int = 0
     estimated: bool = True
     note: str = ""
+    per_point: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-compatible entry metadata."""
@@ -199,6 +207,8 @@ def chunk_working_entries(
     chunk_real_channels: int = 0,
     statistics_channels: int = 0,
     statistical_blocks: int = 1,
+    column_map_channels: int = 0,
+    column_map_itemsize: int = 0,
     retains_covariance: bool = False,
     state_bytes_per_trajectory: int = 0,
     state_bytes_per_point: int = 0,
@@ -242,13 +252,21 @@ def chunk_working_entries(
     real_bytes = int(real_itemsize)
     groups = max(1, math.ceil(batch / max(1, group_size)))
 
-    def place(nbytes: int, item: str, source: str, note: str = "") -> MemoryEntry:
+    def place(
+        nbytes: int,
+        item: str,
+        source: str,
+        note: str = "",
+        *,
+        per_point: bool = True,
+    ) -> MemoryEntry:
         return MemoryEntry(
             source=source,
             item=item,
             device_bytes=nbytes if device else 0,
             host_bytes=0 if device else nbytes,
             note=note,
+            per_point=per_point,
         )
 
     state_modes = int(n_model_modes) if int(n_model_modes) > 0 else int(n_record_modes)
@@ -275,18 +293,30 @@ def chunk_working_entries(
             RNG,
             "B*C*Z standard-normal deviates of one fused chunk",
         ),
-        place(
-            batch * record_samples * (saved_modes if streamed else n_record_modes)
-            * complex_bytes,
-            "input_history.record",
-            INPUT_HISTORY,
-            (
-                "chunk record B*U*D of the saved mode union"
-                if streamed
-                else "recorded amplitude B*N*D of the whole record"
-            ),
-        ),
     ]
+    if streamed:
+        # The bounded chunk record is handed back by the fused advance kernel
+        # (``step_chunk`` saved states) or written into the non-fused save
+        # buffer; it is one block of B*U*D sampled amplitudes per scan point
+        # and is owned by the integration, not by an input-history copy.
+        entries.append(
+            place(
+                batch * record_samples * saved_modes * complex_bytes,
+                "integration.chunk_sample_block",
+                INTEGRATION,
+                "fused advance sample block the kernel returns (step_chunk "
+                "saved_states) or the non-fused save buffer, B*U*D of one chunk",
+            )
+        )
+    else:
+        entries.append(
+            place(
+                batch * record_samples * n_record_modes * complex_bytes,
+                "input_history.record",
+                INPUT_HISTORY,
+                "recorded amplitude B*N*D of the whole record",
+            )
+        )
     if not streamed and saved_modes > int(n_record_modes) and int(saved_call_samples):
         entries.append(
             place(
@@ -359,14 +389,45 @@ def chunk_working_entries(
                 "(B*L*D per instance), never the whole input chunk",
             )
         )
+    if history_tail_bytes:
+        # A short chunk shifts the surviving tail of the history window to the
+        # front of the buffer; that copy is one point's whole window
+        # (B * (L + 1) * D) and is alive next to the window itself (M10a P1-2).
+        entries.append(
+            place(
+                int(history_tail_bytes) + int(history_lookahead_bytes),
+                "input_history.history_relocation",
+                INPUT_HISTORY,
+                "temporary copy of the surviving history tail while the window "
+                "is shifted for a chunk shorter than its capacity, B*(L+1)*D",
+            )
+        )
     entries.append(
         place(
             time_chunk_steps * min(batch, max(1, group_size)) * noise_dim * real_bytes,
-            "rng.group_scatter_temp",
+            "rng.randn_fallback_temp",
             RNG,
-            "non-contiguous per-group fill: one temporary of the group shape",
+            "non-contiguous per-group fill: the randn_into fallback "
+            "standard_normal(...) temporary of one logical group's shape "
+            "(C*min(B,group)*Z); groups are filled one at a time, so one "
+            "temporary is shared across the tile",
+            per_point=False,
         )
     )
+    if int(column_map_channels) > 0 and int(column_map_itemsize) > 0:
+        entries.append(
+            place(
+                batch
+                * record_samples
+                * int(column_map_channels)
+                * int(column_map_itemsize),
+                "input_history.column_map_copy",
+                INPUT_HISTORY,
+                "whole-chunk copy a non-identity column mapping makes for one "
+                "point (B*U*D_selected); one node and one point at a time",
+                per_point=False,
+            )
+        )
     if chunk_real_channels:
         entries.append(
             place(
@@ -491,10 +552,11 @@ def build_memory_budget(
             MemoryEntry(
                 source=entry.source,
                 item=entry.item,
-                device_bytes=entry.device_bytes * factor,
-                host_bytes=entry.host_bytes * factor,
+                device_bytes=entry.device_bytes * (factor if entry.per_point else 1),
+                host_bytes=entry.host_bytes * (factor if entry.per_point else 1),
                 estimated=entry.estimated,
                 note=entry.note,
+                per_point=entry.per_point,
             )
             for entry in entries
         ]
@@ -650,7 +712,6 @@ def build_memory_budget(
         materialized_record_bytes=materialized_record_bytes,
         materialized_scan_bytes=materialized_scan_bytes,
         working_set_per_tile_bytes=sum(
-            entry.device_bytes + entry.host_bytes for entry in working_entries
-        )
-        * tile,
+            entry.device_bytes + entry.host_bytes for entry in tile_working
+        ),
     )

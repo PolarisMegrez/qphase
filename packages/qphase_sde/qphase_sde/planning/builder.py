@@ -38,8 +38,10 @@ from .memory import (
     _minimum_working_set_message,
     _real_dtype,
     _reserve_bytes,
+    _stream_sample_itemsize,
     _validate_analyser_sampling,
     analyser_workspace,
+    resolved_node_reduction,
 )
 from .plans import (
     PLANNER_VERSION,
@@ -431,11 +433,35 @@ def build_execution_plan(
     workspace_cache: dict[int, _AnalyserWorkspace] = {}
     working_cache: dict[int, tuple[MemoryEntry, ...]] = {}
 
+    def column_map_peak() -> tuple[int, int]:
+        """Columns and sample itemsize of the widest non-identity column map."""
+        if not streamed:
+            return 0, 0
+        best_channels = 0
+        best_itemsize = 0
+        for phase in node_phases.values():
+            if phase.phase not in {CHUNK, TIME_REDUCTION}:
+                continue
+            incoming = tuple(phase.input_modes)
+            selected = (
+                tuple(phase.selected_modes) if phase.selected_modes else incoming
+            )
+            if selected == incoming:
+                continue
+            channels = max(1, len(selected))
+            itemsize = _stream_sample_itemsize(
+                phase.input_dtype, complex_itemsize, real_itemsize
+            )
+            if channels * itemsize > best_channels * best_itemsize:
+                best_channels, best_itemsize = channels, itemsize
+        return best_channels, best_itemsize
+
     def working_entries(batch_size: int) -> tuple[MemoryEntry, ...]:
         """Simultaneously live working objects of one point at a batch size."""
         cached = working_cache.get(batch_size)
         if cached is not None:
             return cached
+        column_channels, column_itemsize = column_map_peak()
         entries = chunk_working_entries(
             backend_name=backend_name,
             batch_size=batch_size,
@@ -495,6 +521,8 @@ def build_execution_plan(
             statistical_blocks=(
                 1 if scope is None or not streamed else scope.statistical_blocks
             ),
+            column_map_channels=column_channels,
+            column_map_itemsize=column_itemsize,
             retains_covariance=bool(
                 scope is not None and streamed and scope.retains_covariance
             ),
@@ -521,13 +549,24 @@ def build_execution_plan(
         working_cache[batch_size] = entries
         return entries
 
-    def working_for(batch_size: int) -> tuple[int, int]:
-        """Return the ``(device, host)`` working bytes of one scan point."""
+    def working_parts(
+        batch_size: int,
+    ) -> tuple[int, int, int, int]:
+        """Split working bytes into per-point and once-per-tile parts."""
         entries = working_entries(batch_size)
         return (
-            sum(entry.device_bytes for entry in entries),
-            sum(entry.host_bytes for entry in entries),
+            sum(entry.device_bytes for entry in entries if entry.per_point),
+            sum(entry.host_bytes for entry in entries if entry.per_point),
+            sum(entry.device_bytes for entry in entries if not entry.per_point),
+            sum(entry.host_bytes for entry in entries if not entry.per_point),
         )
+
+    def working_for(batch_size: int) -> tuple[int, int]:
+        """Return the ``(device, host)`` working bytes of one scan point."""
+        point_device, point_host, fixed_device, fixed_host = working_parts(
+            batch_size
+        )
+        return point_device + fixed_device, point_host + fixed_host
 
     def workspace_for(batch_size: int) -> _AnalyserWorkspace:
         cached = workspace_cache.get(batch_size)
@@ -667,26 +706,39 @@ def build_execution_plan(
     product_host_per_point = batch_workspace.product_host_bytes
     finalize_device_per_point = batch_workspace.finalize_device_bytes
     finalize_host_per_point = batch_workspace.finalize_host_bytes
-    working_device_per_point, working_host_per_point = working_for(trajectory_batch)
+    (
+        working_device_per_point,
+        working_host_per_point,
+        working_device_fixed,
+        working_host_fixed,
+    ) = working_parts(trajectory_batch)
     # The analyser workspace of one tile point is transient; the persistent
     # product it leaves behind is accounted per scan point separately.
     analyzer_device_per_point = batch_workspace.device_bytes
     analyzer_host_per_point = batch_workspace.host_bytes
     entries_now = working_entries(trajectory_batch)
-    advance_working_device = sum(
-        entry.device_bytes
-        for entry in entries_now
-        if entry.source in {INTEGRATION, RNG}
-    )
-    advance_working_host = sum(
-        entry.host_bytes for entry in entries_now if entry.source in {INTEGRATION, RNG}
-    )
-    stats_working_device = sum(
-        entry.device_bytes for entry in entries_now if entry.source == STATISTICS
-    )
-    stats_working_host = sum(
-        entry.host_bytes for entry in entries_now if entry.source == STATISTICS
-    )
+
+    def source_parts(sources: set[str]) -> tuple[int, int, int, int]:
+        selected = [entry for entry in entries_now if entry.source in sources]
+        return (
+            sum(e.device_bytes for e in selected if e.per_point),
+            sum(e.host_bytes for e in selected if e.per_point),
+            sum(e.device_bytes for e in selected if not e.per_point),
+            sum(e.host_bytes for e in selected if not e.per_point),
+        )
+
+    (
+        advance_working_device,
+        advance_working_host,
+        advance_working_fixed_device,
+        advance_working_fixed_host,
+    ) = source_parts({INTEGRATION, RNG})
+    (
+        stats_working_device,
+        stats_working_host,
+        stats_working_fixed_device,
+        stats_working_fixed_host,
+    ) = source_parts({STATISTICS})
     retained_host_trajectory = (
         materialized_per_point * scan_size
         if backend_name == "cupy" and should_keep and not streamed
@@ -713,24 +765,34 @@ def build_execution_plan(
         common_host = host_reserve + deferred_host + retained_host_trajectory
         return {
             "advance": (
-                device_reserve + advance_working_device * tile + scan_products_device,
-                host_reserve + advance_working_host * tile + scan_products_host,
+                device_reserve
+                + advance_working_device * tile
+                + advance_working_fixed_device
+                + scan_products_device,
+                host_reserve
+                + advance_working_host * tile
+                + advance_working_fixed_host
+                + scan_products_host,
             ),
             "chunk_analysis": (
                 common_device
                 + (working_device_per_point + analyzer_device_per_point) * tile
+                + working_device_fixed
                 + scan_products_device,
                 common_host
                 + (working_host_per_point + analyzer_host_per_point) * tile
+                + working_host_fixed
                 + scan_products_host,
             ),
             "batch_finalize": (
                 common_device
                 + (stats_working_device + analyzer_device_per_point) * tile
+                + stats_working_fixed_device
                 + scan_products_device
                 + finalize_device_per_point,
                 common_host
                 + (stats_working_host + analyzer_host_per_point) * tile
+                + stats_working_fixed_host
                 + scan_products_host
                 + finalize_host_per_point,
             ),
@@ -1140,6 +1202,12 @@ def _node_plans(
             else _AnalyserWorkspace()
         )
         source = phases.get(node_id)
+        # The node's resolved reduction description: only a node that really
+        # runs the fused streaming reduction reports one, exactly as its
+        # workspace request was built.
+        resolved_reduction = resolved_node_reduction(
+            source, time_streamed=time_streamed
+        )
         cross_chunk = 0
         if source is not None:
             per_trajectory = (
@@ -1191,13 +1259,13 @@ def _node_plans(
                 units=() if source is None else source.units,
                 reduction=(
                     None
-                    if source is None or source.reduction is None
-                    else dict(source.reduction.get("execution", {}))
+                    if resolved_reduction is None
+                    else dict(resolved_reduction.get("execution", {}))
                 ),
                 reduction_facts=(
                     None
-                    if source is None or source.reduction is None
-                    else dict(source.reduction.get("facts", {}))
+                    if resolved_reduction is None
+                    else dict(resolved_reduction.get("facts", {}))
                 ),
             )
         )

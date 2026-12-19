@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from qphase.backend.numpy_backend import NumpyBackend
+from qphase.core.scan import ScanSpec
 from qphase.data import (
     DataKind,
     ExternalInputBinding,
@@ -54,9 +55,12 @@ class _Integrator:
 
 
 class _TimeAnalyser:
-    def __init__(self, *, declaration=None, reducer=False):
+    def __init__(self, *, declaration=None, reducer=False, modes=None):
         self.declaration = declaration
         self.reducer_enabled = reducer
+        self.config = (
+            SimpleNamespace(modes=modes) if modes is not None else SimpleNamespace()
+        )
 
     def execution_capabilities(self):
         return AnalyserExecutionCapabilities(
@@ -204,11 +208,11 @@ def test_hand_computed_bounded_working_set_is_48_mib():
     chunk_stage = budget.stage("chunk_analysis")
     entries = {entry.item: entry for entry in chunk_stage.entries}
 
-    amplitude = entries["input_history.record"]
+    amplitude = entries["integration.chunk_sample_block"]
     normal = entries["rng.noise_normal"]
     real_channels = entries["chunk_analysis.real_channels"]
 
-    # B*U*D complex128 amplitudes
+    # B*U*D complex128 amplitudes returned by the fused advance kernel
     assert amplitude.device_bytes == HAND_B * HAND_U * HAND_D * 16 == 12 * MIB
     # B*C*Z float64 standard-normal deviates
     assert normal.device_bytes == HAND_B * HAND_C * HAND_Z * 8 == 12 * MIB
@@ -284,7 +288,11 @@ def test_stages_report_simultaneous_liveness_not_a_sum():
     assert {entry.item for entry in advance.entries} <= {
         entry.item for entry in chunk.entries
     }
-    # The chunk record is released after consumption: it is not in advance.
+    # The chunk sample block is produced during advance and consumed later,
+    # so it is alive in both stages; the full record is not.
+    assert "integration.chunk_sample_block" in {
+        entry.item for entry in advance.entries
+    }
     assert "input_history.record" not in {entry.item for entry in advance.entries}
     # After the chunk cycle only the retained products (one copy of every
     # point plus the concatenated output), the current-point finalize
@@ -1171,10 +1179,12 @@ def test_transformed_channels_are_billed_by_each_node_and_grow_with_the_scan():
     plan = _lag_transform_scan_plan(scan_size=scan, memory_mib=150)
     assert plan.budget is not None
     assert plan.time_streaming_resolved == "time_streamed"
-    # The per-point working set of the twelve-channel consumers is larger than
-    # one tile of the scan, so the scan is tiled past one point per tile.
-    assert plan.scan_tile_size == 1
-    assert plan.tile_count == scan
+    # The twelve-channel chunk window is billed from the delivery capacity of
+    # the node (M10a P1-1: the description carries the rule, the request the
+    # batch and delivery size), 1024 * 4 * 12 * 8 * 4 = 1.5 MiB per consumer.
+    # Two points fit one tile of the 150 MiB budget.
+    assert plan.scan_tile_size == 2
+    assert plan.tile_count == scan // 2
 
     n_traj = 1024
     n_modes = 12
@@ -1213,13 +1223,15 @@ def test_transformed_channels_are_billed_by_each_node_and_grow_with_the_scan():
     # Every consumer's accumulator state carries the twelve-channel, per-segment
     # compensator pair the declaration fixes.
     per_trajectory_state = 2 * (1 + blocks) * (n_modes + n_modes * n_modes) * 8
+    # The chunk stage holds every point of the tile at once.
+    tile = plan.scan_tile_size
     assert (
         entries["statistics.declared_trajectory_state"].host_bytes
-        == n_traj * 2 * per_trajectory_state
+        == tile * n_traj * 2 * per_trajectory_state
     )
     assert (
         entries["statistics.declared_point_counters"].host_bytes
-        == 2 * (blocks * 8 + (blocks + 1) * 8)
+        == tile * 2 * (blocks * 8 + (blocks + 1) * 8)
     )
 
     # The node plans report the same numbers the decision used, and they name
@@ -1238,15 +1250,126 @@ def test_transformed_channels_are_billed_by_each_node_and_grow_with_the_scan():
         assert node.accumulated_bytes == scan * per_consumer_product
 
     # A tight budget separates the two chains: behind the three-channel
-    # passthrough the same scan fits 48 MiB in several tiles, while the
+    # passthrough the same scan fits 24 MiB in several tiles, while the
     # twelve-channel chain needs more than 60 MiB for a single point and is
     # refused before anything is allocated or drawn. The three-channel budget
     # was 60 MiB before M4b billed every streaming consumer's chunk window by
     # the delivery capacity (four samples here) instead of the planned record
     # length: 1024 * 4 * 3 * 8 * 4 = 384 KiB instead of 1024 * 65 * 3 * 8 * 4 =
-    # 6.1 MiB per consumer, so the same scan now fits 60 MiB in one tile.
-    narrow = _lag_transform_scan_plan(scan_size=scan, memory_mib=48, wide=False)
-    assert narrow.tile_count > 1
-    assert narrow.memory.estimated_host_peak_bytes <= 48 * MIB
+    # 6.1 MiB per consumer. M10a P1-1 removed the last reader of the
+    # description's own reference window, so the twelve-channel chain now
+    # bills 1024 * 4 * 12 * 8 * 4 = 1.5 MiB per consumer and the three-channel
+    # scan with it: the passthrough scan fits 48 MiB in one tile and 24 MiB in
+    # two, and the wide chain is still refused before anything is allocated.
+    narrow = _lag_transform_scan_plan(scan_size=scan, memory_mib=24, wide=False)
+    assert narrow.tile_count == 2
+    assert narrow.memory.estimated_host_peak_bytes <= 24 * MIB
     with pytest.raises(SDEMemoryPlanningError, match="working-set budget"):
         _lag_transform_scan_plan(scan_size=scan, memory_mib=60)
+
+
+# ---------------------------------------------------------------------------
+# M10a P0-3 / P1-2: the column-mapping copy is billed when the mapping is not
+# the identity (a column subset or reorder copies one point's chunk)
+# ---------------------------------------------------------------------------
+
+
+def _single_time_node_graph():
+    statistics = ProductNode(
+        node_id="analyser.statistics",
+        producer="analyser:statistics",
+        requirements=[
+            ProductRequirement(name="trajectories", kind=DataKind.TIME_SERIES)
+        ],
+        outputs=[ProductDeclaration(name="statistics", kind=DataKind.STATISTICS)],
+    )
+    return ProductGraph(
+        nodes=[statistics],
+        external_inputs=[
+            ExternalInputBinding(
+                consumer="analyser.statistics",
+                requirement="trajectories",
+                source="input",
+                product="trajectories",
+            )
+        ],
+    )
+
+
+def test_a_non_identity_column_mapping_bills_the_whole_chunk_copy():
+    graph = _single_time_node_graph()
+    grid = ScanSpec.model_validate(
+        {
+            "axes": {
+                "omega": {
+                    "target": "model.budget_model.omega",
+                    "values": [0, 1, 2, 3],
+                }
+            }
+        }
+    ).compile()
+
+    def plan_for(modes):
+        analysers = {
+            "statistics": _TimeAnalyser(
+                declaration=TimeStreamingDeclaration(
+                    real_channels=2, statistical_blocks=4
+                ),
+                reducer=True,
+                modes=modes,
+            )
+        }
+        return build_execution_plan(
+            config=EngineConfig(
+                t0=0.0,
+                t1=0.2,
+                dt=0.01,
+                n_traj=8,
+                seed=3,
+                rng_group_size=8,
+                analysis_stride=1,
+                record_modes=[0, 1, 2],
+                time_streaming="required",
+                trajectory_batching="off",
+                trajectory_output=None,
+            ),
+            grid=grid,
+            model=_Model(),
+            backend=_Backend(),
+            integrator=_Integrator(),
+            analysers=analysers,
+            resources=SimpleNamespace(
+                gpu_memory_fraction=0.75, memory_limit_mib=16384
+            ),
+            device_memory=(80 * GIB, 80 * GIB),
+            product_graph=graph,
+            job="column-map",
+        )
+
+    def entries_of(plan):
+        return {
+            entry.item: entry
+            for stage in plan.budget.stages
+            for entry in stage.entries
+        }
+
+    identity = plan_for([0, 1, 2])
+    assert "input_history.column_map_copy" not in entries_of(identity)
+
+    mapped = plan_for([2, 0])
+    assert mapped.time_plan is not None and mapped.budget is not None
+    entry = entries_of(mapped)["input_history.column_map_copy"]
+    batch = mapped.trajectory_batch_size
+    samples = mapped.time_plan.record_samples
+    # The copy is B*U*D_selected complex samples of one point, made one node
+    # and one point at a time: fixed across the tile, not multiplied by it.
+    assert entry.device_bytes == batch * samples * 2 * 16
+    assert entry.host_bytes == 0
+    assert entry.per_point is False
+    assert mapped.scan_tile_size == 4
+    # The sample block itself stays per point and is multiplied by the tile.
+    block = entries_of(mapped)["integration.chunk_sample_block"]
+    assert block.device_bytes == mapped.scan_tile_size * batch * samples * 3 * 16
+    assert "input_history.column_map_copy" not in {
+        entry.item for entry in mapped.budget.stage("advance").entries
+    }

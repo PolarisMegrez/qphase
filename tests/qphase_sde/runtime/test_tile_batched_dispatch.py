@@ -1621,7 +1621,19 @@ def test_the_workspace_reads_the_selected_reduction_scratch_facts():
         )
     )
     assert fused.device_bytes == 0
-    assert generic.host_bytes == spec.facts["generic_scratch_bytes"]
+    # The description carries the rule, not the node's bill: the generic fold
+    # is billed from this request's own batch size and delivery capacity.
+    rule = spec.facts["generic_workspace_rule"]
+    # The description keeps its own reference figure (its planning window);
+    # the node is billed on the window its delivery capacity allows.
+    assert rule["window_samples"] == 257
+    assert rule["reference_bytes"] == (
+        rule["reference_n_traj"] * 257 * 3 * 8 * 4
+    )
+    assert generic.host_bytes == (
+        base["n_traj"] * 128 * 3 * base["real_itemsize"] * 4
+    )
+    assert generic.host_bytes < rule["reference_bytes"]
     assert generic.host_bytes > 0
 
 

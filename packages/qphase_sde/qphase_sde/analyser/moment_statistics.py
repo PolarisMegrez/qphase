@@ -225,13 +225,19 @@ class MomentStatisticsAnalyser(Analyser):
         if request.reduction is not None:
             facts = request.reduction.get("facts", {})
             execution = request.reduction.get("execution", {})
-            implementation = str(execution.get("implementation", ""))
-            fused_selected = implementation != "generic_streaming"
+            implementation = str(
+                execution.get("implementation", GENERIC_IMPLEMENTATION)
+            )
+            # Only the generated kernel replaces the window formula, and it
+            # replaces it by zero device scratch — its part sums live in
+            # registers. Every other implementation folds real windows in
+            # memory and keeps the formula above, which is computed from this
+            # request's own trajectory batch and delivery capacity. The
+            # description carries the structure and the rule, never the final
+            # byte count: that belongs to the node's resolved stream.
+            fused_selected = implementation not in ("", GENERIC_IMPLEMENTATION)
             if fused_selected and request.backend_name == "cupy":
-                scratch = int(facts.get("fused_scratch_bytes", 0))
-            else:
-                scratch = int(facts.get("generic_scratch_bytes", backend_workspace))
-            backend_workspace = max(0, scratch)
+                backend_workspace = max(0, int(facts.get("fused_scratch_bytes", 0)))
             # The cross-chunk accumulators are declared and billed once per
             # trajectory and segment by the time-streaming declaration; they
             # are not a second per-invocation temporary.
@@ -836,7 +842,20 @@ def _moment_reduction_spec(
         ),
         facts={
             "template": "moment",
-            "generic_scratch_bytes": generic_scratch,
+            # The description carries the *rule* and its parameters, never the
+            # final byte count of a node: the node's own batch size and
+            # delivery capacity decide that, and only its resolved
+            # AnalyserWorkspaceRequest knows them (M10a P1-1).
+            "generic_workspace_rule": {
+                "rule": (
+                    "n_traj * min(time_chunk_samples, delivery_samples) * "
+                    "n_modes * real_itemsize * 4"
+                ),
+                "window_samples": int(window),
+                "bytes_per_trajectory_sample": int(max(n_modes, 1) * 8 * 4),
+                "reference_n_traj": int(schema.n_traj),
+                "reference_bytes": generic_scratch,
+            },
             "fused_scratch_bytes": 0,
             "workspace_billed_by": "analyser.workspace",
             "batched_delivery": True,

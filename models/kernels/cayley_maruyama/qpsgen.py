@@ -14,6 +14,9 @@ from models.kernels.cupy_utils import (
     compile_cached_kernel,
     get_lru_buffer,
 )
+from models.kernels.cupy_utils import (
+    synchronize_current_stream as _synchronize_current_stream,
+)
 
 __all__ = ["QPSGenCayleyCuPyKernel"]
 
@@ -371,6 +374,15 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
         if int(model.n_modes) != self.mode_count:
             raise ValueError("kernel mode count does not match its qpsgen model")
 
+    def release_device_buffers(self) -> None:
+        """Drop the per-shape step/chunk buffers and launch references."""
+        _synchronize_current_stream()
+        self._step_buffers.clear()
+        self._step_buffer_keys.clear()
+        self._chunk_buffers.clear()
+        self._chunk_buffer_keys.clear()
+        _LAUNCH_REFERENCES.clear()
+
     @cached_property
     def _generated(self) -> tuple[str, str, tuple[str, ...]]:
         device, parameter_names = _qpsgen_device_source(self._model)
@@ -512,6 +524,7 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
                 cp.empty_like(y),
                 cp.empty((n, max(1, n_saves), n_record_modes), dtype=y.dtype),
             ),
+            max_entries=1,
         )
         threads = 64
         kernel(

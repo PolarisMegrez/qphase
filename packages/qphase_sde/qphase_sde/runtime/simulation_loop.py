@@ -1191,6 +1191,12 @@ def run_sde_streamed(
             f"not match the fused ensemble of {n_traj}"
         )
     advancer = _FixedStepAdvancer(setup)
+    stream_dtype = getattr(consumers, "require_stream_dtype", None)
+    if callable(stream_dtype):
+        # The record of this pass carries the state dtype (a real initial
+        # condition stays real on a complex backend), so the prepared kernels
+        # are checked against it before the first sample is delivered.
+        stream_dtype(advancer.y.dtype)
     start_time = _time.monotonic()
     next_report_time = start_time + max(0.1, float(progress_interval_seconds))
     warmup_time_thr = max(0.0, float(warmup_min_seconds))

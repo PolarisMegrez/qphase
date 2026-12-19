@@ -55,6 +55,18 @@ class SDEModelPlugin(ABC):
         """Return accelerated implementations owned by this model."""
         return ()
 
+    def release_kernel_buffers(self) -> None:
+        """Ask every model kernel provider to drop its retained device buffers.
+
+        Invoked by the streamed driver at a batch boundary, after the
+        consumer states are released and the stream is ordered, so a buffer
+        cached by one batch is not carried into the next one.
+        """
+        for provider in self._kernel_registry.providers():
+            release = getattr(provider, "release_device_buffers", None)
+            if callable(release):
+                release()
+
     @property
     def n_modes(self) -> int:
         return self.mode_count
