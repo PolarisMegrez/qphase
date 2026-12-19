@@ -82,6 +82,7 @@ from ..numerics.multitime import (
     CompiledMultitime,
     MultitimeTerm,
     compile_multitime,
+    distinct_product_count,
     evaluate_multitime,
     max_multitime_lag,
 )
@@ -789,12 +790,16 @@ def _trajectory_reduction_spec(
                     for group in groups
                 ),
             )
-    # The generic fold materializes the real anchor window, its float64 copy
-    # and the covariance temporaries; the generated kernel reduces straight
-    # from the complex samples and needs no device scratch.
+    # The generic fold materializes the real anchor window, one complex array
+    # per distinct delayed product of the compiled request (all of them alive
+    # until every channel is projected) and the covariance temporaries; the
+    # generated kernel reduces straight from the complex samples and needs no
+    # device scratch. The reference figure uses the same rule the node bill
+    # does, at the planning schema's trajectory count and window.
+    product_arrays = max(1, len(compiled.products) if compiled is not None else 0)
     generic_scratch = int(schema.n_traj) * (
         window * max(channels, 1) * 8
-        + window * max(channels, 1) * PRODUCT_ITEMSIZE
+        + window * product_arrays * 2 * PRODUCT_ITEMSIZE
         + max(channels, 1) ** 2 * PRODUCT_ITEMSIZE * (4 if covariance else 1)
     )
     state_layout = (
@@ -867,12 +872,15 @@ def _trajectory_reduction_spec(
             "generic_workspace_rule": {
                 "rule": (
                     "n_traj * (chunk * channels * real_itemsize "
-                    "+ chunk * channels * 8 "
+                    "+ chunk * products * 2 * 8 "
                     "+ channels^2 * 8 * (4 if covariance else 1)) "
-                    "with chunk = min(time_chunk_samples, delivery_samples)"
+                    "with chunk = min(time_chunk_samples, delivery_samples) "
+                    "and products = the distinct complex products of the "
+                    "compiled request"
                 ),
                 "window_samples": int(window),
                 "channels": int(max(channels, 1)),
+                "products": int(product_arrays),
                 "covariance": bool(covariance),
                 "reference_n_traj": int(schema.n_traj),
                 "reference_bytes": generic_scratch,
@@ -995,11 +1003,17 @@ class TrajectoryStatisticsAnalyser(Analyser):
         total_n_traj = int(request.total_n_traj or request.n_traj)
         batch_count = max(1, -(-total_n_traj // max(1, int(request.n_traj))))
         chunk = min(int(config.time_chunk_samples), int(request.delivery_samples))
-        # Folded window, its centred copy for the covariance and the pairwise
-        # merge temporaries: all bounded by the delivery capacity.
+        # The generic fold materialises the real anchor window and, per
+        # distinct complex product of the compiled request, one complex product
+        # array: ``evaluate_multitime`` keeps every product alive until all
+        # channels are projected, so one output channel built from sixteen
+        # different factor lists holds sixteen complex arrays, not one. The
+        # count comes from the request's own factors, not from the number of
+        # published channels. The covariance temporaries stay as they were.
+        products = max(1, distinct_product_count(config.observables))
         invocation = int(request.n_traj) * (
             chunk * channels * int(request.real_itemsize)
-            + chunk * channels * PRODUCT_ITEMSIZE
+            + chunk * products * 2 * PRODUCT_ITEMSIZE
             + channels * channels * PRODUCT_ITEMSIZE * (4 if covariance else 1)
         )
         if request.reduction is not None:

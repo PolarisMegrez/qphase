@@ -10,14 +10,38 @@ _BufferT = TypeVar("_BufferT")
 _CUPY_KERNEL_CACHE: dict[tuple[str, str, str, tuple[str, ...]], Any] = {}
 
 
-def synchronize_current_stream() -> None:
-    """Wait for queued device work when a cupy runtime is present, else no-op."""
+def _cupy_runtime_ready() -> bool:
+    """Whether a CUDA device can be driven at all in this process.
+
+    Only this question is answered by swallowing an error: a process without
+    CuPy, or one whose driver exposes no device, never queued device work, so
+    there is nothing to wait for. Anything that fails later is a real failure.
+    """
     try:
         import cupy as cp
+    except ImportError:
+        return False
+    try:
+        return bool(cp.cuda.runtime.getDeviceCount() > 0)
+    except Exception:  # noqa: BLE001 - no driver means nothing was queued
+        return False
 
-        cp.cuda.get_current_stream().synchronize()
-    except Exception:  # noqa: BLE001 - CPU-only process has nothing queued
-        return None
+
+def synchronize_current_stream() -> None:
+    """Wait for queued device work, and report the failure of that work.
+
+    The CUDA API is asynchronous: a launch or a computation reports its error
+    at the next synchronization, not at the call that queued it. Swallowing the
+    error here would let a caller drop the buffers a failing kernel is still
+    reading and report the batch as finished, so a real synchronization failure
+    is raised to the caller. Only the absence of a CuPy runtime with a device
+    is a no-op.
+    """
+    if not _cupy_runtime_ready():
+        return
+    import cupy as cp
+
+    cp.cuda.get_current_stream().synchronize()
 
 
 def compile_cached_kernel(

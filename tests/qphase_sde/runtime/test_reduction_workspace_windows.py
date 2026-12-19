@@ -18,6 +18,7 @@ product, and neither may the width of one delivery.
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -148,9 +149,12 @@ def test_the_generic_workspace_follows_the_node_batch_and_delivery(plugin):
     if plugin == "moment":
         expected = 128 * window * channels * 8 * 4
     else:
+        # The readout builds twelve channels out of six distinct delayed
+        # products, one complex array each (M10b C1), next to the real anchor
+        # window and the per-channel covariance temporary.
         expected = 128 * (
             window * channels * 8
-            + window * channels * 8
+            + window * 6 * 16
             + channels * channels * 8 * (4 if covariance else 1)
         )
     assert estimate.host_bytes == expected
@@ -463,3 +467,166 @@ def test_the_pointwise_generic_consumer_reduces_the_same_product():
         )
         schedule.release()
     _close_payload(products[0], products[1], rtol=1e-12, atol=1e-14)
+
+
+# ---------------------------------------------------------------------------
+# M10b C1: the generic workspace counts the compiled complex products
+# ---------------------------------------------------------------------------
+
+
+def _one_channel_many_products(terms: int = 16) -> dict[str, list[dict]]:
+    """One output channel built from ``terms`` different two-factor products."""
+    out: list[dict] = []
+    for index in range(terms):
+        mode = index // 4
+        lag = index % 4
+        out.append(
+            dict(
+                factors=[dict(mode=0, conjugate=True), dict(mode=mode, lag=lag)],
+                scale=1.0 + 0.01 * index,
+                part="real",
+            )
+        )
+    return {"single": out}
+
+
+def _generic_estimate(analyser: Any, *, n_traj: int, window: int):
+    request = AnalyserWorkspaceRequest(
+        trajectory_bytes=n_traj * window * 3 * 16,
+        n_traj=n_traj,
+        saved_samples=8193,
+        n_channels=1,
+        real_itemsize=8,
+        backend_name="numpy",
+        total_n_traj=n_traj,
+        chunk_samples=window,
+        time_streamed=True,
+    )
+    return analyser.workspace(request).host_bytes
+
+
+def test_the_generic_workspace_bills_every_distinct_complex_product():
+    """One channel of sixteen products needs sixteen complex arrays (C1).
+
+    ``evaluate_multitime`` keeps every distinct product alive until all
+    channels have been projected, so the generic fold's workspace follows the
+    number of compiled products, not the number of published channels.
+    """
+    from qphase_sde.numerics.multitime import distinct_product_count
+
+    fat_config = StatisticsConfig(
+        observables=_one_channel_many_products(16),
+        time_blocks=2,
+        time_chunk_samples=32,
+    )
+    thin_config = StatisticsConfig(
+        observables=_one_channel_many_products(1),
+        time_blocks=2,
+        time_chunk_samples=32,
+    )
+    fat = TrajectoryStatisticsAnalyser(fat_config)
+    thin = TrajectoryStatisticsAnalyser(thin_config)
+    assert distinct_product_count(fat_config.observables) == 16
+    assert distinct_product_count(thin_config.observables) == 1
+    n_traj, window = 128, 32
+    fat_bytes = _generic_estimate(fat, n_traj=n_traj, window=window)
+    thin_bytes = _generic_estimate(thin, n_traj=n_traj, window=window)
+    # Anchor window (float64), one complex array per product and the single
+    # channel's covariance temporary.
+    complex_product = n_traj * window * 16
+    assert fat_bytes == n_traj * window * 8 + 16 * complex_product + n_traj * 8
+    assert thin_bytes == n_traj * window * 8 + complex_product + n_traj * 8
+    assert fat_bytes - thin_bytes == 15 * complex_product
+    # The products, not the single published channel, dominate the estimate:
+    # sixteen complex arrays are thirty-two times the real anchor window.
+    assert 16 * complex_product == 32 * n_traj * window * 8
+
+
+def _limited_plan(analyser: Any, *, device_mib: int):
+    """Plan one materialized statistics node against a device budget."""
+    from qphase_sde.engine import EngineConfig
+    from qphase_sde.planning import build_execution_plan
+
+    from .test_materialized_workspace_budget import (
+        MIB,
+        _Backend,
+        _graph,
+        _Integrator,
+        _Model,
+    )
+
+    analysers = {"statistics": analyser}
+    # The device budget is the declared fraction of the device memory, so the
+    # device is sized for the budget this case wants to test.
+    device = int(device_mib * MIB / 0.75) + 1
+    return build_execution_plan(
+        config=EngineConfig(
+            t0=0.0,
+            t1=400 * 0.01,
+            dt=0.01,
+            n_traj=52,
+            seed=127,
+            rng_group_size=52,
+            analysis_stride=1,
+            time_streaming="off",
+            trajectory_batching="off",
+            trajectory_output=None,
+        ),
+        grid=None,
+        model=_Model(),
+        backend=_Backend(),
+        integrator=_Integrator(),
+        analysers=analysers,
+        resources=SimpleNamespace(gpu_memory_fraction=0.75),
+        device_memory=(device, device),
+        product_graph=_graph(analysers),
+        job="m10b-products",
+    )
+
+
+def test_a_generic_plan_is_billed_for_the_products_of_one_channel():
+    """A materialized plan bills the sixteen products and a tight budget sees it."""
+    from qphase_sde.planning import SDEMemoryPlanningError
+
+    fat = TrajectoryStatisticsAnalyser(
+        StatisticsConfig(
+            observables=_one_channel_many_products(16),
+            time_blocks=4,
+            time_chunk_samples=128,
+        )
+    )
+    thin = TrajectoryStatisticsAnalyser(
+        StatisticsConfig(
+            observables=_one_channel_many_products(1),
+            time_blocks=4,
+            time_chunk_samples=128,
+        )
+    )
+    fat_plan = _limited_plan(fat, device_mib=16384)
+    thin_plan = _limited_plan(thin, device_mib=16384)
+    assert fat_plan.time_streaming_resolved == "materialized"
+    fat_node = next(n for n in fat_plan.node_plans if n.analyser == "statistics")
+    thin_node = next(n for n in thin_plan.node_plans if n.analyser == "statistics")
+    window = 128
+    batch = int(fat_plan.n_traj_per_point)
+    complex_product = batch * window * 16
+    assert (
+        fat_node.workspace_device_bytes
+        == batch * window * 8 + 16 * complex_product + batch * 8
+    )
+    assert (
+        thin_node.workspace_device_bytes
+        == batch * window * 8 + complex_product + batch * 8
+    )
+    assert (
+        fat_node.workspace_device_bytes - thin_node.workspace_device_bytes
+        == 15 * complex_product
+    )
+    # A tight budget accepts the one-product plan and refuses the sixteen
+    # product one: an estimate that counted only the published channel would
+    # have predicted the same figure for both and accepted both.
+    tight = 11
+    fits = _limited_plan(thin, device_mib=tight)
+    assert fits.budget.device_peak_bytes <= tight * 2**20
+    with pytest.raises(SDEMemoryPlanningError):
+        _limited_plan(fat, device_mib=tight)

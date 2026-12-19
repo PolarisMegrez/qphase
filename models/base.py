@@ -58,9 +58,11 @@ class SDEModelPlugin(ABC):
     def release_kernel_buffers(self) -> None:
         """Ask every model kernel provider to drop its retained device buffers.
 
-        Invoked by the streamed driver at a batch boundary, after the
-        consumer states are released and the stream is ordered, so a buffer
-        cached by one batch is not carried into the next one.
+        Invoked by the streamed driver at a batch boundary, before the consumer
+        states are released so each provider orders its own stream first; a
+        failure of that ordering propagates and the consumer states are still
+        released, so a buffer cached by one batch is never carried into the
+        next one and the batch is never reported as finished.
         """
         for provider in self._kernel_registry.providers():
             release = getattr(provider, "release_device_buffers", None)

@@ -179,6 +179,27 @@ def max_multitime_lag(specs: Mapping[str, Sequence[MultitimeTerm]]) -> int:
     return max(lags) if lags else 0
 
 
+def distinct_product_count(specs: Mapping[str, Sequence[MultitimeTerm]]) -> int:
+    """Return how many distinct delayed products a request evaluates.
+
+    A product is identified by its factor list, exactly as
+    :func:`compile_multitime` deduplicates them, so the count does not depend
+    on the stream the request is resolved against: two channels built from the
+    same factors share one product, and sixteen different factor lists need
+    sixteen.
+    """
+    return len(
+        {
+            tuple(
+                (int(factor.mode), int(factor.lag), bool(factor.conjugate))
+                for factor in term.factors
+            )
+            for terms in specs.values()
+            for term in terms
+        }
+    )
+
+
 def compile_multitime(
     observables: Mapping[str, Sequence[MultitimeTerm]],
     *,

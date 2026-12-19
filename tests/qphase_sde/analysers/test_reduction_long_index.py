@@ -23,7 +23,7 @@ from qphase_sde.analyser.trajectory_statistics import (
     StatisticsConfig,
     TrajectoryStatisticsAnalyser,
 )
-from qphase_sde.contracts.streaming import TimeStreamingInputSchema
+from qphase_sde.contracts.streaming import TimeChunk, TimeStreamingInputSchema
 from qphase_sde.numerics.reduction_cuda import prepare_fused_reduction
 
 from tests.conftest import cuda_available
@@ -272,21 +272,24 @@ def test_a_padded_tile_window_is_refused_by_both_batched_entries():
             time_blocks=2,
         )
     )
+    def schedule_for(node):
+        return TimeConsumerSchedule(
+            node,
+            plan=SimpleNamespace(),
+            backend=CuPyBackend(),
+            point_indices=(0, 1),
+            n_traj_per_point=3,
+            dt=DT,
+            t0=0.0,
+            planned_samples=16,
+            dtype="complex128",
+            trajectory_start=0,
+        )
+
     for analyser, label in ((moment, "moments"), (statistics, "statistics")):
         node = (compiled(analyser, label, 3, 16),)
         with forced_batched_delivery("tile"):
-            schedule = TimeConsumerSchedule(
-                node,
-                plan=SimpleNamespace(),
-                backend=CuPyBackend(),
-                point_indices=(0, 1),
-                n_traj_per_point=3,
-                dt=DT,
-                t0=0.0,
-                planned_samples=16,
-                dtype="complex128",
-                trajectory_start=0,
-            )
+            schedule = schedule_for(node)
         assert schedule._tile_states, label
         samples = cp.zeros((2 * 3, 8, 3), dtype=np.complex128)
         chunk = TimeTileChunk(
@@ -307,6 +310,29 @@ def test_a_padded_tile_window_is_refused_by_both_batched_entries():
             trajectory_start=0,
             step_range=(0, 8),
         )
-        with pytest.raises(ValueError, match="padded tile window"):
+        with pytest.raises(ValueError, match="padded window"):
             schedule.consume_tile(chunk)
         schedule.release()
+        # M10b C2: the per-point entry of the same plugin refuses a padded
+        # window the same way, so the entry the schedule picked cannot decide
+        # whether a padded delivery is folded as data.
+        point_chunk = TimeChunk(
+            samples=samples[:3],
+            modes=(0, 1, 2),
+            sample_start=0,
+            sample_stop=8,
+            t0=0.0,
+            dt=DT,
+            valid_length=5,
+            end=TimeChunkEnd(
+                final=False, steps_completed=8, total_steps=16, valid_samples=16
+            ),
+            sequence=0,
+            point_index=0,
+            trajectory_start=0,
+            step_range=(0, 8),
+        )
+        point_schedule = schedule_for(node)
+        with pytest.raises(ValueError, match="padded window"):
+            point_schedule.consume(point_chunk)
+        point_schedule.release()

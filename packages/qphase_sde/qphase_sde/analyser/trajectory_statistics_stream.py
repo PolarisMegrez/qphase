@@ -42,6 +42,7 @@ from ..contracts.streaming import (
     TimeConsumerContext,
     TimeConsumerSchema,
     TimeTileChunk,
+    require_unpadded_window,
 )
 from ..numerics.multitime import (
     CompiledMultitime,
@@ -459,16 +460,12 @@ class TrajectoryStatisticsTimeConsumer:
                 "trajectory-statistics batched delivery needs a TimeTileChunk, "
                 f"got {type(chunk).__name__}"
             )
-        if int(chunk.valid_length) != int(chunk.n_new):
-            # The batched entry reduces every delivered sample of the tile; a
-            # padded window (valid_length < n_new) is a different stream and is
-            # refused instead of folded as if it were valid data.
-            raise ValueError(
-                f"trajectory-statistics batched delivery carries "
-                f"{int(chunk.n_new)} sample(s) but declares "
-                f"{int(chunk.valid_length)} valid; a padded tile window is not "
-                "supported by the batched entry"
-            )
+        # The batched entry reduces every delivered sample of the tile; a
+        # padded window (valid_length < n_new) is a different stream and is
+        # refused instead of folded as if it were valid data.
+        require_unpadded_window(
+            chunk, label="trajectory-statistics", entry="batched delivery"
+        )
         if int(chunk.n_points) != state.n_points:
             raise ValueError(
                 f"trajectory-statistics tile holds {state.n_points} point "
@@ -603,6 +600,11 @@ class TrajectoryStatisticsTimeConsumer:
     ) -> None:
         """Fold one ordered chunk into the sufficient statistics."""
         del context
+        # The per-point entry reduces every delivered sample exactly as the
+        # batched one does, so it refuses a padded window the same way.
+        require_unpadded_window(
+            chunk, label="trajectory-statistics", entry="point delivery"
+        )
         if chunk.n_new <= 0:
             return
         config = cast(Any, self.analyser.config)

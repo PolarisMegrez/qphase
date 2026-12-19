@@ -695,22 +695,42 @@ class TimeConsumerSchedule:
     def require_stream_dtype(self, dtype: Any) -> None:
         """Refuse a stream whose sample dtype the prepared kernels cannot read.
 
-        Called before the first sample of a run is delivered. Every prepared
-        state whose reduction is a generated kernel declares the sample dtype
-        that kernel reads; a record of another dtype — a real initial condition
-        on a complex backend is the concrete case — cannot be handed to it, so
-        the run is refused here with the node and both dtypes named, and no
-        sample is ever consumed. States on the generic streaming fold are not
-        affected: they reduce whatever dtype they are given, exactly as before.
+        Called before the first sample of a run is delivered. Only a node that
+        consumes the raw record is ever handed the integration state itself, so
+        only such a root is checked against the integrator dtype here: its
+        prepared kernel declares the sample dtype it reads, and a record of
+        another dtype — a real initial condition on a complex backend is the
+        concrete case — cannot be handed to it, so the run is refused with the
+        node and both dtypes named and no sample is ever consumed.
+
+        A successor does not read the integrator state: it reads the array its
+        predecessor produced, and a transform that publishes real channels
+        feeding a real channel reduction is a legal chain. Those nodes are
+        checked against their own resolved input dtype here and against the
+        array actually delivered before every launch (``FusedReduction``), so
+        a chain is refused where the array is, not where the record was made.
+        States on the generic streaming fold are not affected: they reduce
+        whatever dtype they are given, exactly as before.
         """
         actual = np.dtype(dtype)
+        roots = {
+            compiled.node_id
+            for compiled in self.consumers
+            if compiled.predecessor is None
+        }
         for node_id, state in self._tile_states.items():
-            self._require_state_dtype(node_id, state, actual)
+            if node_id in roots:
+                self._require_state_dtype(node_id, state, actual)
+            else:
+                self._require_resolved_dtype(node_id, state)
         for (node_id, _point), state in self._states.items():
-            self._require_state_dtype(node_id, state, actual)
+            if node_id in roots:
+                self._require_state_dtype(node_id, state, actual)
+            else:
+                self._require_resolved_dtype(node_id, state)
 
     def _require_state_dtype(self, node_id: str, state: Any, actual: Any) -> None:
-        """Check one prepared state's fused reduction against the stream."""
+        """Check one record-reading root's fused reduction against the stream."""
         fused = getattr(state, "fused", None)
         if fused is None:
             return
@@ -719,15 +739,44 @@ class TimeConsumerSchedule:
         )
         if required == actual:
             return
-        compiled = self._by_id.get(node_id)
-        label = "" if compiled is None else f" of analyser {compiled.label!r}"
         raise TypeError(
             f"the time-streamed run delivers {actual} samples but the "
-            f"{getattr(fused, 'kind', 'fused')} reduction{label} reads "
+            f"{self._reduction_name(node_id, fused)} reads "
             f"{required} samples; the plan was sized for the declared "
             f"{self.dtype} stream, so the run is refused before the first "
             "sample instead of reinterpreting the record"
         )
+
+    def _require_resolved_dtype(self, node_id: str, state: Any) -> None:
+        """Check one successor's kernel against its own resolved input dtype.
+
+        The dtype such a node reads is decided by the plan (the record dtype
+        for a record-reading node, the predecessor's output dtype otherwise)
+        and reaches the consumer through the input schema it is prepared with.
+        The prepared kernel must declare exactly that dtype; the array it is
+        launched on is checked against it at every call.
+        """
+        fused = getattr(state, "fused", None)
+        if fused is None:
+            return
+        compiled = self._by_id.get(node_id)
+        if compiled is None:
+            return
+        resolved = np.dtype(compiled.input_dtype or self.dtype)
+        required = np.dtype(getattr(fused, "sample_dtype", np.complex128))
+        if required == resolved:
+            return
+        raise TypeError(
+            f"the {self._reduction_name(node_id, fused)} was prepared for "
+            f"{resolved} samples, the dtype the plan resolved for this node, "
+            f"but its kernel reads {required} samples"
+        )
+
+    def _reduction_name(self, node_id: str, fused: Any) -> str:
+        """Name one prepared reduction the way a refusal message needs it."""
+        compiled = self._by_id.get(node_id)
+        label = "" if compiled is None else f" of analyser {compiled.label!r}"
+        return f"{getattr(fused, 'kind', 'fused')} reduction{label}"
 
     def _prepare_tile_state(
         self, compiled: CompiledTimeConsumer, dtype: str
@@ -2736,13 +2785,20 @@ def run_streamed_job(
                     # A model kernel may cache output/noise buffers across
                     # calls; drop them at the batch boundary before the next
                     # batch allocates its own, so no block of this batch is
-                    # carried into the next one.
-                    release_kernel_buffers = getattr(
-                        model, "release_kernel_buffers", None
-                    )
-                    if callable(release_kernel_buffers):
-                        release_kernel_buffers()
-                    state_schedule.release()
+                    # carried into the next one. Releasing them waits for the
+                    # stream that produced them and therefore can fail; the
+                    # consumer states are released either way, and the failure
+                    # reaches the caller instead of being reported as a
+                    # finished batch (an error raised while another exception
+                    # is in flight keeps that exception as its ``__context__``).
+                    try:
+                        release_kernel_buffers = getattr(
+                            model, "release_kernel_buffers", None
+                        )
+                        if callable(release_kernel_buffers):
+                            release_kernel_buffers()
+                    finally:
+                        state_schedule.release()
             for name in observers:
                 payload = run.observer_payloads.get(name)
                 if payload is None:

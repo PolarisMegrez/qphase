@@ -78,6 +78,7 @@ __all__ = [
     "TileHistory",
     "observer_streaming_declarations",
     "owned_copy",
+    "require_unpadded_window",
     "time_consumer_support",
 ]
 
@@ -1043,6 +1044,25 @@ def _check_consistency(label: str, declaration: Any, implementation: Any) -> Non
             f"time consumer of analyser {label!r} disagrees with its "
             "TimeStreamingDeclaration: " + "; ".join(deltas)
         )
+
+
+def require_unpadded_window(chunk: Any, *, label: str, entry: str) -> None:
+    """Refuse a padded delivery at an entry that folds every delivered sample.
+
+    ``valid_length < n_new`` comes from the sampled-product model, where a
+    window may carry trailing padding; a reduction that reduces every sample it
+    is handed would fold that padding as data. Both the per-point entry and the
+    batched tile entry of such a consumer call this guard, so a padded window is
+    refused the same way whichever entry the schedule picked.
+    """
+    n_new = int(chunk.n_new)
+    valid = int(chunk.valid_length)
+    if valid == n_new:
+        return
+    raise ValueError(
+        f"{label} {entry} carries {n_new} sample(s) but declares {valid} valid; "
+        f"a padded window is not supported by the {entry} entry"
+    )
 
 
 def owned_copy(samples: Any, backend: Any = None) -> Any:

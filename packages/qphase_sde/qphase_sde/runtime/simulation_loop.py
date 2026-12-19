@@ -1354,6 +1354,14 @@ def run_sde_streamed(
             final=final,
         )
         valid_samples = max(valid_samples, int(analysis_stop))
+        # The block is borrowed from the fused kernel's save buffer and every
+        # consumer may read it only until this delivery returns, so the call
+        # boundary is where the loop stops referring to it. Dropping the two
+        # names here frees the block before the next ``advance`` allocates one
+        # of another shape: a warm-up remainder, a tail block or a chunk-size
+        # change would otherwise hold two full sample blocks at once, because
+        # the allocator keeps a block alive as long as the loop's names do.
+        del samples, rows
         if (
             snapshot_sink is not None
             and not final

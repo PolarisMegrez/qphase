@@ -340,6 +340,64 @@ def _schedule(compiled, *, points, n_traj, planned):
     )
 
 
+def _gate_schedule(*, predecessor, input_dtype, sample_dtype, kind="channels"):
+    """Build a schedule stripped to the two maps the dtype gate reads.
+
+    The gate itself is what is under test here: a node that consumes the raw
+    record is compared with the integrator dtype, a successor with the dtype
+    the plan resolved for it.
+    """
+    from qphase_sde.runtime.streaming import TimeConsumerSchedule
+
+    fused = (
+        None
+        if sample_dtype is None
+        else SimpleNamespace(kind=kind, sample_dtype=np.dtype(sample_dtype))
+    )
+    compiled = SimpleNamespace(
+        node_id="analyser.stats",
+        label="stats",
+        predecessor=predecessor,
+        input_dtype=input_dtype,
+    )
+    schedule = object.__new__(TimeConsumerSchedule)
+    schedule.consumers = (compiled,)
+    schedule._by_id = {"analyser.stats": compiled}
+    schedule._tile_states = {}
+    schedule._states = {("analyser.stats", 0): SimpleNamespace(fused=fused)}
+    schedule.dtype = "complex128"
+    return schedule
+
+
+def test_the_run_gate_checks_a_successor_against_its_own_resolved_dtype():
+    """Only a record reader is compared with the integrator dtype (M10b B1)."""
+    # A record reader is refused when its kernel reads another dtype.
+    root = _gate_schedule(
+        predecessor=None, input_dtype="complex128", sample_dtype="complex128"
+    )
+    root.require_stream_dtype(np.dtype(np.complex128))
+    with pytest.raises(TypeError, match="float64"):
+        root.require_stream_dtype(np.dtype(np.float64))
+    # A transform publishing real channels feeds a real kernel: the successor
+    # reads the delivered array, never the complex record, so the complex
+    # stream is admitted.
+    successor = _gate_schedule(
+        predecessor="analyser.lagged", input_dtype="float64", sample_dtype="float64"
+    )
+    successor.require_stream_dtype(np.dtype(np.complex128))
+    # ... and a kernel that does not match its own resolved schema is refused.
+    mismatched = _gate_schedule(
+        predecessor="analyser.lagged", input_dtype="float64", sample_dtype="complex128"
+    )
+    with pytest.raises(TypeError, match="float64"):
+        mismatched.require_stream_dtype(np.dtype(np.complex128))
+    # The generic streaming fold reads whatever it is given.
+    generic = _gate_schedule(
+        predecessor=None, input_dtype="complex128", sample_dtype=None
+    )
+    generic.require_stream_dtype(np.dtype(np.float64))
+
+
 @requires_cuda
 def test_a_real_initial_condition_streamed_run_is_refused_upfront():
     """A real IC on a complex backend never reaches the generated kernels."""
