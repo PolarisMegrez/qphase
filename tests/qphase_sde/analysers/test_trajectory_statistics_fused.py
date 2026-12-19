@@ -21,6 +21,7 @@ from qphase_sde.analyser.trajectory_statistics import (
     TrajectoryStatisticsAnalyser,
     block_boundaries,
 )
+from qphase_sde.contracts.streaming import TimeConsumerSchema
 from qphase_sde.numerics.multitime import compile_multitime, evaluate_multitime
 from qphase_sde.numerics.reduction_cuda import (
     FUSED_IMPLEMENTATION,
@@ -52,7 +53,7 @@ def _record(seed: int = 41, *, n_traj: int = 4, n_samples: int = 257, n_modes: i
 
 
 def _readout(j: int, n_modes: int = 3, *, lag: int = 1, parts=("real", "imag")):
-    """The left product of mode ``j`` and its forward difference."""
+    """Return the left product of mode ``j`` and its forward difference."""
     outputs: dict[str, list[dict]] = {}
     for k in range(n_modes):
         for part in parts:
@@ -94,7 +95,9 @@ def _close(*, left, right, rtol=RTOL, atol=ATOL):
         "ensemble_mean",
         "ensemble_sem",
     ):
-        np.testing.assert_allclose(left[key], right[key], rtol=rtol, atol=atol, err_msg=key)
+        np.testing.assert_allclose(
+            left[key], right[key], rtol=rtol, atol=atol, err_msg=key
+        )
     np.testing.assert_array_equal(
         np.asarray(left["block_count"]), np.asarray(right["block_count"])
     )
@@ -448,7 +451,9 @@ def test_same_ordered_factor_sequence_is_evaluated_once_per_anchor():
         history=2,
     )
     assert state.fused is not None
-    compiled = compile_multitime(analyser.config_of().observables, stream_modes=[0, 1, 2])
+    compiled = compile_multitime(
+        analyser.config_of().observables, stream_modes=[0, 1, 2]
+    )
     values = evaluate_multitime(compiled, data)
     left = values[:, :, 0]
     delta = values[:, :, 1]
@@ -509,7 +514,9 @@ def test_the_imaginary_part_of_a_self_conjugate_product_is_near_zero():
         forced="generic",
     )
     exact = (np.conj(data[:, :, 2]) * data[:, :, 2]).imag[:, :-1].sum(axis=1)
-    np.testing.assert_allclose(fused["per_trajectory_sum"][:, 0], exact, atol=1e-12, rtol=0.0)
+    np.testing.assert_allclose(
+        fused["per_trajectory_sum"][:, 0], exact, atol=1e-12, rtol=0.0
+    )
     difference = np.abs(
         fused["per_trajectory_sum"][:, 0] - generic["per_trajectory_sum"][:, 0]
     )
@@ -573,7 +580,9 @@ def test_strong_cancellation_in_a_difference_channel():
         history=2,
         forced="generic",
     )
-    compiled = compile_multitime(analyser.config_of().observables, stream_modes=[0, 1, 2])
+    compiled = compile_multitime(
+        analyser.config_of().observables, stream_modes=[0, 1, 2]
+    )
     exact = evaluate_multitime(compiled, data).sum(axis=1)
     magnitude = float(np.max(np.abs(exact)))
     assert magnitude < 1e-6  # the reading really cancels
@@ -660,7 +669,9 @@ def test_a_lag_longer_than_a_chunk_still_reduces_every_anchor():
     )
     assert state.fused is not None
     assert sum(launches.values()) > 0
-    compiled = compile_multitime(analyser.config_of().observables, stream_modes=[0, 1, 2])
+    compiled = compile_multitime(
+        analyser.config_of().observables, stream_modes=[0, 1, 2]
+    )
     reference = evaluate_multitime(compiled, data).sum(axis=1)
     assert int(payload["n_samples"]) == 70
     np.testing.assert_allclose(
@@ -694,7 +705,9 @@ def test_an_unsupported_projection_falls_back_and_keeps_the_reading(part):
     assert state.fused is None
     assert state.fallback_reason == f"projection_not_generated:{part}"
     assert launches == {}
-    compiled = compile_multitime(analyser.config_of().observables, stream_modes=[0, 1, 2])
+    compiled = compile_multitime(
+        analyser.config_of().observables, stream_modes=[0, 1, 2]
+    )
     reference = evaluate_multitime(compiled, data).sum(axis=1)
     np.testing.assert_allclose(
         payload["per_trajectory_sum"], reference, rtol=RTOL, atol=ATOL
@@ -735,7 +748,9 @@ def test_covariance_keeps_the_pairwise_merge_on_the_generic_fold():
     assert generic_state.fused is None
     _close(left=payload, right=generic)
     # the centred scatter of the whole record, one channel pair
-    compiled = compile_multitime(analyser.config_of().observables, stream_modes=[0, 1, 2])
+    compiled = compile_multitime(
+        analyser.config_of().observables, stream_modes=[0, 1, 2]
+    )
     values = evaluate_multitime(compiled, data)
     anchors = values.shape[1]
     centered = values - values.mean(axis=1, keepdims=True)
@@ -793,7 +808,9 @@ def test_many_channels_are_reduced_in_groups():
     )
     # one chunk, one segment, two channel groups
     assert sum(launches.values()) == 2
-    compiled = compile_multitime(analyser.config_of().observables, stream_modes=[0, 1, 2])
+    compiled = compile_multitime(
+        analyser.config_of().observables, stream_modes=[0, 1, 2]
+    )
     reference = evaluate_multitime(compiled, data).sum(axis=1)
     np.testing.assert_allclose(
         payload["per_trajectory_sum"], reference, rtol=RTOL, atol=ATOL
@@ -856,7 +873,7 @@ def test_a_channel_name_the_stream_does_not_carry_falls_back_and_refuses():
     # the planner reports; the consumer refuses the stream outright instead of
     # publishing a column of a channel it never read
     spec = analyser.reduction_spec(
-        __import__("qphase_sde.contracts.streaming", fromlist=["TimeConsumerSchema"]).TimeConsumerSchema(
+        TimeConsumerSchema(
             label="t",
             modes=(0, 1, 2),
             dtype="complex128",
@@ -920,7 +937,9 @@ def test_a_differently_named_plugin_takes_the_generated_path():
     assert state.fused is not None
     assert state.reduction.execution.implementation == FUSED_IMPLEMENTATION
     assert sum(launches.values()) > 0
-    compiled = compile_multitime(analyser.config_of().observables, stream_modes=[0, 1, 2])
+    compiled = compile_multitime(
+        analyser.config_of().observables, stream_modes=[0, 1, 2]
+    )
     reference = evaluate_multitime(compiled, data).sum(axis=1)
     np.testing.assert_allclose(
         payload["per_trajectory_sum"], reference, rtol=RTOL, atol=ATOL

@@ -76,8 +76,12 @@ def _identical(*, left, right):
     """Statistics, counts, labels and grids must agree exactly."""
     for key in ("modes", "n_traj", "n_samples", "t0", "dt"):
         assert np.array_equal(left[key], right[key]), key
-    assert np.array_equal(left["time_blocks"]["start_index"], right["time_blocks"]["start_index"])
-    assert np.array_equal(left["time_blocks"]["stop_index"], right["time_blocks"]["stop_index"])
+    assert np.array_equal(
+        left["time_blocks"]["start_index"], right["time_blocks"]["start_index"]
+    )
+    assert np.array_equal(
+        left["time_blocks"]["stop_index"], right["time_blocks"]["stop_index"]
+    )
 
 
 def _close(*, left, right, rtol=RTOL, atol=ATOL):
@@ -90,7 +94,9 @@ def _close(*, left, right, rtol=RTOL, atol=ATOL):
         "per_trajectory_occupation",
         "per_trajectory_occupation_product",
     ):
-        np.testing.assert_allclose(left[key], right[key], rtol=rtol, atol=atol, err_msg=key)
+        np.testing.assert_allclose(
+            left[key], right[key], rtol=rtol, atol=atol, err_msg=key
+        )
     for key in ("occupation", "occupation_product"):
         np.testing.assert_allclose(
             left["time_blocks"][key],
@@ -111,7 +117,12 @@ def test_fused_matches_a_hand_calculation_of_a_small_record():
     """Two trajectories, four samples, two modes, one block — worked by hand."""
     z = np.array(
         [
-            [[1 + 0j, 0 + 1j], [0 + 2j, -1 + 0j], [2 + 2j, 1 - 1j], [0.5 + 0j, 0 - 0.5j]],
+            [
+                [1 + 0j, 0 + 1j],
+                [0 + 2j, -1 + 0j],
+                [2 + 2j, 1 - 1j],
+                [0.5 + 0j, 0 - 0.5j],
+            ],
             [[0 + 0j, 3 + 0j], [1 + 0j, 0 + 0j], [0 + 1j, 2 + 0j], [1 + 1j, 1 + 1j]],
         ],
         dtype=np.complex128,
@@ -151,7 +162,10 @@ def test_fused_matches_a_hand_calculation_of_a_small_record():
     assert state.fallback_reason == ""
     assert sum(launches.values()) > 0
     np.testing.assert_allclose(
-        payload["per_trajectory_occupation"], np.stack([sums0, sums1]) / 4.0, rtol=RTOL, atol=ATOL
+        payload["per_trajectory_occupation"],
+        np.stack([sums0, sums1]) / 4.0,
+        rtol=RTOL,
+        atol=ATOL,
     )
     np.testing.assert_allclose(
         payload["per_trajectory_occupation_product"],
@@ -162,7 +176,9 @@ def test_fused_matches_a_hand_calculation_of_a_small_record():
     occupation = (sums0 + sums1) / 2 / 4.0
     product = ((pairs0 + pairs1) / 2 / 4.0)
     np.testing.assert_allclose(payload["occupation"], occupation, rtol=RTOL, atol=ATOL)
-    np.testing.assert_allclose(payload["occupation_product"], product, rtol=RTOL, atol=ATOL)
+    np.testing.assert_allclose(
+        payload["occupation_product"], product, rtol=RTOL, atol=ATOL
+    )
     np.testing.assert_allclose(
         payload["fourth_moment"], np.diag(product), rtol=RTOL, atol=ATOL
     )
@@ -429,14 +445,13 @@ def test_a_checkpointed_state_continues_under_the_other_implementation():
     # and stream the second half with the generic fold on the NumPy backend.
     consumer = analyser.time_consumer()
     backend = CuPyBackend()
+    import cupy as cp
     from qphase_sde.contracts.streaming import (
         TimeChunk,
         TimeChunkEnd,
         TimeConsumerContext,
         TimeConsumerSchema,
     )
-
-    import cupy as cp
 
     schema = TimeConsumerSchema(
         label="moment_statistics",
@@ -523,7 +538,11 @@ def test_forcing_the_generic_path_keeps_the_reading_and_drops_the_launches():
         analyser, data_cp, backend=CuPyBackend(), chunking=chunks(96, [32])
     )
     generic, generic_state, generic_launches = _run(
-        analyser, data_cp, backend=CuPyBackend(), chunking=chunks(96, [32]), forced="generic"
+        analyser,
+        data_cp,
+        backend=CuPyBackend(),
+        chunking=chunks(96, [32]),
+        forced="generic",
     )
     assert fused_state.reduction.execution.implementation == FUSED_IMPLEMENTATION
     # One launch per (delivered chunk, statistical segment) it overlaps: three

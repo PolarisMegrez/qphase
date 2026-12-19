@@ -200,7 +200,9 @@ def test_the_centers_and_reference_matrices_reach_the_product():
     references = np.asarray(result["reference_matrices"])
     np.testing.assert_allclose(references[2], [[0, 0, 0], [0, 0, 0], [0, 0, 0.5]])
     matrices = np.asarray(result["matrices"])
-    np.testing.assert_allclose(matrices[1], np.asarray(OBSERVABLES["phase_pair"]["matrix"]))
+    np.testing.assert_allclose(
+        matrices[1], np.asarray(OBSERVABLES["phase_pair"]["matrix"])
+    )
 
 
 def test_a_large_direct_current_stays_numerically_stable():
@@ -345,7 +347,9 @@ def test_a_non_stationary_record_keeps_every_segment_distinct():
         time_blocks=4,
         min_block_samples=8,
     )
-    result, _ = stream_record(analyser, data, chunking=chunks(n_time, [11, 3]), modes=(0,))
+    result, _ = stream_record(
+        analyser, data, chunking=chunks(n_time, [11, 3]), modes=(0,)
+    )
     blocks = np.asarray(result["time_blocks"]["raw_moments"])
     reference = _reference(
         data,
@@ -354,7 +358,9 @@ def test_a_non_stationary_record_keeps_every_segment_distinct():
         time_blocks=4,
         min_block_samples=8,
     )
-    np.testing.assert_allclose(blocks, reference["block_raw_moments"], rtol=RTOL, atol=ATOL)
+    np.testing.assert_allclose(
+        blocks, reference["block_raw_moments"], rtol=RTOL, atol=ATOL
+    )
     means = blocks[:, 0, 0]
     assert means[-1] > 4.0 * means[0]
     assert not np.allclose(means[0], float(np.asarray(result["raw_moments"])[0, 0]))
@@ -486,5 +492,8 @@ def test_checkpoint_roundtrip_continues_exactly_where_the_stream_stopped():
     one_stream, _ = stream_record(analyser, data, chunking=chunks(36, [36]))
     for name in ("raw_moments", "cumulants", "central_moments", "cumulant_sem"):
         np.testing.assert_allclose(
-            np.asarray(rebuilt[name]), np.asarray(one_stream[name]), rtol=1e-13, atol=1e-14
+            np.asarray(rebuilt[name]),
+            np.asarray(one_stream[name]),
+            rtol=1e-13,
+            atol=1e-14,
         )

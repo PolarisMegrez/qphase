@@ -27,6 +27,12 @@ class KerrFull3ModeModel(Kerr3ModeModel):
     name: ClassVar[str] = "kerr_full_3mode"
     description: ClassVar[str] = "Fully connected three-mode Kerr oscillator"
     config_schema: ClassVar[type[KerrFull3ModeConfig]] = KerrFull3ModeConfig
+    #: Numerical implementation of the fused Cayley-Maruyama entry.  Bump it
+    #: whenever the external kernel behaviour of this model changes: the
+    #: checkpoint identity of the model is the sha256 of this file, so a new
+    #: value (and the edit that carries it) invalidates old snapshots instead
+    #: of letting them resume into another numerical path.
+    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v1"
 
     def kernel_plugins(self) -> Iterable[ModelKernelPlugin]:
         return (

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
 from qphase.backend.numpy_backend import NumpyBackend
 from qphase_sde.contracts.streaming import (
     ChunkHistory,

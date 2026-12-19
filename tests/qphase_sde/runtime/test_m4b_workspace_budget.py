@@ -13,12 +13,10 @@ from types import SimpleNamespace
 
 import pytest
 from qphase.data import (
-    DataKind,
     ExternalInputBinding,
     GraphEdge,
     ProductGraph,
     ProductNode,
-    ProductRequirement,
 )
 from qphase_sde.analyser.coherence_carrier import CoherenceCarrierAnalyser
 from qphase_sde.analyser.coherence_matrix import CoherenceMatrixAnalyser
@@ -147,7 +145,9 @@ def _bounded_analysers():
             min_block_samples=32,
             max_order=4,
             observables={
-                "energy": {"matrix": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}
+                "energy": {
+                    "matrix": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+                }
             },
         ),
         "carrier": CoherenceCarrierAnalyser(
@@ -260,7 +260,9 @@ def test_the_transform_is_billed_by_its_delivery_capacity():
 
 def test_the_streamed_plan_records_one_shared_analysis_grid():
     analysers = _bounded_analysers()
-    plan = _plan(analysers, _single_node_graph(analysers["coherence"], "coherence"), steps=STEPS)
+    plan = _plan(
+        analysers, _single_node_graph(analysers["coherence"], "coherence"), steps=STEPS
+    )
     assert plan.time_streaming_requested == "required"
     assert plan.time_streaming_resolved == "time_streamed"
     assert plan.time_plan is not None

@@ -39,7 +39,7 @@ def _rotation(
     noise: float = 0.05,
     seed: int = 4,
 ) -> np.ndarray:
-    """A coherently rotating field, optionally with uncorrelated noise."""
+    """Build a coherently rotating field, optionally with uncorrelated noise."""
     rng = np.random.default_rng(seed)
     time = np.arange(n_time) * dt
     fluctuation = rng.normal(size=(n_traj, n_time, 2)) + 1j * rng.normal(

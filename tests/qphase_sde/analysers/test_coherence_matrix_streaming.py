@@ -157,7 +157,9 @@ def test_the_conjugation_direction_carries_the_physical_phase():
     matrix = np.asarray(result["matrix"])
     expected = 1.3 * 0.8 * np.exp(1j * (phi0 - phi1))
     np.testing.assert_allclose(matrix[0, 1], expected, rtol=1e-12, atol=1e-14)
-    np.testing.assert_allclose(matrix[1, 0], expected.conjugate(), rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(
+        matrix[1, 0], expected.conjugate(), rtol=1e-12, atol=1e-14
+    )
     # The record is complex: the imaginary part is substantial and the
     # transposed accumulator would flip its sign.
     assert abs(matrix[0, 1].imag) > 0.4
@@ -262,7 +264,12 @@ def test_a_complex64_record_still_publishes_complex128_products():
     result, state = stream_record(analyser, data, chunking=chunks(32, [7]))
     assert state.matrix_sum.dtype == np.complex128
     assert state.amplitude_sum.dtype == np.complex128
-    for name in ("matrix", "mean_amplitude", "per_trajectory_matrix", "connected_matrix"):
+    for name in (
+        "matrix",
+        "mean_amplitude",
+        "per_trajectory_matrix",
+        "connected_matrix",
+    ):
         assert np.asarray(result[name]).dtype == np.complex128, name
     for name in ("eigenvalues", "purity", "trace", "matrix_sem"):
         assert np.asarray(result[name]).dtype == np.float64, name
@@ -287,7 +294,9 @@ def test_the_segment_counts_must_match_the_planned_segments():
 
 def test_checkpoint_roundtrip_continues_exactly_where_the_stream_stopped():
     data = _record(n_traj=4, n_time=36, n_modes=3, seed=12)
-    analyser = CoherenceMatrixAnalyser(modes=[0, 1, 2], time_blocks=3, min_block_samples=4)
+    analyser = CoherenceMatrixAnalyser(
+        modes=[0, 1, 2], time_blocks=3, min_block_samples=4
+    )
     consumer = analyser.time_consumer()
     from qphase.backend.numpy_backend import NumpyBackend
     from qphase_sde.contracts.streaming import (
@@ -345,5 +354,8 @@ def test_checkpoint_roundtrip_continues_exactly_where_the_stream_stopped():
     rebuilt = product_payload(resumed["coherence_matrix"])
     for name in ("matrix", "mean_amplitude", "purity", "purity_sem", "matrix_sem"):
         np.testing.assert_allclose(
-            np.asarray(rebuilt[name]), np.asarray(one_stream[name]), rtol=1e-13, atol=1e-14
+            np.asarray(rebuilt[name]),
+            np.asarray(one_stream[name]),
+            rtol=1e-13,
+            atol=1e-14,
         )

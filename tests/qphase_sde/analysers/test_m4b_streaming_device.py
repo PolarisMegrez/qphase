@@ -48,7 +48,9 @@ def _record(seed: int = 17) -> np.ndarray:
 def _cases():
     return {
         "coherence_matrix": (
-            CoherenceMatrixAnalyser(modes=[0, 1, 2], time_blocks=3, min_block_samples=4),
+            CoherenceMatrixAnalyser(
+                modes=[0, 1, 2], time_blocks=3, min_block_samples=4
+            ),
             "qphase_sde.analyser.coherence_matrix_stream",
             0,
             False,

@@ -621,3 +621,56 @@ completion boundary before returning whenever the surrounding buffer protocol
 cannot carry a CUDA event. Test both isolated launches and `step -> chunk`
 call order; passing only a single kernel comparison does not detect reuse
 races.
+
+### Numerical implementation versions
+
+A workspace model has no distribution version to bump. The identity a
+checkpoint records for it is the SHA-256 of the module that defines the model
+class (`qphase_sde.runtime.resume.source_fingerprint`), so a numerical change
+in a **kernel module the model imports** is invisible to the resume check while
+the model file is untouched. Declare the version of the fused numerical path in
+the model class, inside that fingerprinted file:
+
+```python
+class KerrFull3ModeModel(Kerr3ModeModel):
+    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v1"
+```
+
+Rules that go with it:
+
+* Bump the string whenever the external kernel behaviour of that model changes
+  (a new solver, another operation order that moves the rounding, a changed
+  noise convention). Editing the file is what invalidates the old snapshots;
+  the string documents what changed.
+* Declare it in the model module, never in the kernel module and never as a
+  user-settable config field.
+* Changing the string (or any other line of that file) conservatively
+  invalidates the checkpoints of the model's *other* integration paths too.
+  That cost is accepted: the alternative is a resume that silently computes
+  with a different numerical path.
+* Resume stays strictly version-matched. There is no compatibility list,
+  migration or force option, and an old snapshot stays readable: it is refused
+  before any integration or product is produced, without being rewritten.
+
+### Private replacement points
+
+An algebra change inside one provider is a private matter of that provider.
+`models/kernels/cayley_maruyama/_schur3.py` is one such private helper: the
+three-mode complex Schur-complement reduction shared by `kerr_full_3mode` and
+`collective_loss_kerr_3mode`. A qpsgen-backed provider replaces only the
+generated advance body through `QPSGenCayleyCuPyKernel._schur_hook`; every
+other model keeps the generated physics and its pivoted elimination unchanged.
+
+Such a path never trades correctness for speed:
+
+* the reduction is taken only while the amplification of one rounding unit
+  stays below `eps**(1/4)` (the block determinant at preparation, the Schur
+  complement at every step);
+* outside that range the *same* equation is solved from the *same* state and
+  noise with partial pivoting — never by clipping a denominator, redrawing
+  noise or lowering the precision;
+* a system that is singular after pivoting still divides by zero and yields the
+  non-finite state the runtime refuses through `max_state_norm` before any
+  product exists;
+* the guards, their thresholds and the fallback are covered by directed tests
+  with a conditioning-aware tolerance, stated before the results are measured.

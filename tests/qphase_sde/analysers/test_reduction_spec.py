@@ -61,7 +61,7 @@ def _moment(modes=None, **kwargs):
 
 
 def _channels(j: int, n_modes: int = 3, parts=("real", "imag"), lag: int = 1):
-    """A readout shaped like a paper one but written here, not imported."""
+    """Build a readout shaped like a paper one but written here, not imported."""
     outputs: dict[str, list[dict]] = {}
     for k in range(n_modes):
         for part in parts:
@@ -194,7 +194,9 @@ def test_moment_description_falls_back_for_a_float32_record():
 
 def test_trajectory_description_of_the_paper_readout():
     observables = _channels(2, 3)
-    analyser = _statistics(observables=observables, time_blocks=4, time_chunk_samples=4096)
+    analyser = _statistics(
+        observables=observables, time_blocks=4, time_chunk_samples=4096
+    )
     spec = analyser.reduction_spec(_plan_schema(samples=8193))
     assert spec.fused
     assert spec.execution.implementation == FUSED_IMPLEMENTATION
@@ -257,7 +259,9 @@ def test_trajectory_description_declares_the_covariance_fallback():
 
 def test_trajectory_channels_path_description():
     analyser = _statistics(channels=["a", "c"], time_blocks=2)
-    schema = _plan_schema(modes=(4, 5, 6), dtype="float64", samples=65, channels=("a", "b", "c"))
+    schema = _plan_schema(
+        modes=(4, 5, 6), dtype="float64", samples=65, channels=("a", "b", "c")
+    )
     spec = analyser.reduction_spec(schema)
     assert spec.fused
     assert spec.observable.kind == "none"
@@ -273,7 +277,9 @@ def test_trajectory_channels_path_description():
 
 def test_trajectory_channels_description_falls_back_for_an_unresolvable_selection():
     analyser = _statistics(channels=["x", "y"], time_blocks=1)
-    spec = analyser.reduction_spec(_plan_schema(modes=(0, 1, 2), dtype="float64", samples=33))
+    spec = analyser.reduction_spec(
+        _plan_schema(modes=(0, 1, 2), dtype="float64", samples=33)
+    )
     assert spec.execution.implementation == GENERIC_IMPLEMENTATION
     assert spec.execution.fallback_reason.startswith("channel_names_unresolved")
 
@@ -301,7 +307,11 @@ def test_code_keys_are_stable_identical_and_structure_sensitive():
     key = base.reduction_spec(schema).execution.code_key
     scaled = dict(_channels(2, 3))
     scaled["left_0_real"] = [
-        dict(factors=[dict(mode=2, conjugate=True), dict(mode=0)], scale=2.0, part="real")
+        dict(
+            factors=[dict(mode=2, conjugate=True), dict(mode=0)],
+            scale=2.0,
+            part="real",
+        )
     ]
     assert (
         _statistics(observables=scaled, time_blocks=1)

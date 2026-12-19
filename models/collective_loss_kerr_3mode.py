@@ -39,6 +39,12 @@ class CollectiveLossKerr3ModeModel(QPSGenBackedSDEModel):
     )
     mode_count: ClassVar[int] = 3
     steady_state_capacity: ClassVar[int] = 16
+    #: Numerical implementation of the fused Cayley-Maruyama entry.  Bump it
+    #: whenever the external kernel behaviour of this model changes: the
+    #: checkpoint identity of the model is the sha256 of this file, so a new
+    #: value (and the edit that carries it) invalidates old snapshots instead
+    #: of letting them resume into another numerical path.
+    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v1"
 
     def kernel_plugins(self) -> Iterable[ModelKernelPlugin]:
         return (CollectiveLossKerr3ModeCayleyCuPyKernel(self),)

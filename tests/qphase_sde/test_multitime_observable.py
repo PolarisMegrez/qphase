@@ -66,7 +66,7 @@ OBS: dict[str, list[dict]] = {
 
 
 def values() -> np.ndarray:
-    """The fixed complex record of the migrated readout tests."""
+    """Return the fixed complex record of the migrated readout tests."""
     rng = np.random.default_rng(126)
     return rng.normal(size=(7, 21, 2)) + 1j * rng.normal(size=(7, 21, 2))
 
@@ -918,7 +918,7 @@ def test_gpu_multitime_fused_and_graph():
 
 
 def _random_record(*, n_traj: int, n_time: int, n_modes: int) -> np.ndarray:
-    """A reproducible complex record with non-zero imaginary parts."""
+    """Draw a reproducible complex record with non-zero imaginary parts."""
     rng = np.random.default_rng(20250601 + n_time * 31 + n_modes)
     return rng.normal(size=(n_traj, n_time, n_modes)) + 1j * rng.normal(
         size=(n_traj, n_time, n_modes)

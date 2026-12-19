@@ -547,3 +547,43 @@ RawKernel wrapper 必须明确输出所有权和 stream 完成语义。尤其不
 使用活动 CuPy stream；当外围 buffer 协议无法携带 CUDA event 时，在返回前建立完成边界。
 测试必须同时覆盖独立 launch 和 `step -> chunk` 调用顺序；单次 kernel 数值对照无法发现
 复用竞态。
+
+### 数值实现版本
+
+工作区插件没有可升级的发行版本。检查点记录的身份是定义模型类的模块的 SHA-256
+（`qphase_sde.runtime.resume.source_fingerprint`），因此若数值改动只落在模型 import 的
+**核函数模块**里而模型文件未变，恢复检查无法察觉。请在模型类内、也就是被指纹覆盖的文件
+中声明融合数值路径的版本：
+
+```python
+class KerrFull3ModeModel(Kerr3ModeModel):
+    numerical_implementation_version: ClassVar[str] = "cayley-schur3-v1"
+```
+
+配套规则：
+
+* 凡改变该模型的外部核函数数值行为（新求解器、改变舍入的运算顺序、噪声约定变化），
+  必须同步更新该字符串。真正使旧快照失效的是文件被修改，字符串说明改了什么。
+* 版本声明写在模型模块内，不写在核函数模块内，也不作为用户可配置字段。
+* 修改该字符串（或该文件的任意一行）会保守地使该模型**其他积分路径**的旧检查点失效。
+  这一代价可接受：否则恢复会在另一条数值路径上静默计算。
+* 恢复仍然只接受严格版本匹配。不提供兼容列表、迁移器或强制恢复选项；旧快照保持可读，
+  在继续积分或产出任何产品之前被拒绝，且不会被改写。
+
+### 私有替换点
+
+单个 provider 内的代数更换是该 provider 的私有事项。
+`models/kernels/cayley_maruyama/_schur3.py` 就是这样一个私有辅助：`kerr_full_3mode` 与
+`collective_loss_kerr_3mode` 共用的三模复数 Schur 补化简。qpsgen 支撑的 provider 通过
+`QPSGenCayleyCuPyKernel._schur_hook` 只替换生成的 advance 体；其他模型继续使用生成的
+物理表达式和带主元消元。
+
+这类路径绝不以正确性换速度：
+
+* 只有当单个舍入单位的放大倍数低于 `eps**(1/4)` 时才使用化简（准备阶段的二阶块行列式、
+  每步的 Schur 补）；
+* 超出该范围时，用**同一**状态与**同一**噪声对**同一**方程做带主元求解，绝不裁剪分母、
+  重抽噪声或降低精度；
+* 主元消元后仍奇异的系统照旧除以零，产生非有限状态，由运行时通过 `max_state_norm`
+  在任何产品产生之前拒绝；
+* 保护条件、阈值依据与回退路径都由定向用例覆盖，并预先规定与条件数相关的容差。

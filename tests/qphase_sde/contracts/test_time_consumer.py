@@ -422,8 +422,6 @@ def test_a_schema_resolved_declaration_is_checked_again_on_the_final_layer():
             )
 
         def time_consumer(self):
-            analyser = self
-
             class _ResolvingConsumer(_Consumer):
                 def capabilities(self):
                     # The configuration layer cannot state the channel count.

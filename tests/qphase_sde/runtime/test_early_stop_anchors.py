@@ -213,7 +213,7 @@ def _schedule(*, analyser=None, planned_samples=41, n_traj=2):
 
 
 def _record_chunk(start: int, stop: int, *, n_traj=2, dt=0.02):
-    """A chunk whose sample ``j`` carries ``(j + 1) + 1j * (j + 2)``."""
+    """Build a chunk whose sample ``j`` carries ``(j + 1) + 1j * (j + 2)``."""
     index = np.arange(start, stop, dtype=np.float64)
     samples = np.zeros((n_traj, stop - start, 1), dtype=complex)
     samples[:, :, 0] = (index + 1.0) + 1j * (index + 2.0)

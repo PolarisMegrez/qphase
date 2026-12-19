@@ -88,7 +88,8 @@ def _transform(analyser, data, chunking, *, modes=(0, 1, 2), dt=0.25, t0=1.5):
         view = consumer.consume(chunk, state, context)
         if view is not None:
             views.append(view)
-    assert consumer.finalize(state, TimeChunkEnd(final=True, valid_samples=data.shape[1])) is None
+    end = TimeChunkEnd(final=True, valid_samples=data.shape[1])
+    assert consumer.finalize(state, end) is None
     return views, state
 
 

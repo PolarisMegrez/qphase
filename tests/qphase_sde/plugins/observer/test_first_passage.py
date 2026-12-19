@@ -587,7 +587,9 @@ def test_trajectory_batching_merges_observer_payloads():
         return engine.run()
 
     reference = _payload(run(trajectory_output=None))
-    merged = _payload(run(trajectory_output=None, trajectory_batch_size=4, rng_group_size=4))
+    merged = _payload(
+        run(trajectory_output=None, trajectory_batch_size=4, rng_group_size=4)
+    )
 
     # Global trajectory ids are the row index: 8 rows, no renumbering.
     assert merged["hit"].shape == (8,)

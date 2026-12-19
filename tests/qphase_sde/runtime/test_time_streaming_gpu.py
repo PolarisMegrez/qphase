@@ -381,7 +381,9 @@ def test_a_consumer_that_declares_retention_gets_a_bounded_owned_history():
         consumer.history_records, (0, 4), strict=True
     ):
         assert stop - start == 1
-        np.testing.assert_array_equal(np.asarray(_to_host(values)), honest[:, index : index + 1, :])
+        np.testing.assert_array_equal(
+            np.asarray(_to_host(values)), honest[:, index : index + 1, :]
+        )
     assert int(bundle.products["moments"].handle("n_samples").materialize()) == 9
 
 

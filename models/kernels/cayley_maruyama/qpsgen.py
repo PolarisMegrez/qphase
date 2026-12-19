@@ -55,15 +55,23 @@ static __device__ __forceinline__ $CT$ fg_div_$S$($CT$ a, $CT$ b) {
 static __device__ __forceinline__ $T$ fg_abs2_$S$($CT$ value) {
     return value.x * value.x + value.y * value.y;
 }
-
+$SCHUR_HELPERS$
 static __device__ __forceinline__ void advance_qpsgen_$S$(
     $CT$* state,
     const $T$* noise,
     const $CT$* diffusion_factor,
 $ADVANCE_PARAMETERS$
-    $T$ dt
+    $T$ dt$ADVANCE_EXTRA_PARAMETERS$
 ) {
-    $T$ half_dt = ($T$)0.5 * dt;
+$ADVANCE_BODY$
+}
+"""
+
+#: Default body of ``advance_qpsgen_$S$``: the physics assignments generated
+#: from qpsgen followed by the fixed-size pivoted complex elimination.  A
+#: subclass that provides a :class:`SchurHook` replaces this body only; the
+#: template text below the body (the kernel entry points) is shared.
+_DEFAULT_ADVANCE_BODY = r"""    $T$ half_dt = ($T$)0.5 * dt;
 $COORDINATES$
     $CT$ drift_matrix[QP_N_MODES][QP_N_MODES];
 $DRIFT_MATRIX$
@@ -142,9 +150,7 @@ $DRIFT_MATRIX$
             rhs[row] = fg_sub_$S$(rhs[row], fg_mul_$S$(factor, rhs[pivot]));
         }
     }
-    for (int mode = 0; mode < QP_N_MODES; ++mode) state[mode] = rhs[mode];
-}
-"""
+    for (int mode = 0; mode < QP_N_MODES; ++mode) state[mode] = rhs[mode];"""
 
 
 def _canonical_coordinate_code(n_modes: int, coordinate_count: int) -> str:
@@ -176,7 +182,17 @@ def _cuda_expression(expression: Any) -> str:
     return source.replace("M_SQRT2", "sqrt(($T$)2.0)")
 
 
-def _qpsgen_device_source(model: Any) -> tuple[str, tuple[str, ...]]:
+def _qpsgen_symbolic_dynamics(
+    model: Any,
+) -> tuple[Any, tuple[Any, ...], tuple[Any, ...], tuple[str, ...]]:
+    """Return the generated drift matrix in the spelling of the CUDA code.
+
+    The entries are ``-i H`` with the qpsgen coordinates renamed to ``c0..``
+    and the parameters to ``p0..``, exactly as the generated assignments use
+    them; the coordinate and parameter symbols and the parameter names are
+    returned next to it.  A private hook of one model reads its physics from
+    here instead of restating it.
+    """
     import sympy as sp
 
     dynamics = model.cam_qpsgen_dynamics()
@@ -193,17 +209,36 @@ def _qpsgen_device_source(model: Any) -> tuple[str, tuple[str, ...]]:
         )
 
     parameter_names = tuple(item.symbol.name for item in dynamics.parameter_spec)
-    substitutions = {
-        symbol: sp.Symbol(f"c{index}", real=True)
-        for index, symbol in enumerate(coordinate_symbols)
-    }
+    code_coordinates = tuple(
+        sp.Symbol(f"c{index}", real=True) for index in range(len(coordinate_symbols))
+    )
+    code_parameters = tuple(
+        sp.Symbol(f"p{index}", real=True) for index in range(len(parameter_names))
+    )
+    substitutions = dict(zip(coordinate_symbols, code_coordinates, strict=True))
     substitutions.update(
-        {
-            item.symbol: sp.Symbol(f"p{index}", real=True)
-            for index, item in enumerate(dynamics.parameter_spec)
-        }
+        dict(
+            zip(
+                (item.symbol for item in dynamics.parameter_spec),
+                code_parameters,
+                strict=True,
+            )
+        )
     )
     drift_matrix = (-sp.I * hamiltonian).xreplace(substitutions)
+    return drift_matrix, code_coordinates, code_parameters, parameter_names
+
+
+def _qpsgen_device_source(
+    model: Any, hook: Any | None = None
+) -> tuple[str, tuple[str, ...]]:
+    import sympy as sp
+
+    dynamics = model.cam_qpsgen_dynamics()
+    drift_matrix, coordinate_symbols, _, parameter_names = _qpsgen_symbolic_dynamics(
+        model
+    )
+    n_modes = int(model.n_modes)
     assignments = []
     for row in range(n_modes):
         for column in range(n_modes):
@@ -218,21 +253,36 @@ def _qpsgen_device_source(model: Any) -> tuple[str, tuple[str, ...]]:
         f"    $T$ p{index},\n" for index in range(len(parameter_names))
     )
     fingerprint = dynamics.to_model_spec(name=model.name).fingerprint
+    if hook is None:
+        body = _DEFAULT_ADVANCE_BODY.replace(
+            "$COORDINATES$",
+            _canonical_coordinate_code(n_modes, len(coordinate_symbols)),
+        ).replace("$DRIFT_MATRIX$", "\n".join(assignments))
+        helpers = ""
+        extra_parameters = ""
+    else:
+        body = hook.advance_body.rstrip()
+        helpers = "\n" + hook.helpers.rstrip() + "\n"
+        extra_parameters = hook.advance_parameters
     source = (
         _DEVICE_TEMPLATE.replace("$FINGERPRINT$", fingerprint)
         .replace("$N_MODES$", str(n_modes))
         .replace("$ADVANCE_PARAMETERS$", advance_parameters)
-        .replace(
-            "$COORDINATES$",
-            _canonical_coordinate_code(n_modes, len(coordinate_symbols)),
-        )
-        .replace("$DRIFT_MATRIX$", "\n".join(assignments))
+        .replace("$ADVANCE_EXTRA_PARAMETERS$", extra_parameters)
+        .replace("$ADVANCE_BODY$", body)
+        .replace("$SCHUR_HELPERS$", helpers)
     )
     return source, parameter_names
 
 
 def _step_source(
-    kernel_name: str, device_source: str, n_modes: int, n_params: int
+    kernel_name: str,
+    device_source: str,
+    n_modes: int,
+    n_params: int,
+    *,
+    setup: str = "",
+    extra_arguments: str = "",
 ) -> str:
     parameter_declarations = "".join(
         f"    const $T$* __restrict__ p{index},\n" for index in range(n_params)
@@ -259,13 +309,13 @@ $PARAMETER_DECLARATIONS$
     for (int mode = 0; mode < QP_N_MODES; ++mode) {
         state[mode] = y[i * QP_N_MODES + mode];
         previous[mode] = state[mode];
-    }
+    }$THREAD_SETUP$
     advance_qpsgen_$S$(
         state,
         &dW[i * (2 * QP_N_MODES)],
         &diffusion_factor[i * QP_N_MODES * QP_N_MODES],
 $PARAMETER_VALUES$
-        dt
+        dt$ADVANCE_EXTRA_ARGUMENTS$
     );
     for (int mode = 0; mode < QP_N_MODES; ++mode) {
         dy[i * QP_N_MODES + mode] = fg_sub_$S$(state[mode], previous[mode]);
@@ -275,12 +325,21 @@ $PARAMETER_VALUES$
         )
         .replace("$KERNEL_NAME$", kernel_name)
         .replace("$PARAMETER_DECLARATIONS$", parameter_declarations)
+        .replace("$THREAD_SETUP$", setup)
+        .replace("$ADVANCE_EXTRA_ARGUMENTS$", extra_arguments)
         .replace("$PARAMETER_VALUES$", parameter_values)
+        .replace("$FACTOR_ROW$", "&diffusion_factor[i * QP_N_MODES * QP_N_MODES]")
     )
 
 
 def _chunk_source(
-    kernel_name: str, device_source: str, n_modes: int, n_params: int
+    kernel_name: str,
+    device_source: str,
+    n_modes: int,
+    n_params: int,
+    *,
+    setup: str = "",
+    extra_arguments: str = "",
 ) -> str:
     parameter_declarations = "".join(
         f"    const $T$* __restrict__ p{index},\n" for index in range(n_params)
@@ -321,7 +380,7 @@ $PARAMETER_DECLARATIONS$
     for (int mode = 0; mode < QP_N_MODES; ++mode) {
         state[mode] = y[i * QP_N_MODES + mode];
     }
-$PARAMETER_LOCALS$
+$PARAMETER_LOCALS$$THREAD_SETUP$
     int save_cursor = 0;
     // Addressing of this row's deviates, resolved once per thread: layout 0
     // keeps the historical (step, row, component) block, layout 1 reads one
@@ -354,7 +413,7 @@ $PARAMETER_LOCALS$
             dW_row,
             &diffusion_factor[i * QP_N_MODES * QP_N_MODES],
 $PARAMETER_VALUES$
-            dt
+            dt$ADVANCE_EXTRA_ARGUMENTS$
         );
         if (save_cursor < n_saves && step + 1 == save_offsets[save_cursor]) {
             int save_base = (i * n_saves + save_cursor) * n_record_modes;
@@ -373,7 +432,10 @@ $PARAMETER_VALUES$
         .replace("$KERNEL_NAME$", kernel_name)
         .replace("$PARAMETER_DECLARATIONS$", parameter_declarations)
         .replace("$PARAMETER_LOCALS$", parameter_locals)
+        .replace("$THREAD_SETUP$", setup)
+        .replace("$ADVANCE_EXTRA_ARGUMENTS$", extra_arguments)
         .replace("$PARAMETER_VALUES$", parameter_values)
+        .replace("$FACTOR_ROW$", "&diffusion_factor[i * QP_N_MODES * QP_N_MODES]")
     )
 
 
@@ -397,6 +459,16 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
     mode_count: ClassVar[int]
     chunk_noise_layout = CHUNK_NOISE_LOGICAL_GROUP_BLOCK
     chunk_noise_scale = True
+
+    def _schur_hook(self) -> Any | None:
+        """Private replacement point for a model with its own linear solve.
+
+        A subclass that ships its own algebra returns a
+        :class:`~models.kernels.cayley_maruyama._schur3.SchurHook` and replaces
+        the generated advance body only.  ``None`` keeps the generated template
+        with its pivoted elimination for every other qpsgen model.
+        """
+        return None
 
     def __init__(self, model: Any) -> None:
         self._model = model
@@ -423,12 +495,29 @@ class QPSGenCayleyCuPyKernel(ModelKernelPlugin):
 
     @cached_property
     def _generated(self) -> tuple[str, str, tuple[str, ...]]:
-        device, parameter_names = _qpsgen_device_source(self._model)
+        hook = self._schur_hook()
+        device, parameter_names = _qpsgen_device_source(self._model, hook)
         step_name = f"{self.kernel_slug}_cayley_step"
         chunk_name = f"{self.kernel_slug}_cayley_chunk"
+        setup = "" if hook is None else hook.setup
+        extra_arguments = "" if hook is None else hook.advance_arguments
         return (
-            _step_source(step_name, device, self.mode_count, len(parameter_names)),
-            _chunk_source(chunk_name, device, self.mode_count, len(parameter_names)),
+            _step_source(
+                step_name,
+                device,
+                self.mode_count,
+                len(parameter_names),
+                setup=setup,
+                extra_arguments=extra_arguments,
+            ),
+            _chunk_source(
+                chunk_name,
+                device,
+                self.mode_count,
+                len(parameter_names),
+                setup=setup,
+                extra_arguments=extra_arguments,
+            ),
             parameter_names,
         )
 

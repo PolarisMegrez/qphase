@@ -15,17 +15,13 @@ analysers (``required`` blocked, ``auto`` falls back for the whole graph).
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 from qphase.core.registry import discovery, registry
-from qphase_sde.engine import Engine, EngineConfig
 from qphase_sde.graph import compile_product_graph
-from qphase_sde.integrator.euler_maruyama import EulerMaruyama
 from qphase_sde.planning import SDEMemoryPlanningError
 
-from .test_time_streaming import _CountingEuler, _OscillatorModel, _run
+from .test_time_streaming import _CountingEuler, _run
 
 DT = 0.01
 STEPS = 40
@@ -255,7 +251,9 @@ def test_parallel_branches_of_one_plugin_keep_their_own_state():
         alone = _run(
             streaming="required",
             analysers={"analysis": _instantiate("coherence_matrix", config)},
-            graph=_graph({"analysis": {"plugin": "coherence_matrix", "config": config}}),
+            graph=_graph(
+                {"analysis": {"plugin": "coherence_matrix", "config": config}}
+            ),
         )
         for name in names:
             np.testing.assert_allclose(
@@ -273,7 +271,10 @@ def _seven_analyser_section():
         "coherence": {"plugin": "coherence_matrix", "config": COHERENCE},
         "quadratic": {"plugin": "quadratic_moments", "config": QUADRATIC},
         "carrier": {"plugin": "coherence_carrier", "config": CARRIER},
-        "lagged": {"plugin": "multitime_observable", "config": {"units": "1", "observables": OBSERVABLES}},
+        "lagged": {
+            "plugin": "multitime_observable",
+            "config": {"units": "1", "observables": OBSERVABLES},
+        },
         "stats_channels": {
             "plugin": "trajectory_statistics",
             "config": {"channels": list(OBSERVABLES), "units": "1", "time_blocks": 2},
@@ -284,7 +285,11 @@ def _seven_analyser_section():
         },
         "transform": {
             "plugin": "observable_transform",
-            "config": {"units": "1", "modes": [0, 1], "observables": QUADRATIC_OBSERVABLES},
+            "config": {
+                "units": "1",
+                "modes": [0, 1],
+                "observables": QUADRATIC_OBSERVABLES,
+            },
         },
         "stats_from_transform": {
             "plugin": "trajectory_statistics",
@@ -347,7 +352,10 @@ def test_all_seven_time_streaming_analysers_reduce_one_record_in_parallel():
     }
     assert "trajectories" not in bundle.products
     for label in ("moments", "coherence", "quadratic", "carrier"):
-        assert int(bundle.products[label].handle("n_samples").materialize()) == STEPS + 1
+        assert (
+            int(bundle.products[label].handle("n_samples").materialize())
+            == STEPS + 1
+        )
     assert int(
         bundle.products["stats_channels"].handle("n_samples").materialize()
     ) == STEPS
@@ -538,7 +546,10 @@ def test_publishing_the_transform_output_is_refused_by_required_and_falls_back()
     # The fallback keeps both products: the published series and the moments.
     assert set(fallback.products) == {"transform", "moments"}
     assert fallback.products["transform"].handle("value").materialize().shape[-1] == 2
-    assert int(fallback.products["moments"].handle("n_samples").materialize()) == STEPS + 1
+    assert (
+        int(fallback.products["moments"].handle("n_samples").materialize())
+        == STEPS + 1
+    )
 
 
 def test_a_full_record_psd_blocks_required_and_auto_falls_back_for_the_whole_graph():
