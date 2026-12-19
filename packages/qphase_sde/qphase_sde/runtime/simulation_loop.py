@@ -475,6 +475,9 @@ class _FixedStepAdvancer:
         self.state_norm_limit = setup.state_norm_limit
         self.state_check_interval = setup.state_check_interval
         self.next_state_check_step = setup.state_check_interval
+        #: Integration step whose solve state was last verified finite. The
+        #: initial state is checked by ``_prepare_run``, so step 0 is verified.
+        self._state_checked_k = 0
         self._save_capacity = max(0, int(save_capacity))
         self._save_buffer: Any | None = None
         self.rng_group_points = int(setup.rng_group_points)
@@ -681,9 +684,9 @@ class _FixedStepAdvancer:
         :class:`TrajectoryDivergenceError`):
 
         * a **non-finite solve state** fails the batch whether or not a
-          physical bound is configured.  The device reduces the state to its
-          largest row norm and only that scalar is read back, at a boundary
-          that already consumes a result: ``boundary=True`` is one fused chunk
+          physical bound is configured.  The device reduces the state to one
+          boolean and only that scalar is read back, at a boundary that
+          already consumes a result: ``boundary=True`` is one fused chunk
           (its result is about to be delivered), and a step-by-step run checks
           at the configured integer cadence and at its last step;
         * the optional physical bound ``max_state_norm`` is applied at its own
@@ -692,7 +695,10 @@ class _FixedStepAdvancer:
 
         ``state_check_interval_steps`` therefore also bounds how late a
         non-finite step state is caught on a step-by-step path; the fused path
-        catches it at the end of the chunk that produced it.
+        catches it at the end of the chunk that produced it.  The pass's own
+        end is checked separately by :meth:`guard_termination`, because an
+        online observer or an adaptive clock can end the pass between two
+        cadence steps.
         """
         limit = self.state_norm_limit
         due = self.k >= self.next_state_check_step or self.k >= self.steps
@@ -702,10 +708,37 @@ class _FixedStepAdvancer:
             _check_state_finite(self.y, self.t)
         else:
             return
+        self._state_checked_k = self.k
         if due:
             self.next_state_check_step = (
                 self.k // self.state_check_interval + 1
             ) * self.state_check_interval
+
+    @property
+    def state_checked(self) -> bool:
+        """Whether the state of the current step has been verified finite."""
+        return self._state_checked_k == self.k
+
+    def invalidate_state_check(self) -> None:
+        """Require the next termination boundary to verify the state again."""
+        self._state_checked_k = -1
+
+    def guard_termination(self) -> None:
+        """Verify the state that really ends the pass, whatever ends it.
+
+        The routine cadence is coarser than the run itself can be: an online
+        observer ends the batch at a step of its own cadence, and an adaptive
+        pass ends on its physical clock after a number of accepted steps that
+        is not its nominal step count.  The state at the *actual* termination
+        boundary is the state the pass ends with, so its finiteness is
+        verified here once when this step has not been verified already.  A
+        fused chunk is verified at its own boundary and costs nothing here;
+        the physical bound keeps its configured cadence.
+        """
+        if self._state_checked_k == self.k:
+            return
+        _check_state_finite(self.y, self.t)
+        self._state_checked_k = self.k
 
 
 def _grid_from_time(
@@ -1144,6 +1177,11 @@ def run_sde(
                     )
                 except Exception:
                     pass
+    # The pass ends here whether its nominal step count was reached, an online
+    # observer stopped the batch at its own cadence or an adaptive clock
+    # reached the integration end: the state it ends with is verified before
+    # anything is trimmed or returned.
+    advancer.guard_termination()
     if stop_observer is None and filled != n_keep:
         raise RuntimeError(f"SDE observation saved {filled} samples, expected {n_keep}")
     if out_pub is not None and stop_observer is None:
@@ -1491,6 +1529,11 @@ def run_sde_streamed(
             )
             stopped = stop_observer is not None
         final = stopped or advancer.k >= steps
+        if final:
+            # The stream delivers its last chunk now: the state that ended the
+            # pass is verified before anything reaches a consumer, whichever
+            # of the nominal end, an observer or the physical clock ended it.
+            advancer.guard_termination()
         rows = _select_rows(
             samples, sampling.analysis_rows, analysis_start, analysis_stop
         )
@@ -1567,6 +1610,10 @@ def run_sde_streamed(
                 except Exception:
                     pass
 
+    # A stream that never entered its loop (its first state already ended it)
+    # ends on the same boundary: the state it finalizes with is verified
+    # before the consumers finalize their products.
+    advancer.guard_termination()
     end = TimeChunkEnd(
         final=True,
         stopped_early=stop_observer is not None,
@@ -1644,12 +1691,21 @@ def _integration_snapshot(
     output cursor is empty), whether the initial sample was already delivered,
     the stop state and the effective length. Every array is materialized on the
     host, so nothing device-bound reaches the checkpoint.
+
+    A step-by-step chunk does not verify its state at its own end, so the state
+    about to be committed is verified here on the host copy that the snapshot
+    materializes anyway: no checkpoint is committed from a non-finite state,
+    and a fused chunk, whose state was verified at its boundary, is not read
+    twice for it.
     """
     backend = setup.be
+    state = np.array(convert_to_numpy(advancer.y), copy=True)
+    if not advancer.state_checked and not bool(np.isfinite(state).all()):
+        _raise_non_finite_state(float(advancer.t))
     return {
         "step": int(advancer.k),
         "t": float(advancer.t),
-        "y": np.array(convert_to_numpy(advancer.y), copy=True),
+        "y": state,
         "y_dtype": str(setup.y.dtype),
         "next_state_check_step": int(advancer.next_state_check_step),
         "valid_samples": int(valid_samples),
@@ -1722,6 +1778,9 @@ def _apply_resume(
     advancer.k = step
     advancer.t = setup.t0 + step * setup.dt
     advancer.next_state_check_step = int(resume["next_state_check_step"])
+    # The restored state is a snapshot's state, not one this pass solved and
+    # verified: the pass verifies it again at its termination boundary.
+    advancer.invalidate_state_check()
     handles = _rng_handles(advancer.rng)
     saved_handles = list(resume["rng"]["handles"])
     if len(saved_handles) != len(handles):
@@ -1769,11 +1828,22 @@ def _max_state_norm(y: Any) -> float:
 
     The reduction runs on the device; only the scalar crosses back, so the
     caller pays one synchronization at the boundary that consumes it and never
-    one per integration step.
+    one per integration step.  This is the *physical* criterion: it measures
+    the norm the bound is stated in, and a state whose square exceeds the
+    dtype range is reported as non-finite here, which fails the bound anyway.
     """
     xp = get_xp(y)
     squared_norm = xp.sum(xp.abs(y) ** 2, axis=-1)
     return float(np.asarray(convert_to_numpy(xp.sqrt(xp.max(squared_norm)))).item())
+
+
+def _raise_non_finite_state(t: float) -> None:
+    """Fail the batch for a non-finite solve state at time ``t``."""
+    raise TrajectoryDivergenceError(
+        "SDE solve produced a non-finite state at "
+        f"t={t:.9g}. No downstream analysis was produced because the trajectory "
+        "ensemble is not finite."
+    )
 
 
 def _check_state_finite(y: Any, t: float) -> None:
@@ -1786,14 +1856,15 @@ def _check_state_finite(y: Any, t: float) -> None:
     ``max_state_norm``: it holds when no physical bound is configured.  A
     ``NaN`` in a statistic is not covered by it — an undefined statistic is
     allowed to be ``NaN``.
+
+    The criterion is finiteness only: the device reduces the state to one
+    boolean (``isfinite``) and only that flag is read back, so a finite state
+    whose squared norm would overflow the real dtype range is still finite
+    here.  The physical magnitude is the bound's criterion, not this one.
     """
-    max_norm = _max_state_norm(y)
-    if not np.isfinite(max_norm):
-        raise TrajectoryDivergenceError(
-            "SDE solve produced a non-finite state at "
-            f"t={t:.9g}: max ||y||={max_norm:.9g}. No downstream analysis was "
-            "produced because the trajectory ensemble is not finite."
-        )
+    xp = get_xp(y)
+    if not bool(np.asarray(convert_to_numpy(xp.isfinite(y).all())).item()):
+        _raise_non_finite_state(t)
 
 
 def _check_state_norm(y: Any, t: float, limit: float) -> None:

@@ -198,6 +198,63 @@ jobs:
       min_block_samples: 2
 """
 
+#: A mixed batch with an observer that ends it before the configured state
+#: check: the rows carry their own initial states (no scan axis), so one batch
+#: holds healthy and singular trajectories, and the stopping observer checks
+#: every 8 steps while ``state_check_interval_steps`` is 1024.
+_MIXED_WORKFLOW = """
+schema: qphase.workflow/2
+id: v12_guard_mixed_{tag}
+title: V1.2 Schur state guard (early stop before the check cadence)
+jobs:
+- name: v12_guard_mixed_{tag}
+  save: true
+  engine:
+    sde:
+      t0: 0.0
+      t1: 4.0
+      dt: 0.125
+      n_traj: {n_traj}
+      seed: 26122001
+      ic:
+{ic}
+      adaptive: false
+      analysis_stride: 1
+      trajectory_output: null
+      time_streaming: {streaming}
+      trajectory_batching: "off"
+      rng_group_size: {group}
+      max_state_norm: null
+      state_check_interval_steps: 1024
+      checkpoint:
+        level: off
+  backend:
+    cupy:
+      float_dtype: float64
+  integrator:
+    cayley_maruyama:
+      fused: {fused}
+      chunk_steps: {chunk}
+      max_modes: 16
+  model:
+    collective_loss_kerr_3mode:
+{params}
+  observer:
+    first_passage:
+      rule: state_norm
+      threshold: 3.0
+      direction: above
+      action: stop_batch
+      check_interval_steps: 8
+{analyser}"""
+
+_MIXED_ANALYSER = """  analyser:
+    moment_statistics:
+      modes: [0, 1, 2]
+      time_blocks: 1
+      min_block_samples: 2
+"""
+
 #: The healthy collective-loss setting of the short reference cases.
 _CLK3_HEALTHY = """      omega_a: 0.5
       omega_b: 0.3
@@ -281,6 +338,27 @@ def _scan_document(
         batch=batch,
         group=batch if group is None else group,
         batching=batching,
+    )
+
+
+def _mixed_document(
+    rows: list[str],
+    *,
+    fused: str,
+    chunk: int,
+    streaming: str = "off",
+    analyser: bool = True,
+) -> str:
+    return _MIXED_WORKFLOW.format(
+        tag="mixed",
+        n_traj=len(rows),
+        ic="\n".join(f"        - {row}" for row in rows),
+        streaming=streaming,
+        group=len(rows),
+        fused=fused,
+        chunk=chunk,
+        params=_CLK3_SINGULAR,
+        analyser=_MIXED_ANALYSER if analyser else "",
     )
 
 
@@ -520,6 +598,118 @@ def test_a_healthy_streamed_run_with_a_tail_chunk_publishes(tmp_path):
     plan = manifest["provenance"]["meta"]["execution_plan"]
     assert plan["observation_steps"] == 33
     assert _committed_units(run) == [1, 2]
+
+
+#: The two configurations the freeze audit reproduced with a NaN product: a
+#: stepwise chunk of 8 steps and a one-step run, both with the state check
+#: configured 1024 steps apart. The stopping observer ends the batch at its
+#: own check of step 8 (t = 1), 24 steps before the nominal end of 32.
+_EARLY_STOP_ARMS = (("off", 8), ("required", 1))
+
+
+def _early_stop_steps(run: _JobRun, observer: str = "first_passage") -> list[int]:
+    """Return the observer's first-hit steps from the job's manifest."""
+    manifest = json.loads(
+        (run.job_dir / "artifact_manifest.json").read_text("utf-8")
+    )
+    payload = manifest["provenance"]["meta"]["observer_payloads"][observer]
+    return [int(step) for step in np.asarray(payload["first_hit_step"]).reshape(-1)]
+
+
+@requires_cuda
+@pytest.mark.parametrize(("fused", "chunk"), _EARLY_STOP_ARMS)
+def test_an_early_stop_before_the_state_check_cadence_is_refused(
+    tmp_path, fused, chunk
+):
+    """A non-finite state that ends the pass early fails the batch.
+
+    A batch of healthy and singular rows ends at the stopping observer's own
+    check of step 8, long before the configured state check would be due at
+    step 1024. The frozen runtime published the NaN state in that window; the
+    pass now verifies the state it really ends with, before anything is
+    published.
+    """
+    project, workflow = _project(
+        tmp_path / f"mixed_{fused}_{chunk}",
+        _mixed_document([_GOOD, _BAD] * 4, fused=fused, chunk=chunk),
+    )
+    run = _run_job(project, workflow)
+    assert not run.succeeded
+    assert run.results[0].status == "failed"
+    _assert_no_products(run)
+    assert "non-finite state at t=1." in run.summary
+    assert "escaped the configured state bound" not in run.summary
+
+
+@requires_cuda
+@pytest.mark.parametrize(("fused", "chunk"), _EARLY_STOP_ARMS)
+def test_a_healthy_early_stop_before_the_cadence_still_publishes(
+    tmp_path, fused, chunk
+):
+    """The same early stop with finite rows publishes, and stops at step 8.
+
+    The control of the two refusal cases: the observer ends this pass at the
+    very same step 8 (eight steps after the run started, sixteen times before
+    the state-check cadence), and a finite state passes the termination check
+    without a false positive.
+    """
+    from qphase.data import load_products
+
+    project, workflow = _project(
+        tmp_path / f"healthy_{fused}_{chunk}",
+        _mixed_document([_GOOD] * 8, fused=fused, chunk=chunk),
+    )
+    run = _run_job(project, workflow)
+    assert run.succeeded, run.results
+    assert "artifact_manifest.json" in _published(run)
+    assert any(name.endswith(".npz") for name in _published(run))
+    assert _early_stop_steps(run) == [8] * 8
+    moments = load_products(run.job_dir)["moment_statistics"]
+    for leaf in ("occupation", "occupation_product", "per_trajectory_occupation"):
+        assert np.isfinite(np.asarray(moments.handle(leaf).materialize())).all()
+
+
+@requires_cuda
+@pytest.mark.parametrize(("fused", "chunk"), _EARLY_STOP_ARMS)
+def test_an_early_stop_stream_verifies_the_state_that_ends_it(tmp_path, fused, chunk):
+    """The streamed pass checks the state of the chunk it delivers last.
+
+    A streamed job that stops on an observer cannot carry a length-segmented
+    analyser, so its deliverable is the observer payload itself: the final
+    chunk is handed to the consumers as soon as the observer confirms the stop.
+    The state of that chunk is verified at the termination boundary first — a
+    singular row is refused, the same stream with healthy rows publishes.
+    """
+    project, workflow = _project(
+        tmp_path / f"stream_mixed_{fused}_{chunk}",
+        _mixed_document(
+            [_GOOD, _BAD] * 4,
+            fused=fused,
+            chunk=chunk,
+            streaming="required",
+            analyser=False,
+        ),
+    )
+    run = _run_job(project, workflow)
+    assert not run.succeeded
+    assert run.results[0].status == "failed"
+    _assert_no_products(run)
+    assert "non-finite state at t=1." in run.summary
+
+    healthy_project, healthy_workflow = _project(
+        tmp_path / f"stream_healthy_{fused}_{chunk}",
+        _mixed_document(
+            [_GOOD] * 8,
+            fused=fused,
+            chunk=chunk,
+            streaming="required",
+            analyser=False,
+        ),
+    )
+    healthy = _run_job(healthy_project, healthy_workflow)
+    assert healthy.succeeded, healthy.results
+    assert "artifact_manifest.json" in _published(healthy)
+    assert _early_stop_steps(healthy) == [8] * 8
 
 
 @requires_cuda

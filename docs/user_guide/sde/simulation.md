@@ -69,6 +69,14 @@ fluctuation scale and, when known, near the outer edge of the attraction basin.
 Exceeding it raises `TrajectoryDivergenceError`; it does not clip, reset, or
 silently discard trajectories.
 
+Independently of the bound, a **non-finite solve state** fails the batch with
+the same error. The pass verifies its solve state at the end of every fused
+chunk, at the configured check cadence, and at the end it really reaches —
+including a batch that an online observer or an adaptive solver clock ended
+before its nominal last step. A `NaN` in a published statistic (for example the
+standard error of a single trajectory) is not a solve state and is still
+published.
+
 ## Integrators
 
 The framework supports several integration schemes. Choosing the right one is a trade-off between accuracy, stability, and computational cost.

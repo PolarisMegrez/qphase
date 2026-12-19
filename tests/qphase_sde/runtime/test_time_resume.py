@@ -61,6 +61,7 @@ from qphase_sde.runtime.resume import (
     SdeCheckpointError,
     SdeCheckpointIncompatibleError,
 )
+from qphase_sde.runtime.simulation_loop import TrajectoryDivergenceError
 
 from .test_time_streaming import (
     _CountingEuler,
@@ -378,6 +379,54 @@ def test_time_level_plan_snapshots_at_every_chunk_end_without_an_interval():
         "last": 30,
     }
     assert checkpoint["max_redo_steps"] == 10
+
+
+def test_a_non_finite_state_is_not_committed_as_a_time_snapshot():
+    """The state a time snapshot would persist is verified before it is written.
+
+    The steps of a non-fused chunk verify nothing at their own end (the
+    configured state check is 1024 steps away), so the snapshot due after
+    step 8 materializes a state this pass never verified.  One row of this
+    ensemble is singular on its first step: the snapshot is refused and no
+    generation reaches the store.
+    """
+
+    class _SingularRow:
+        name = "singular_row"
+        n_modes = 2
+        noise_dim = 4
+        noise_basis = "real"
+        params: dict[str, object] = {}
+
+        def drift(self, y, t, params):
+            del t, params
+            return np.where(np.abs(y) > 1.5, np.nan, 0.0).astype(y.dtype)
+
+        def diffusion(self, y, t, params):
+            del t, params
+            return np.zeros(
+                y.shape[:-1] + (self.n_modes, self.noise_dim), dtype=y.dtype
+            )
+
+    store = _store(Path(_tmpdir()))
+    with pytest.raises(
+        TrajectoryDivergenceError, match="non-finite state at t=0.08."
+    ):
+        _run(
+            store,
+            level="time",
+            interval=8,
+            integrator=_CountingEuler(chunk_steps=8),
+            model=_SingularRow(),
+            n_traj=2,
+            rng_group_size=2,
+            ic=[[1.0 + 0.0j, 0.0 + 0.0j], [2.0 + 0.0j, 0.0 + 0.0j]],
+            state_check_interval_steps=1024,
+        )
+    manifest = store.manifest()
+    assert manifest is None or (
+        manifest.latest_generation is None and not manifest.generations
+    )
 
 
 def test_time_level_is_refused_for_a_replay_only_backend():

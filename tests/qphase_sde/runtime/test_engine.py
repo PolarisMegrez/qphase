@@ -324,6 +324,91 @@ def test_engine_state_norm_guard_rejects_escaped_chunk_trajectory():
         )
 
 
+def test_the_finiteness_guard_does_not_square_a_finite_state():
+    """A finite state beyond the square-root range is still finite.
+
+    The guard used to reduce the state through its squared norm, so a finite
+    ``float32([[1e20]])`` or ``float64([[1e155]])`` overflowed the square and
+    was reported as a non-finite state even with no bound configured. The
+    criterion is finiteness itself; the physical magnitude belongs to the
+    optional bound.
+    """
+    from qphase_sde.runtime.simulation_loop import (
+        _check_state_finite,
+        _check_state_norm,
+    )
+
+    for value in (np.float32(1e20), np.float64(1e155)):
+        _check_state_finite(np.array([[value]], dtype=value.dtype), 0.0)
+    for non_finite in (
+        np.array([[np.nan]]),
+        np.array([[np.inf]], dtype=np.float64),
+        np.array([[complex(0.0, np.inf)]]),
+    ):
+        with pytest.raises(TrajectoryDivergenceError, match="non-finite state"):
+            _check_state_finite(non_finite, 0.0)
+    # The physical bound keeps its own criterion: that state escapes it (its
+    # norm reduction does square the state, which is a bound's own arithmetic).
+    with np.errstate(over="ignore"), pytest.raises(
+        TrajectoryDivergenceError, match="escaped the configured"
+    ):
+        _check_state_norm(np.array([[1e155]], dtype=np.float64), 0.0, 600.0)
+
+
+class _NeverFiniteAdaptiveEuler(EulerMaruyama):
+    """An adaptive step whose accepted state is already not finite.
+
+    One accepted step reaches the integration end, so the accepted-step count
+    stays at 1 while the nominal step count is 10: the run ends on its physical
+    clock, not on its integer step grid.
+    """
+
+    def supports_adaptive_step(self):
+        return True
+
+    def step_adaptive(self, y, t, dt, tol, model, noise, be, rng=None):
+        del dt, tol, model, noise, rng
+        state = be.asarray(np.full(np.shape(y), np.nan), dtype=y.dtype)
+        return state, float(t) + 1.0, 0.1, float("nan")
+
+
+def test_an_adaptive_pass_verifies_the_state_it_really_ends_with():
+    """An adaptive run ends on its physical clock, and that end is checked.
+
+    The cadence of ``state_check_interval_steps`` is never reached by a pass
+    that accepts one step, and the accepted step count is not its termination
+    condition: the state the pass really ends with is verified at the
+    termination boundary before the record is returned.
+    """
+    config = EngineConfig(
+        t0=0.0,
+        t1=1.0,
+        dt=0.1,
+        n_traj=1,
+        seed=7,
+        ic=[[0.0]],
+        adaptive=True,
+        trajectory_output=None,
+        state_check_interval_steps=1024,
+    )
+    engine = Engine(
+        config=config,
+        plugins={
+            "backend": NumpyBackend(),
+            "integrator": _NeverFiniteAdaptiveEuler(),
+            "model": UnitDriftModel(),
+        },
+    )
+    with pytest.raises(TrajectoryDivergenceError, match="non-finite state at t=1."):
+        engine.run_sde(
+            model=UnitDriftModel(),
+            ic=[[0.0]],
+            time={"t0": 0.0, "dt": 0.1, "steps": 10},
+            n_traj=1,
+            seed=7,
+        )
+
+
 def test_engine_records_selected_modes_in_state_dtype():
     ic = np.array([[1.0 + 2.0j, 3.0 + 4.0j]], dtype=np.complex64)
     config = EngineConfig(

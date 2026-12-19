@@ -670,7 +670,8 @@ Such a path never trades correctness for speed:
   noise with partial pivoting — never by clipping a denominator, redrawing
   noise or lowering the precision;
 * a system that is singular after pivoting still divides by zero and yields the
-  non-finite state the runtime refuses through `max_state_norm` before any
-  product exists;
+  non-finite state the runtime refuses — with or without `max_state_norm`, and
+  at the end of the batch whether the batch reached its nominal last step or an
+  observer or adaptive clock ended it earlier — before any product exists;
 * the guards, their thresholds and the fallback are covered by directed tests
   with a conditioning-aware tolerance, stated before the results are measured.
