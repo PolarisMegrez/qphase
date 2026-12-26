@@ -1,0 +1,709 @@
+schema: qphase.workflow/2
+id: path_clk3_production21
+title: Full amplitude clk3 production (21 biases)
+collection: path_information
+tags:
+- stage:production
+jobs:
+- name: path_clk3_production21_minus
+  save: true
+  system:
+    scan_runtime:
+      storage_layout: auto
+      auto_shard_threshold_mib: 512
+      shard_target_mib: 256
+      checkpoint:
+        enabled: true
+        interval_chunks: 1
+        keep_on_success: false
+      resources:
+        gpu_memory_fraction: 0.85
+  scan:
+    axes:
+      omega_c:
+        target: model.collective_loss_kerr_3mode.omega_c
+        values:
+        - 1.0976468284070493
+        - 1.0978798612776641
+        - 1.098173232280263
+        - 1.0985425644896434
+        - 1.099007526195408
+        - 1.0995928783012008
+        - 1.1003297929420077
+        - 1.1012587007436814
+        - 1.102556401851041
+        - 1.1041901107548415
+        - 1.1062468284070492
+        - 1.1088360825249906
+        - 1.112095760331051
+        - 1.1161994517210168
+        - 1.1213656927187343
+        - 1.1278696050087331
+        - 1.1360575454630777
+        - 1.1463655517705567
+        - 1.1593425628238476
+        - 1.1756796515052137
+        - 1.1962468284070493
+  engine:
+    sde:
+      t0: 50000.0
+      t1: 2050000.0
+      dt: 0.04
+      n_traj: 768
+      seed: 26121713
+      ic:
+      - - 32.5964406+0.0j
+        - 7.82417847-3.70743770j
+        - -14.27722901-2.01412483j
+      adaptive: false
+      analysis_stride: 1
+      record_modes:
+      - 0
+      - 1
+      - 2
+      trajectory_output: null
+      trajectory_batching: required
+      trajectory_batch_size: 128
+      rng_group_size: 128
+      time_streaming: required
+      checkpoint:
+        level: batch
+  backend:
+    cupy:
+      float_dtype: float64
+      device: cuda
+  integrator:
+    cayley_maruyama:
+      fused: required
+      chunk_steps: 2048
+      max_modes: 16
+  model:
+    collective_loss_kerr_3mode:
+      omega_a: 0.0
+      omega_b: -0.01808028668165207
+      omega_c: 1.0967468284070492
+      chi: 3.548688561976006e-05
+      g_ab: 0.006479437632129051
+      g_ac: 0.6035382548114513
+      g_bc: 0.0021544100365580555
+      pump_a: 0.07598771590146015
+      kappa_bright: 1.0
+      kappa_dark: 0.1775148709287836
+  analyser:
+    moment_statistics:
+      modes:
+      - 0
+      - 1
+      - 2
+      time_blocks: 4
+      time_chunk_samples: 8192
+    trajectory_statistics:
+      observables:
+        left_0_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_0_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: -1.0
+          part: real
+        left_0_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_0_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: -1.0
+          part: imag
+        left_1_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_1_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: -1.0
+          part: real
+        left_1_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_1_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: -1.0
+          part: imag
+        left_2_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_2_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: -1.0
+          part: real
+        left_2_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_2_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: -1.0
+          part: imag
+      time_blocks: 4
+      time_chunk_samples: 4096
+- name: path_clk3_production21_center
+  save: true
+  system:
+    scan_runtime:
+      storage_layout: auto
+      auto_shard_threshold_mib: 512
+      shard_target_mib: 256
+      checkpoint:
+        enabled: true
+        interval_chunks: 1
+        keep_on_success: false
+      resources:
+        gpu_memory_fraction: 0.85
+  scan:
+    axes:
+      omega_c:
+        target: model.collective_loss_kerr_3mode.omega_c
+        values:
+        - 1.0977468284070493
+        - 1.0980057538188435
+        - 1.0983317215995092
+        - 1.0987420907210428
+        - 1.0992587148385589
+        - 1.0999091060672177
+        - 1.1007279001125587
+        - 1.1017587007436813
+        - 1.103056401851041
+        - 1.1046901107548415
+        - 1.1067468284070492
+        - 1.1093360825249905
+        - 1.112595760331051
+        - 1.1166994517210167
+        - 1.1218656927187343
+        - 1.128369605008733
+        - 1.1365575454630776
+        - 1.1468655517705566
+        - 1.1598425628238476
+        - 1.1761796515052136
+        - 1.1967468284070493
+  engine:
+    sde:
+      t0: 50000.0
+      t1: 2050000.0
+      dt: 0.04
+      n_traj: 768
+      seed: 26121712
+      ic:
+      - - 32.5964406+0.0j
+        - 7.82417847-3.70743770j
+        - -14.27722901-2.01412483j
+      adaptive: false
+      analysis_stride: 1
+      record_modes:
+      - 0
+      - 1
+      - 2
+      trajectory_output: null
+      trajectory_batching: required
+      trajectory_batch_size: 128
+      rng_group_size: 128
+      time_streaming: required
+      checkpoint:
+        level: batch
+  backend:
+    cupy:
+      float_dtype: float64
+      device: cuda
+  integrator:
+    cayley_maruyama:
+      fused: required
+      chunk_steps: 2048
+      max_modes: 16
+  model:
+    collective_loss_kerr_3mode:
+      omega_a: 0.0
+      omega_b: -0.01808028668165207
+      omega_c: 1.0967468284070492
+      chi: 3.548688561976006e-05
+      g_ab: 0.006479437632129051
+      g_ac: 0.6035382548114513
+      g_bc: 0.0021544100365580555
+      pump_a: 0.07598771590146015
+      kappa_bright: 1.0
+      kappa_dark: 0.1775148709287836
+  analyser:
+    moment_statistics:
+      modes:
+      - 0
+      - 1
+      - 2
+      time_blocks: 4
+      time_chunk_samples: 8192
+    trajectory_statistics:
+      observables:
+        left_0_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_0_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: -1.0
+          part: real
+        left_0_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_0_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: -1.0
+          part: imag
+        left_1_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_1_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: -1.0
+          part: real
+        left_1_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_1_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: -1.0
+          part: imag
+        left_2_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_2_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: -1.0
+          part: real
+        left_2_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_2_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: -1.0
+          part: imag
+      time_blocks: 4
+      time_chunk_samples: 4096
+- name: path_clk3_production21_plus
+  save: true
+  system:
+    scan_runtime:
+      storage_layout: auto
+      auto_shard_threshold_mib: 512
+      shard_target_mib: 256
+      checkpoint:
+        enabled: true
+        interval_chunks: 1
+        keep_on_success: false
+      resources:
+        gpu_memory_fraction: 0.85
+  scan:
+    axes:
+      omega_c:
+        target: model.collective_loss_kerr_3mode.omega_c
+        values:
+        - 1.0978468284070493
+        - 1.0981316463600228
+        - 1.0984902109187553
+        - 1.0989416169524422
+        - 1.0995099034817097
+        - 1.1002253338332346
+        - 1.1011260072831097
+        - 1.1022587007436813
+        - 1.1035564018510409
+        - 1.1051901107548414
+        - 1.1072468284070491
+        - 1.1098360825249904
+        - 1.113095760331051
+        - 1.1171994517210166
+        - 1.1223656927187342
+        - 1.128869605008733
+        - 1.1370575454630776
+        - 1.1473655517705565
+        - 1.1603425628238475
+        - 1.1766796515052136
+        - 1.1972468284070492
+  engine:
+    sde:
+      t0: 50000.0
+      t1: 2050000.0
+      dt: 0.04
+      n_traj: 768
+      seed: 26121714
+      ic:
+      - - 32.5964406+0.0j
+        - 7.82417847-3.70743770j
+        - -14.27722901-2.01412483j
+      adaptive: false
+      analysis_stride: 1
+      record_modes:
+      - 0
+      - 1
+      - 2
+      trajectory_output: null
+      trajectory_batching: required
+      trajectory_batch_size: 128
+      rng_group_size: 128
+      time_streaming: required
+      checkpoint:
+        level: batch
+  backend:
+    cupy:
+      float_dtype: float64
+      device: cuda
+  integrator:
+    cayley_maruyama:
+      fused: required
+      chunk_steps: 2048
+      max_modes: 16
+  model:
+    collective_loss_kerr_3mode:
+      omega_a: 0.0
+      omega_b: -0.01808028668165207
+      omega_c: 1.0967468284070492
+      chi: 3.548688561976006e-05
+      g_ab: 0.006479437632129051
+      g_ac: 0.6035382548114513
+      g_bc: 0.0021544100365580555
+      pump_a: 0.07598771590146015
+      kappa_bright: 1.0
+      kappa_dark: 0.1775148709287836
+  analyser:
+    moment_statistics:
+      modes:
+      - 0
+      - 1
+      - 2
+      time_blocks: 4
+      time_chunk_samples: 8192
+    trajectory_statistics:
+      observables:
+        left_0_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_0_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: -1.0
+          part: real
+        left_0_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_0_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 0
+            lag: 0
+          scale: -1.0
+          part: imag
+        left_1_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_1_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: -1.0
+          part: real
+        left_1_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_1_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 1
+            lag: 0
+          scale: -1.0
+          part: imag
+        left_2_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: 1.0
+          part: real
+        delta_2_real:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 1
+          scale: 1.0
+          part: real
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: -1.0
+          part: real
+        left_2_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: 1.0
+          part: imag
+        delta_2_imag:
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 1
+          scale: 1.0
+          part: imag
+        - factors:
+          - mode: 2
+            conjugate: true
+          - mode: 2
+            lag: 0
+          scale: -1.0
+          part: imag
+      time_blocks: 4
+      time_chunk_samples: 4096
