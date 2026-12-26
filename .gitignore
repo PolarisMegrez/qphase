@@ -88,3 +88,8 @@ site/
 *.env
 .env.*
 *_local.*
+
+# Local research scripts, tests and generated mappings
+/studies/path_information/
+/tests/local/
+/configs/workflows/path_information/*.groups.json
