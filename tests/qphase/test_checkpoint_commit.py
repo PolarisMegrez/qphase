@@ -850,6 +850,7 @@ def test_device_buffers_and_code_objects_are_rejected(tmp_path: Path):
     np.testing.assert_array_equal(snapshot["state"]["sim"]["state"][0], np.zeros(3))
 
 
+@pytest.mark.gpu
 def test_a_real_cupy_array_cannot_be_committed(tmp_path: Path):
     """C3: the GPU array itself, not only the stand-in, is refused."""
     cp = pytest.importorskip("cupy")

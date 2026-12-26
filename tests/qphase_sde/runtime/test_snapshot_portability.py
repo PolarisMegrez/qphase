@@ -153,6 +153,7 @@ def test_the_consumer_checkpoint_payload_round_trips_through_a_store(tmp_path: P
     )
 
 
+@pytest.mark.gpu
 def test_cupy_state_checkpoint_is_host_only(tmp_path: Path):
     """C3: on the GPU backend the checkpoint payload holds host arrays only."""
     pytest.importorskip("cupy")

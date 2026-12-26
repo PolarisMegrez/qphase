@@ -32,14 +32,20 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          # Keep downloaded wheels on this runner across jobs and retries.
+          # Disable only the GitHub cache upload/restore and its post-job prune.
+          enable-cache: false
+          cache-local-path: ${{ runner.tool_cache }}/qphase-uv
 
       - name: Install dependencies
+        timeout-minutes: 15
         # Default dev group on purpose: it pulls qphase[cupy] so the gpu cases
         # can actually run.  Never switch this lane to `--group dev-cpu` --
         # without CuPy the whole lane would skip and still look green.
-        run: uv sync
+        env:
+          UV_HTTP_TIMEOUT: "90"
+          UV_HTTP_RETRIES: "5"
+        run: uv sync --locked
 
       - name: Verify a CUDA device is visible
         # tests/conftest.py skips every gpu-marked case when the device probe
@@ -50,7 +56,7 @@ jobs:
         # the heredoc below would not parse).
         shell: bash
         run: |
-          uv run python - <<'PY'
+          uv run --no-sync python - <<'PY'
           import cupy
 
           count = cupy.cuda.runtime.getDeviceCount()
@@ -65,4 +71,4 @@ jobs:
       - name: Run GPU tests
         # `-m gpu` is exactly the marker set the CPU lanes exclude; the device
         # probe above guarantees the cases are not silently skipped.
-        run: uv run pytest -m gpu
+        run: uv run --no-sync pytest -m gpu

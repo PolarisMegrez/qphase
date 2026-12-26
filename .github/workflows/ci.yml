@@ -31,16 +31,17 @@ jobs:
         # Every CI job installs the CPU-only group: it carries the CLI, GUI,
         # resource packages, docs and test tools without the CUDA stack, so
         # the matrix stays installable on interpreters that have no CuPy
-        # wheel and gpu-marked cases skip through the device probe.
+        # wheel. Use --no-sync below so uv run cannot restore the default
+        # dev group (including CuPy) after this explicit CPU-only sync.
         run: uv sync --no-dev --group dev-cpu
 
       - name: Lint with Ruff
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Type check with MyPy
         # Tests are linted by ruff but not type-checked yet: mypy on tests
         # still reports the registered backlog of 74 errors.
-        run: uv run mypy packages
+        run: uv run --no-sync mypy packages
 
   test:
     # Fast gate: unit tests only, on every supported interpreter.
@@ -65,7 +66,7 @@ jobs:
         run: uv sync --no-dev --group dev-cpu
 
       - name: Run unit tests
-        run: uv run pytest -m "unit and not gpu and not slow"
+        run: uv run --no-sync pytest -m "unit and not gpu and not slow"
 
   integration:
     # Cross-component suite on one interpreter; slow cases stay in `slow`.
@@ -86,7 +87,7 @@ jobs:
         run: uv sync --no-dev --group dev-cpu
 
       - name: Run integration tests
-        run: uv run pytest -m "integration and not gpu and not slow"
+        run: uv run --no-sync pytest -m "integration and not gpu and not slow"
 
   e2e:
     # CLI / workflow end-to-end suite; blocking on pushes to the main branches.
@@ -109,7 +110,7 @@ jobs:
         run: uv sync --no-dev --group dev-cpu
 
       - name: Run end-to-end tests
-        run: uv run pytest -m "e2e and not gpu and not slow"
+        run: uv run --no-sync pytest -m "e2e and not gpu and not slow"
 
   slow:
     # Long-running regression sweep: pushes only, never on pull requests.
@@ -131,4 +132,4 @@ jobs:
         run: uv sync --no-dev --group dev-cpu
 
       - name: Run slow tests
-        run: uv run pytest -m "slow and not gpu"
+        run: uv run --no-sync pytest -m "slow and not gpu"
