@@ -4,9 +4,7 @@ description: Resource Package Contract
 
 # Resource Package Contract
 
-!!! info "Phase 0 contract — qphase 2.0"
-    The `qphase.resource/1` contract is approved and frozen for Phase 1 implementation
-    under `qphase.resources`.
+`qphase.resources` defines the `qphase.resource/1` manifest schema.
 
 A **resource package** is the managed asset unit of QPhase: a Python distribution that
 bundles exactly one execution engine, its plugin classes, data products and public
@@ -17,8 +15,7 @@ The authoritative description of a resource package is its
 **`ResourcePackageManifest`**, not its source tree. Installed wheels are not guaranteed
 to preserve a walkable source layout, so the scheduler, registry, CLI and GUI must be
 able to enumerate a package's assets from the manifest and entry points alone. The
-directory skeleton below is a development and audit convention, checked by contract
-tests and a development-time validator — never a runtime discovery mechanism.
+directory layout below helps package authors check their source tree. Runtime discovery uses the manifest.
 
 ## Resource profiles
 

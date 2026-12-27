@@ -359,8 +359,7 @@ survive an empty chunk, and whether they accept a shorter record.
 
 Every new time analyser must cover at least:
 
-1. an independent full-record NumPy expression of each statistic (§15.1), not
-   only a comparison between two of its own paths;
+1. comparison with an independent NumPy calculation of each statistic over the full record;
 2. the same record under several chunkings — including a chunk of one sample,
    a chunk larger than the record, an empty chunk and a prime length — giving
    identical results;
@@ -652,26 +651,12 @@ Rules that go with it:
   migration or force option, and an old snapshot stays readable: it is refused
   before any integration or product is produced, without being rewritten.
 
-### Private replacement points
+### Example of numerical equivalence
 
-An algebra change inside one provider is a private matter of that provider.
-`models/kernels/cayley_maruyama/_schur3.py` is one such private helper: the
-three-mode complex Schur-complement reduction shared by `kerr_full_3mode` and
-`collective_loss_kerr_3mode`. A qpsgen-backed provider replaces only the
-generated advance body through `QPSGenCayleyCuPyKernel._schur_hook`; every
-other model keeps the generated physics and its pivoted elimination unchanged.
-
-Such a path never trades correctness for speed:
-
-* the reduction is taken only while the amplification of one rounding unit
-  stays below `eps**(1/4)` (the block determinant at preparation, the Schur
-  complement at every step);
-* outside that range the *same* equation is solved from the *same* state and
-  noise with partial pivoting — never by clipping a denominator, redrawing
-  noise or lowering the precision;
-* a system that is singular after pivoting still divides by zero and yields the
-  non-finite state the runtime refuses — with or without `max_state_norm`, and
-  at the end of the batch whether the batch reached its nominal last step or an
-  observer or adaptive clock ended it earlier — before any product exists;
-* the guards, their thresholds and the fallback are covered by directed tests
-  with a conditioning-aware tolerance, stated before the results are measured.
+The `kerr_full_3mode` and `collective_loss_kerr_3mode` models use a Schur
+complement to solve their three-mode linear systems. When the estimated
+amplification of one rounding unit reaches `eps**(1/4)`, the solver uses
+pivoted elimination with the same state, noise and precision. A nonfinite
+state prevents publication of the batch even when `max_state_norm` is unset.
+When optimizing a plugin, compare both paths to an independent solver and
+check state validation on early termination.

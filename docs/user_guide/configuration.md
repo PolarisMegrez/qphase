@@ -215,4 +215,6 @@ scan_runtime:
     gpu_memory_fraction: null
 ```
 
-Checkpointing covers completed scan chunks, not internal SDE time steps.
+The shared checkpoint settings control storage and retention. For SDE jobs,
+choose a supported recovery level in `engine.sde.checkpoint`.
+See the [SDE engine](../api/qphase_sde/engine.md).

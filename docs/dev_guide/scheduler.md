@@ -59,7 +59,7 @@ The scheduler supplies a context containing:
 - `progress`: an engine-facing progress reporter.
 - `cancellation`: a cancellation token reserved for CLI/service clients.
 - `artifacts`: the logical job's `ArtifactStore`.
-- `checkpoints`: a chunk-level `CheckpointStore`.
+- `checkpoints`: the job’s `CheckpointStore`.
 - `artifact_resolver`: the Project-scoped resolver for durable `ArtifactRef`
   inputs.
 
@@ -127,15 +127,15 @@ runs/YYYY/MM/<session-id>/
 
 Checkpoint compatibility is tied to the configuration hash, plugin versions,
 backend, and dtype. Successful jobs remove checkpoints after the final dataset
-is safely stored unless `keep_on_success` is enabled. Current checkpoints cover
-completed scan chunks, not an SDE integrator's intermediate time state.
+is safely stored unless `keep_on_success` is enabled. The engine defines the recovery
+boundary. Pointwise execution can resume at scan chunks. For batch replay
+and supported time snapshots, see the [SDE engine](../api/qphase_sde/engine.md).
 
 ## Planning and Progress
 
 Normal CLI output stays at logical-job granularity: job name, scan shape,
 status, and result directory. Axis and chunk details belong to `--plan` or
-verbose output. Service DTOs expose scan summaries and internal progress events
-for future clients without requiring GUI changes.
+verbose output. Service DTOs expose scan summaries and internal progress events.
 
 Engines report `completed`, `total`, and a natural unit for each stage. Core
 estimates rate and remaining time only within the current `(stage, unit)` scope

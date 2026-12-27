@@ -4,12 +4,8 @@ description: Data Product Contract
 
 # Data Product Contract
 
-!!! info "Phase 0 contract — qphase 2.0"
-    This contract is approved and frozen for Phase 1 implementation under
-    `qphase.data` and `qphase.core.task_profile`; the Phase 1 audit sync
-    (coordinates as typed variables, registry-id artifact references) is a
-    draft under review. The implemented on-disk
-    formats are documented in [Artifact Formats](artifact_formats.md).
+The product interfaces live in `qphase.data` and `qphase.core.task_profile`.
+For persistence, see [Artifact Formats](artifact_formats.md).
 
 QPhase 2.0 replaces the untyped `trajectory + dict[str, Any]` result shape with
 **data products**: typed containers whose axes, variables, uncertainties and provenance
@@ -81,7 +77,7 @@ or domain-specific validators perform numerical checks when required.
 
 ## Spectral quantities
 
-The frozen minimal `SpectralQuantity` set is `fourier_amplitude`,
+The minimum `SpectralQuantity` set is `fourier_amplitude`,
 `power_spectral_density`, `cross_spectral_density` and `coherence`. Spectral products
 must carry the mandatory attribute set: frequency units, orientation, sidedness,
 normalization, window and estimator (all non-empty), plus optional effective degrees
@@ -105,14 +101,11 @@ In-process transfer, session caching and persistence are separate layers:
 
 - `DataHandleProtocol` — an in-process, possibly device-resident buffer backing
   exactly **one variable** of a product: `variable_schema`, `device`, `dtype`,
-  `shape`, `nbytes`, `read_only` and `owner`. The only frozen exchange operation is
-  `materialize(target_device, copy_policy)`; implementations must never perform an
-  implicit device-to-host copy. Zero-copy export descriptors are a later design and
-  are deliberately absent.
+  `shape`, `nbytes`, `read_only` and `owner`. Call `materialize(target_device, copy_policy)`
+  to exchange data. Device-to-host copies require explicit permission.
 - `DataLeaseProtocol` — the consumer-facing lifetime contract (`handle`, `consumer`,
   `scope` of `execution` or `session`, idempotent `release()`). Only the owner closes
-  or reclaims the buffer; consumers only release leases. Pinning/eviction policies are
-  not part of the frozen surface.
+  or reclaims the buffer. Consumers release their leases. The protocol leaves pinning and eviction unspecified.
 - `RuntimeProductBacking` — a product's runtime backing: one handle per schema
   variable, checked by `validate_backing` (missing/extra variables, full variable
   schema identity, dtype and closed-axis shape mismatches are rejected).

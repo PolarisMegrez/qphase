@@ -115,15 +115,9 @@ contracts themselves require a schema or read-model version bump.
   first indexed occurrence is a `conflict` location issue; the artifact row
   stays first-seen.
 
-## Explicit Non-Goals
+## Catalog boundaries
 
-Per the Phase 3 audit, the subsystem deliberately does not:
-
-- introduce Campaign/Study objects;
-- build a second catalog or an archive directory tree;
-- write private annotations into shared truth;
-- grow a generic ORM, event sourcing, or automatic resource scheduling;
-- restore artifact payload hashes;
-- pull Phase 6 worker/GUI-renderer work into this phase;
-- fabricate artifact ids for corrupt files or silently return an empty
-  catalog.
+The catalog indexes existing artifacts. It leaves payloads in their
+original locations and stores private annotations separately. An index
+entry does not verify the payload hash. If a manifest is corrupt, check
+the indexing diagnostics before using the catalog as an inventory.

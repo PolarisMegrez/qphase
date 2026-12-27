@@ -37,10 +37,6 @@ def jobs(
     # ... 实现 ...
 ```
 
-### 可扩展性
-
-虽然核心命令是硬编码的，但 CLI 架构允许未来的可扩展性。注册表系统包含一个 `command` 命名空间，用于从插件动态加载额外的 CLI 子命令。这将允许第三方包使用自定义功能扩展 `qphase` 工具（例如 `qphase plot`、`qphase analyze`）。
-
 ## 与调度器的集成
 
 CLI 充当 `Scheduler` 的轻量客户端。当调用 `qphase run` 时：

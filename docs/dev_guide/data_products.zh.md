@@ -4,11 +4,8 @@ description: 数据产品契约
 
 # 数据产品契约
 
-!!! info "Phase 0 契约 —— qphase 2.0"
-    本页契约已经获批，并冻结供 Phase 1 在 `qphase.data` 与
-    `qphase.core.task_profile` 中实现；Phase 1 审计后的同步（坐标作为带类型变量、
-    注册表 id 形式的 artifact 引用）为复审中的草案。生产 Result 序列化仍只通过
-    qphase 2.0 分阶段迁移修改。已落地的磁盘格式见[工件格式](artifact_formats.md)。
+数据产品接口位于 `qphase.data` 和 `qphase.core.task_profile`。
+持久化格式见[归档格式](artifact_formats.md)。
 
 QPhase 2.0 用**数据产品**取代无类型的 `trajectory + dict[str, Any]` 结果形态：数据产品
 是带类型的容器，其轴、变量、不确定度与 provenance 由机器可读 schema 描述。core 定义
@@ -60,7 +57,7 @@ planning 可以使用 open template，持久化产品不允许。
 
 ## 频域 quantity
 
-冻结的最小 `SpectralQuantity` 集合为 `fourier_amplitude`、`power_spectral_density`、
+基本的 `SpectralQuantity` 集合为 `fourier_amplitude`、`power_spectral_density`、
 `cross_spectral_density` 与 `coherence`。频域产品必须携带强制属性集：频率单位、方向、
 单/双边、normalization、window 与 estimator（均不得为空字符串），以及可选的有效自由
 度。PSD 变量声明 real/nonnegative；cross-spectrum 变量声明 complex 并带 Hermitian
@@ -71,8 +68,7 @@ layout。统计字段显式区分 mean、sample std、SEM 与 independent count�
 core schema **没有** moment-family 字段——该领域语义归资源包所有。`qphase_sde` 定义私有、
 版本化的 `SDEMomentFamilySchema` 描述符（`moment_kind`、`ordering`、固定的 `order` index
 轴与显式正整数 `orders` 列表），嵌入产品的 `attributes`。仅覆盖各阶共享其余维度的矩
-（例如 `moment[scan, order, channel]`）；任意混合秩矩张量明确不在首版 schema 的支持声
-明之内。
+（例如 `moment[scan, order, channel]`）。当前 schema 不支持任意混合秩矩张量。
 
 ## 运行时句柄与 artifact
 
@@ -80,11 +76,10 @@ core schema **没有** moment-family 字段——该领域语义归资源包所�
 
 - `DataHandleProtocol`——进程内、可能驻留设备的 buffer，恰好支撑产品的一个**变量**：
   `variable_schema`、`device`、`dtype`、`shape`、`nbytes`、`read_only` 与 `owner`。
-  唯一冻结的交换操作是 `materialize(target_device, copy_policy)`；实现绝不进行隐式的
-  device-to-host 拷贝。零拷贝导出描述符属于后续设计，刻意不在冻结面内。
+  数据交换使用 `materialize(target_device, copy_policy)`。从设备复制到主机需要显式许可。
 - `DataLeaseProtocol`——面向 consumer 的生命周期契约（`handle`、`consumer`、`scope`
   （`execution` 或 `session`）、幂等的 `release()`）。只有 owner 可以关闭或回收
-  buffer；consumer 只释放 lease。pin/eviction 策略不属于冻结面。
+  buffer，消费者只释放 lease。协议未规定固定和逐出策略。
 - `RuntimeProductBacking`——产品的运行时支撑：每个 schema 变量恰好一个 handle，由
   `validate_backing` 校验（变量缺失/多余、完整 variable schema identity、dtype 与闭合轴
   shape 不符都会被拒绝）。

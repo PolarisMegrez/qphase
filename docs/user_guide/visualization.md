@@ -10,10 +10,8 @@ layer, not an analysis tool: a plotter selects named typed products through the
 colour, and renders it. It never runs an analyser, never reads files by path and
 does not depend on `qphase_sde` or `qphase_cam`.
 
-The same plotter and configuration layer is the intended backend for the Phase 11
-GUI preview (not available yet). Publication figures remain ordinary scripts
-built on top of it, which is also how a highly customised layout is achieved: use
-the plotter for the data-to-graphics conventions, then override the layout.
+For publication figures, use the plotter to map data to graphics and
+adjust the layout in a plotting script.
 
 ## Running the engine
 
@@ -53,9 +51,7 @@ result = engine.run(bundle)  # bundle implements DatasetResultProtocol
 `result.data` is the list of written paths and `result.metadata` only counts
 them. There is no analysis payload and no second serialization: a run persists
 its figures under `output_dir`, and `result.save(path)` is an explicit no-op kept
-because the core `ResultProtocol` requires the method. Whether figures should
-become Artifact attachments instead is a later review item — nothing above
-depends on it.
+because the core `ResultProtocol` requires the method.
 
 ## Styles
 

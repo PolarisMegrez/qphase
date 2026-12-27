@@ -37,10 +37,6 @@ def jobs(
     # ... implementation ...
 ```
 
-### Extensibility
-
-While the core commands are hardcoded, the CLI architecture allows for future extensibility. The Registry System includes a `command` namespace, which is reserved for dynamically loading additional CLI sub-commands from plugins. This will allow third-party packages to extend the `qphase` tool with custom functionality (e.g., `qphase plot`, `qphase analyze`).
-
 ## Integration with Scheduler
 
 The CLI acts as a thin client for the `Scheduler`. When `qphase run` is invoked:

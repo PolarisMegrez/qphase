@@ -1,46 +1,55 @@
 ---
-description: QPhase 发布版本与持久化数据兼容政策
+description: QPhase 2.0 公开接口、数据兼容性与工作流迁移
 ---
 
-# 版本与迁移政策
+# QPhase 2.0 兼容性与迁移
 
-QPhase 发布版本使用 `x.y.z`，同时区分但协调管理 Python/API 兼容性与持久化科学数据兼容性。
+## 公开接口
 
-## Major `x`
+复现 1.x 结果时，请保留原版本和运行环境。QPhase 2.0 不提供 1.x 迁移命令。
+读取归档前请单独核对清单中的格式标识，包版本号与格式编号彼此独立。加载归档会保留源文件原样。
 
-major 版本可以破坏 API、Workflow schema、插件契约和持久化格式。新 major 不承担读取或迁移旧 major
-artifact 的义务；旧 major 的复现依靠其归档 release、环境或 branch，新 runtime 不永久保留兼容代码。
+公开发行包为 `qphase`、`qphase-sde` 和 `qphase-viz`。CAM 仅在工作区提供。
+仓库的 `models/` 目录单独提供项目插件。复现实验还需保留匹配的模型、工作流、输入数据、插件版本和数值环境。
 
-1.x 到 2.x 的迁移工具只用于工作区过渡，不属于稳定 2.x API；项目已在 2.0.0 边界完成迁移与验证，其
-runtime 入口、专用 fixtures 与迁移文档已删除。
+| 使用者 | 2.x 支持范围 |
+|---|---|
+| 研究人员 | 文档列出的 CLI 命令和选项、`qphase.workflow/2` 作业和输入声明、SDE 与 Viz 公开配置、下述产品与归档操作 |
+| Python 应用开发者 | 文档列出的项目发现入口、`qphase.core.workflow.load_workflow`、`SchedulerService` 的规划执行接口、`Scheduler.run` 的公开参数及结果语义 |
+| 插件作者 | [插件协议](protocols.md)、[资源声明](resource_packages.md)、公开配置 schema，以及 `qphase` 入口组下的 `engine.*`、`backend.*`、`analyser.*`、`visualizer.*` 等命名空间 |
 
-## Minor `y`
+队列内部记录、已编译请求的序列化结构、规划对象、缓存布局和内核实现可以调整。
+请编辑 Workflow 声明后重新编译，或通过服务修订允许修改的待执行作业。
+编译时会保留声明快照，之后对原始文档的改动不会更新已提交的任务。
+本地 GUI 所在进程可能加载项目插件代码，请仅打开可信项目。
 
-同一 major 内，公开 Python API 保持向后兼容。持久化数据可以单向演进：新 minor 必须直接读取旧 minor，
-或提供经过验证的单向 migrator；旧 minor 无需读取新 minor 输出。
+通过 `qphase.data.load_products`、`load_bundle`、`save_products` 和文档中的 Dataset、Artifact 契约读写科研结果。
+原样复制已恢复的结果包会保留其 ID。另存选取的扫描点会产生新身份，并记录已发布的直接来源。
+若引用指向的归档已被替换，请重新打开原副本，或取得新结果的引用。
+派生选择涉及私有描述符改写时，需要使用能够处理该描述符的适配器。
 
-minor migrator 保留到下一个 major 发布，可以直接覆盖所有受支持旧 minor，也可以形成经过验证的连续迁移链。
-迁移必须记录源 hash、工具/包版本和 warning，且不得原地修改源 Artifact。
+需要对齐的产品应为参数坐标和底层变量声明一致的单位。已知无量纲可写 `1`。
+先显式换算单位，再比较网格。缩小样本集合时，应基于新集合重新计算依赖它的不确定度。
+轨迹图要求有物理时间坐标，且所选变量自身声明场振幅语义。
+SDE 的 `State` 和 `TrajectorySet` 供底层开发使用。长期归档使用 Artifact 接口。
 
-## Patch `z`
+## 流式执行与检查点迁移
 
-patch 在公共契约层双向兼容：不得增加必填 schema 字段、改变字段含义、修改 hash 算法，或拒绝同一 minor
-其他 patch 中原本合法的数据。安全修复可以拒绝依据冻结契约本来就非法的数据；真正收紧契约必须提升 minor。
+- 原 `save_stride` 对分析网格的作用移至 `analysis_stride`。移除 `keep_traj`，
+  用 `trajectory_output: null` 关闭轨迹发布，或用 `trajectory_output: {stride: 8}` 每八个积分步发布一次。
+  如需让输出与分析共用同一采样间隔，请显式设置两个步幅。
+- 移除 `stream_analysis`。按消费者能力选取 `time_streaming` 的 `"off"`、`"auto"` 或 `"required"`。
+  可直接使用 SDE 注册的 `multitime_observable` 和 `trajectory_statistics` 分析器。
+- 工作区估计使用 `AnalyserWorkspaceRequest.n_channels` 表示解析后输入的通道数，
+  替代 `n_record_modes`。计划读取工具改用等间隔的 `snapshot_grid`，替代 `snapshot_boundaries`。
+- 已发布结果可独立于检查点读取。恢复计算要求插件版本一致，并通过数值身份和协议校验。
+  旧 `chunk-N.pkl` 检查点请保留原环境。CuPy 支持批次重放，精确时间快照要求 NumPy 和支持恢复的消费者及观察器。
+  详见 [SDE 引擎](../api/qphase_sde/engine.md)。
 
-## Schema 版本
+## 迁移 PSD 与 Allan 测量配置
 
-包版本与 schema 版本不是同一个编号。持久化契约使用独立 ID，例如 `qphase.product/1`、
-`qphase.artifact/4`、`npz/3` 与 `qphase_sde.provenance/1`。schema 修改属于 patch、minor 还是 major，取决于
-兼容性影响，而不是与包版本数字对应。
-
-迁移工具只能通过显式命令或维护工具运行。Artifact loader 不静默重写数据，普通插件发现也不导入旧 major
-兼容层。
-
-## Wave 6D 破坏性变更（qphase_sde 2.0）
-
-Wave 6D 迁移重构了 `qphase_sde` 的 PSD/Allan 测量配置、typed 输入 requirement 名称与
-product provenance 属性。所有配置模型均为 `extra="forbid"`，被删除的键会直接触发校验错误，
-且不保留双键兼容。
+升级 SDE 工作流时，请同时更新测量配置和输入绑定。分析器会拒绝已移除的配置键。
+读取产品元数据的程序还需更新生产者属性名并核对变量单位。
 
 1. **PSD/Allan `measurement` union。** `PsdAnalyserConfig` 与 `AllanVarianceConfig`
    删除了顶层 `kind`/`modes` 键，改为严格判别的 `measurement` union。PSD 取

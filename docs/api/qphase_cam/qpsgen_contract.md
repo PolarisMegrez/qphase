@@ -1,24 +1,16 @@
 # qpsgen Integration Contract
 
-`qphase_cam` uses qpsgen as its symbolic dynamics and exact-reduction provider.
-qpsgen remains a separately distributed project. QPhase must not copy its source
-into `packages/` or depend on qpsgen implementation modules.
+`qphase_cam` uses the public qpsgen API for symbolic dynamics and exact reduction.
 
 ## Supported Runtime
 
-The reviewed contract is:
+The workspace CAM package requires `qpsgen>=0.5.1,<0.6` and uses the following interfaces.
 
-- qpsgen release series: `0.5.x`
 - model schema: `2.0`
 - moment dynamics API: `1.0`
 - reduction API: `1.1`
 - state layouts: `hermitian-declared-index-v1` and
   `hermitian-normal-anomalous-declared-index-v2`
-
-The committed workspace and published QPhase packages resolve the declared
-`qpsgen>=0.5,<0.6` dependency from the package index. Contributors developing
-both repositories together may temporarily install qpsgen in editable mode,
-but must not commit a local path override.
 
 ## Model Provider
 
@@ -83,20 +75,3 @@ not partition rejections: `materialization_failures` records them by `chart_id`
 and `manifest()` reports `materialization_failure_count`.
 Search covers regular affine-elimination branches only. Singular branches are
 not implied to be absent when coverage is exhaustive.
-
-## Change Procedure
-
-When qpsgen changes its public API:
-
-1. Change qpsgen's package version and the relevant schema/API version constant.
-2. Update and run `tests/qphase_cam/test_qpsgen_contract.py` against that qpsgen
-   revision. An unexplained compatibility-test failure blocks integration.
-3. Run `uv run python tools/generate_qpsgen_api_snapshot.py` and review the new
-   source revision, signatures, and fields in `reports/qpsgen_api_snapshot.md`.
-4. Update `QPSGenDynamicsAdapter` first, then this document. Solver and
-   postprocessor code must continue to use only the adapter.
-5. Run `uv run pytest tests/qphase_cam` before accepting the new contract.
-
-The snapshot is diagnostic evidence, not a substitute for executable
-compatibility tests. Do not loosen version checks merely to accept a new qpsgen
-revision.

@@ -4,10 +4,7 @@ description: qphase 2.x 的 artifact 与资源格式
 
 # Artifact 格式
 
-!!! note "当前 v4 格式"
-    本页描述已批准的 v4 artifact 与 NPZ 3.x 契约。实际行为以
-    `qphase.data` 与 `qphase_sde` 下的实现为准。本页是[数据产品契约](data_products.md)
-    的格式层配套文档。
+本页介绍[数据产品](data_products.md)在 Artifact v4 和 NPZ 3.x 中的存储格式。
 
 qphase 2.x 的 artifact 是一个**目录**：一个 `artifact_manifest.json` 加上
 由已注册存储 adapter 写入的 payload 文件。参考实现 `npz/3` adapter 为每个
@@ -89,8 +86,7 @@ descriptor，随后原子地移动到最终文件名，manifest 最后通过原�
 
 当前 scheduler 把每个 Job 目录作为有且仅有一个主 bundle artifact 的根目录。
 Job 日志、配置快照和导出的 CSV 不属于 artifact payload，除非 manifest 显式引用
-它们。未来的多 artifact 布局可以在 Job 下建立独立 artifact 根目录，但必须保持
-本页定义的 manifest 契约。
+它们。
 
 - `save_products(directory, products, *, provenance=None, parents=(),
   artifact_id=None, shard_target_bytes=..., bundle=None, layout="sharded",
@@ -134,10 +130,8 @@ Job 日志、配置快照和导出的 CSV 不属于 artifact payload，除非 ma
 解析后的对象，其他 media type 返回原始 `bytes`。读取未声明的名称会抛
 出 `ArtifactNotFoundError`。
 
-附件是证据通道而不是数据通道：只承载配置快照、人类可读的导出表
-（CSV/JSON）和无法纳入当前 schema 的迁移证据。新 producer 必须输出
-typed product，不得借附件逃避 product schema——grouped peaks、carrier、
-ridge 等结构化结果已在 Phase 5 排期为 typed product。
+附件可用于保存配置快照、供人阅读的导出表（CSV 或 JSON）和迁移记录。
+峰组、载频估计和谱脊等结构化结果应作为带类型的产品发布，方便下游程序校验其 schema。
 
 ## SDE 数据产品
 

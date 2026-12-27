@@ -124,8 +124,7 @@ shadow 两者。被 shadow 的 tag 在 API 中仍带 provenance 可见，但默�
 
 `lifecycle` 从不继承——它描述对象本身。policy 允许时 `retention` 从
 session 传给 occurrence,occurrence 也可以在本地覆盖。设置 session 的
-retention 时会把 policy 的继承开关一并冻结，之后的 policy 修改不会重新
-裁决历史；在此契约之前写入的 session 回退当前 policy，由 Phase 4 迁移回填。
+retention 时，继承开关会一并保存。缺少该字段的旧 session 使用当前 policy。
 
 ## Lifecycle 与 Retention
 
@@ -221,6 +220,5 @@ identity 的两处 occurrence facet 不一致）。`qphase project reindex` 会�
 
 ## 迁移边界
 
-1.x 到 2.x 的 major 迁移已完成：迁移命令与兼容层已在 2.0.0 边界移除。
-复现旧 major 的数据需使用其归档发布、环境或分支——见
-[版本与迁移策略](../dev_guide/versioning.zh.md)。
+复现 1.x 的结果时，请使用原有版本与运行环境。公开接口与工作流变化见
+[QPhase 2.0 兼容性与迁移](../dev_guide/versioning.zh.md)。

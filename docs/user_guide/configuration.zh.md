@@ -160,4 +160,4 @@ view，并可使用 `select` 与 `group_by`。字符串 `input` 与 `aggregate_i
 保持严格，已知小节内部的未知键始终报错。`qphase config reset --system`
 可重写用户文件、去掉这些废弃键。
 
-checkpoint 只覆盖已完成的 scan chunk，不覆盖 SDE 内部时间步。
+共享检查点配置控制存储与保留策略。SDE 作业还需在 `engine.sde.checkpoint` 中选择支持的恢复等级，详见 [SDE 引擎](../api/qphase_sde/engine.md)。

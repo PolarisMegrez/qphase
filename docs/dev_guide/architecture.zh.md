@@ -97,7 +97,7 @@ runs/YYYY/MM/<session-id>/
 和领域后处理属于资源包。只有至少两个资源包需要同一个领域无关契约时，才应把能力
 加入 core。
 
-## Phase 2 核心边界
+## 核心执行边界
 
 `core/job_runner.py` 是单个逻辑 Job 的唯一执行边界：它负责解析后的插件实例化、
 `ExecutionContext`、Engine 调用、map view、进度适配、快照和 Job 级错误转换。
@@ -108,6 +108,5 @@ ExecutionManager 将低频生命周期记录保存到 Project 内的 `.qphase/ex
 interrupted failure，不伪造数值积分状态恢复。
 
 Artifact-backed Dataset 必须由调用方显式传入 `ArtifactResolver`。Project 运行路径
-使用 Project-scoped resolver，不依赖进程级默认绑定。当前本地插件由应用进程在编译
-前发现并导入。QPhase 尚未提供独立 worker 或同进程多 Project 模块隔离，这两项能力
-留待 Global Phase 6；在此之前，一个应用进程应只使用一个 Project 的本地插件集合。
+使用 Project-scoped resolver，不依赖进程级默认绑定。应用进程在编译前导入项目插件。
+同一进程内的模块命名空间由各项目共享。请仅打开可信项目，为使用本地插件的不同项目分别启动进程。

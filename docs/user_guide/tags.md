@@ -135,9 +135,7 @@ in the API but are hidden from default listings and do not match queries.
 `lifecycle` never inherits — it describes the object itself. `retention`
 flows from session to occurrence when the policy allows it, and an occurrence
 can override it locally. Setting a session's retention freezes the policy's
-inherit switch with it, so later policy edits never re-decide history;
-sessions written before this contract fall back to the current policy until
-the Phase 4 migration backfills them.
+inherit switch with it. Sessions without a stored switch use the current policy.
 
 ## Lifecycle and Retention
 
@@ -237,7 +235,6 @@ artifact identity disagree on its facets). Issues are listed by
 
 ## Migration Boundary
 
-The 1.x-to-2.x major migration is complete: the migration commands and
-compatibility shims were removed at the 2.0.0 boundary. Reproducing data from
-an older major uses its archived release, environment or branch — see
-[Versioning and Migration Policy](../dev_guide/versioning.md).
+Use the archived release and environment to reproduce 1.x results.
+For supported interfaces and workflow changes, see
+[QPhase 2.0 compatibility and migration](../dev_guide/versioning.md).

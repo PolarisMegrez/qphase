@@ -135,7 +135,7 @@ integrator:
   tol: 1e-5  # Enables adaptive stepping with target error 1e-5
 ```
 
-**Note**: Even with adaptive stepping, the engine will interpolate the results to save data at fixed intervals defined by `dt` and `return_stride`. This ensures that your output data is always on a regular time grid, simplifying analysis.
+**Note**: With adaptive stepping, the engine interpolates onto regular grids. Analysis samples are spaced by `dt × analysis_stride`. If you publish trajectories, their samples are spaced by `dt × trajectory_output.stride`.
 
 **Limitation**: Adaptive stepping does not support resource-partitioned execution. The error-controlled time grid is shared across the whole fused ensemble, so the planner rejects `adaptive` combined with trajectory batching (`trajectory_batching: required`, or an explicit `trajectory_batch_size` below `n_traj`) and with any scan tiling forced by the resource budget. `auto` therefore only tries the whole ensemble as one batch and one tile, and accepts it when the budget admits it. An adaptive job must fit the budget as a single batch and a single scan tile; unlike fixed-step runs, results are not guaranteed to be invariant under repartitioning.
 
@@ -423,8 +423,7 @@ disabled unless the full coordinate trajectory is required. The analyser
 declares this host/full-record requirement and its workspace to the planner.
 Its internal coherence, Allan, block-spectrum, projection, and stationarity
 children share one host trajectory and one lazily built canonical-coordinate
-array; they are not scheduler jobs. Time-streaming diagnostics remain future
-work.
+array. The scheduler treats them as part of the analyser. These diagnostics require materialized input.
 
 For production Allan scans, prefer `analyser.allan_variance` over enabling the
 Allan child inside `trajectory_diagnostics`. A downstream

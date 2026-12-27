@@ -131,10 +131,10 @@ PyYAML 会把裸写的 `off` 解析为布尔 `False`，因此枚举会拒绝布�
 | :-- | :-- | :-- |
 | `moment_statistics`、`trajectory_statistics`、`quadratic_moments`、`coherence_matrix`、`coherence_carrier`、`multitime_observable`、`observable_transform` | 支持 | 可逐块规划与执行，包括单扫描点、单轨迹批次。 |
 | `psd`、`allan_variance`、`trajectory_diagnostics` 以及需要完整时间轴（含原始场输入）的其他分析器 | 不支持 | 给出定位明确的 `no_time_streaming` / `materialized_time_axis` 阻断；`required` 在规划期失败，`auto` 对整图回退。 |
-| 推进过程中发布 `trajectories` 或块内变换输出 | V1 拒绝 | `missing_incremental_writer`：内置 `npz/3` 声明 `incremental_write = false`。保持 `trajectory_output: null`，只发布有界统计。 |
+| 推进过程中发布 `trajectories` 或块内变换输出 | 拒绝 | `missing_incremental_writer`：内置 `npz/3` 声明 `incremental_write = false`。保持 `trajectory_output: null`，只发布有界统计。 |
 | observer | 仅当声明有界状态与载荷（`FirstPassageObserver`） | `unbounded_observer_state` 阻断 `required`；可能提前停止批次的 observer 会阻断依赖分段的归约（`unknown_length_with_early_stop`）。 |
-| 自适应步长 | 拒绝 | `adaptive_stepping`；V1 不会静默改成固定网格。 |
-| `mode: analyze` | `required` 拒绝 | 上游记录已存在，V1 没有对文件输入的时间分块路径。 |
+| 自适应步长 | 拒绝 | `adaptive_stepping`；引擎保留指定的步进方式。 |
+| `mode: analyze` | `required` 拒绝 | 上游记录已存在，文件输入不支持按时间分块。 |
 
 两套内存量纲分开报告、绝不相加：设物理轨迹批次 `B`、块容量 `U`、已记录复模式数
 `D`、完整有效样本数 `N`、全状态样本数 `S`，流式工作集为 `O(B · U · D)`（另加
@@ -177,8 +177,8 @@ RNG 算法与逻辑分组、后端限制、执行布局（tile/batch/chunk 几�
 下一工作单元、已完成扫描片的 compact products 引用（同一存储里的内容寻址键，
 加载时校验存在性、数组形状与区间不重叠）、未完成扫描片的轨迹归约器状态。恢复时
 重建导出索引、临时缓冲与编译对象，不持久化设备指针、闭包或 stream；区间重叠、
-数量不符、标签或形状不一致、科学配置或执行布局改变都会被拒绝（V1 保守拒绝改变
-tile/batch/chunk 几何的恢复）。允许改变的只有不进入科学指纹的设置：`system.reporting`、
+数量不符、标签或形状不一致、科学配置或执行布局改变都会被拒绝。恢复时须保持
+tile、batch 和 chunk 的划分不变。允许改变的只有不进入科学指纹的设置：`system.reporting`、
 `system.logging`、`system.scan_runtime.checkpoint`、存储布局设置以及 `save`/`tags` 之类的装饰性字段。
 
 ```yaml

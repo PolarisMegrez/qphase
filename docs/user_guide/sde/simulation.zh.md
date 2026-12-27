@@ -113,7 +113,7 @@ integrator:
   tol: 1e-5  # 启用自适应步进，目标误差设为 1e-5
 ```
 
-**注意**：即使启用了自适应步进，引擎也会对结果进行插值，以按照 `dt` 和 `return_stride` 定义的固定间隔保存数据。这确保了输出数据始终位于规则的时间网格上，便于后续分析。
+**注意**：使用自适应步进时，引擎将结果插值到规则采样网格。分析采样间隔为 `dt × analysis_stride`，另存轨迹的间隔由 `dt × trajectory_output.stride` 决定。
 
 **限制**：自适应步进暂不支持资源分区执行。误差控制的时间网格在整个融合 ensemble 上共享，因此 planner 会拒绝 `adaptive` 与 trajectory 分批（`trajectory_batching: required`，或显式小于 `n_traj` 的 `trajectory_batch_size`）的组合，也会拒绝资源预算被迫划分的 scan tile；`auto` 只尝试整批整片，预算容纳就通过。自适应任务必须能以单 batch、单 scan tile 放入预算；与固定步长运行不同，其结果不保证在重新分区后保持不变。
 
@@ -221,8 +221,7 @@ Allan 方差、无重叠 block 统计与频谱、平稳性判据，以及可选�
 但不会改变积分后端。除非确实需要完整坐标轨迹，否则应保持
 `matrix_projection_keep_coordinates: false`。该 analyser 已向 planner 声明主机执行、
 完整轨迹需求与 workspace；其 coherence、Allan、block spectrum、矩阵投影和平稳性
-内部 child 共享一次主机物化与规范坐标构造，并不成为 scheduler job。时域流式诊断仍
-属于后续工作。
+内部子任务共享一次主机物化与规范坐标构造，均由分析器执行。这些诊断需要物化输入。
 
 生产级 Allan 扫描应优先使用 `analyser.allan_variance`，而不是开启
 `trajectory_diagnostics` 内部的 Allan child。下游 `analyser.allan_scaling` job 可在不保存

@@ -613,9 +613,8 @@ cross-chunk state is two counters and the staged observable definition; the
 chunk temporaries are billed by the delivery capacity. The output dtype is the
 real projection of the input stream dtype (`complex64 -> float32`,
 `complex128 -> float64`) and a real input stream is refused by the declaration.
-Publishing the intermediate series would need an incremental writer which V1
-does not have, so the planner blocks it (`required` fails, `auto` falls back to
-the materialized reference path).
+The bundled NPZ writer cannot publish the intermediate series incrementally.
+If you request it, `required` fails and `auto` falls back to materialization.
 
 ## `multitime_observable`
 
@@ -674,9 +673,8 @@ memory, so `chunk_size < L`, an empty chunk and a first chunk without an anchor
 are all legal. It does not need the final record length, so it accepts an early
 stop (a stopped stream emits the anchors it completed). The transform itself
 emits no typed product on the streamed path: its views are handed to its
-successors, and publishing the series would need an incremental writer, which
-V1 does not have — the planner refuses that and `auto` falls back to the
-materialized path.
+successors. Publishing the series requires an incremental writer.
+With the bundled NPZ writer, `auto` falls back to materialization.
 
 ## `trajectory_statistics`
 
@@ -723,9 +721,9 @@ prepends the `scan` axis.
 * **Integral** = sample sum x `h`, where `h` is the real spacing of the reduced
   stream (`dt` in the product).
 * **`time_covariance`** is the per-trajectory covariance along time with the
-  valid sample count as divisor (`ddof = 0`), accumulated by the pairwise merge
-  of §7.3 (`n = n1 + n2`, `d = m2 - m1`, `m = m1 + d n2 / n`,
-  `S = S1 + S2 + d dᵀ n1 n2 / n`) so the between-chunk mean difference is
+  valid sample count as divisor (`ddof = 0`). The pairwise merge
+  uses `n = n1 + n2`, `d = m2 - m1`, `m = m1 + d n2 / n`,
+  and `S = S1 + S2 + d dᵀ n1 n2 / n`, so the between-chunk mean difference is
   preserved instead of being averaged away.
 * **`ensemble_sem`** and **`ensemble_covariance`** use the per-trajectory mean
   as one observation and `ddof = 1`; a single trajectory keeps `NaN` — an
@@ -824,9 +822,9 @@ stationary recovery after stochastic perturbations. It is not, by itself, the
 one-time relaxation from the configured initial condition. A nonzero engine
 `t0` removes that initial transient before this analyser and the PSD run.
 
-The first implementation materializes each supplied trajectory ensemble on the
-host and does not provide online trajectory-batch aggregation. Use it for
-reduced diagnostic jobs; streaming accumulation is reserved for a later phase.
+The analyser materializes the supplied trajectory ensemble on the host.
+Keep diagnostic jobs small enough to fit in host memory. Online aggregation
+across trajectory batches is unsupported.
 
 ## `allan_variance`
 

@@ -4,9 +4,7 @@ description: 资源包契约
 
 # 资源包契约
 
-!!! info "Phase 0 契约 —— qphase 2.0"
-    本页 `qphase.resource/1` 契约已经获批，并冻结供 Phase 1 在 `qphase.resources` 中实现。
-    生产 discovery 与 execution 路径仍只通过 qphase 2.0 分阶段迁移修改。
+`qphase.resources` 定义了 `qphase.resource/1` 资源清单格式。
 
 **资源包**是 QPhase 的可管理资产单元：一个 Python 发行包，恰好打包一个执行 engine、
 其插件类、数据产品与公开契约。`qphase_sde` 与 `qphase_cam` 都是资源包；`qphase_viz`
@@ -14,8 +12,7 @@ description: 资源包契约
 
 资源包的权威描述是其 **`ResourcePackageManifest`**，而不是源码树。安装后的 wheel 不保证
 保留可遍历的源码布局，因此 scheduler、registry、CLI 与 GUI 必须仅凭 manifest 与 entry
-points 枚举包资产。下述目录骨架是开发与审计约定，由 contract test 与开发期 validator
-检查——绝不是运行期发现机制。
+points 枚举包资产。下述目录布局便于资源包作者检查源码结构。运行时通过清单发现资源。
 
 ## 资源 profile
 
@@ -82,7 +79,7 @@ schema 可导入）。Project、session 与 artifact manifest 保持独立 schem
 ## 发现与 overlay
 
 资源包在现有 `qphase` entry-point group 中以 `resource.<id>` 注册其 manifest；core 不
-增加平行的 discovery group。`qphase list/show/config` 与未来 GUI 只消费 catalog。
+增加平行的 discovery group。`qphase list/show/config` 与 GUI 通过 catalog 查询资源。
 
 Project-local 与第三方 concrete plugins 作为 **catalog overlay** 注册到资源 manifest
 声明的插件类；它们不写回 manifest，也不要求采用完整资源包骨架。overlay provenance

@@ -101,14 +101,7 @@ description: Catalog、identity 与 annotation 开发契约
 - 同一 artifact 的后续 occurrence 若 identity facet 与首个已索引 occurrence
   不一致，记为 `conflict` location issue;artifact 行保持首个所见。
 
-## 明确不做
+## 目录索引的范围
 
-按 Phase 3 审计，本子系统明确不做：
-
-- 引入 Campaign/Study 对象；
-- 建立第二个 catalog 或 archive 目录树；
-- 把私有 annotation 写入共享真值；
-- 实现通用 ORM、event sourcing 或自动资源调度；
-- 恢复 artifact payload hash;
-- 把 Phase 6 的 worker/GUI renderer 工作提前到本阶段；
-- 为损坏文件制造 artifact id，或静默返回空 catalog。
+Catalog 为已有归档建立索引，数据文件保留在原处，私有标注单独保存。
+索引条目不能证明数据文件的哈希已经过校验。清单损坏时，请先查看索引诊断信息，再核对归档清单。

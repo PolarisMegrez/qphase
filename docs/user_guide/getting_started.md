@@ -13,12 +13,18 @@ needed by the Project. From this monorepo:
 git clone https://github.com/PolarisMegrez/qphase.git
 cd qphase
 uv sync
+source .venv/bin/activate  # PowerShell: .\.venv\Scripts\Activate.ps1
 ```
 
 ## Create A Project
 
+The example below uses the project-local `vdp_2mode` plugin. From the
+repository root, copy the model directory into the new project, including
+`.qphase_plugins.yaml`. Use the active environment's Python and CLI.
+
 ```bash
 qphase project init my-research --name "My Research"
+python -c "import shutil; shutil.copytree('models', 'my-research/models', dirs_exist_ok=True)"
 cd my-research
 qphase project show
 ```
@@ -59,6 +65,7 @@ jobs:
         dt: 0.01
         n_traj: 16
         seed: 42
+        trajectory_output: {stride: 1}
         ic: [["1.0+0.0j", "0.0+0.0j"]]
     backend:
       numpy: {float_dtype: float64}

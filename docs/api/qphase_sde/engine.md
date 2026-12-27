@@ -157,10 +157,10 @@ segmenting a truncated record.
 | :-- | :-- | :-- |
 | `moment_statistics`, `trajectory_statistics`, `quadratic_moments`, `coherence_matrix`, `coherence_carrier`, `multitime_observable`, `observable_transform` | Supported | Can be planned and executed chunk by chunk, including a single scan point and a single trajectory batch. |
 | `psd`, `allan_variance`, `trajectory_diagnostics` and other analysers that need the complete time axis (including raw field input) | Not supported | A located `no_time_streaming` / `materialized_time_axis` blocker; `required` fails at planning time, `auto` falls back for the whole graph. |
-| Publishing `trajectories` or an intermediate transform output while advancing | Refused in V1 | `missing_incremental_writer`: the shipped `npz/3` provider declares `incremental_write = false`. Keep `trajectory_output: null` and publish the bounded statistics. |
+| Publishing `trajectories` or an intermediate transform output while advancing | Refused | `missing_incremental_writer`: the shipped `npz/3` provider declares `incremental_write = false`. Keep `trajectory_output: null` and publish the bounded statistics. |
 | Observers | Only when the observer declares a bounded state and payload (`FirstPassageObserver`) | `unbounded_observer_state` blocks `required`; an observer that can stop a batch early blocks segmented reductions (`unknown_length_with_early_stop`). |
-| Adaptive stepping | Refused | `adaptive_stepping`; V1 never silently converts it to a fixed grid. |
-| `mode: analyze` | Refused for `required` | The upstream record already exists; no time-chunked path over file input exists in V1. |
+| Adaptive stepping | Refused | `adaptive_stepping`; the engine keeps the requested stepping mode. |
+| `mode: analyze` | Refused for `required` | The upstream record already exists; file input does not support time chunking. |
 
 The two memory orders of magnitude are reported separately and are never
 added: for a physical trajectory batch `B`, chunk capacity `U`, recorded complex
@@ -221,8 +221,8 @@ trajectory reducer state of the tile in progress. A restore rebuilds derived
 indices, temporary buffers and compiled objects; device pointers, closures and
 streams are never persisted. Overlapping intervals, a wrong count, mismatched
 labels or shapes, and a changed scientific configuration or execution layout
-are refused (V1 refuses a resume that changes the tile, batch or chunk
-geometry). Only settings outside the scientific fingerprint may change:
+are refused. Keep tile, batch and chunk sizes unchanged when resuming.
+Only settings outside the scientific fingerprint may change:
 `system.reporting`, `system.logging`, `system.scan_runtime.checkpoint`, the
 storage layout settings and cosmetic job fields such as `save` or `tags`.
 

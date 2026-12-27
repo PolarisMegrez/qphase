@@ -8,8 +8,7 @@ description: 用 qphase_viz 渲染 typed product
 `DatasetResultProtocol` 契约选取具名 typed product,决定哪个数组成为哪个轴、线或颜色,然后渲染。
 它不运行 analyser、不按路径读文件,也不依赖 `qphase_sde` 或 `qphase_cam`。
 
-同一套 plotter 与配置层也规划为 Phase 11 GUI 预览的后端(当前尚不可用)。出版图仍是建立在它之上的
-普通脚本,这也是高度定制版面的做法:用 plotter 保证"数据到图形"的约定,再覆盖版面。
+制作出版插图时，可以用 plotter 统一数据到图形的映射，再用绘图脚本调整版面。
 
 ## 运行 engine
 
@@ -47,7 +46,7 @@ result = engine.run(bundle)  # bundle 实现 DatasetResultProtocol
 
 `result.data` 是写出的文件路径列表,`result.metadata` 只记录数量。结果里没有分析载荷,也没有第二份
 序列化:一次运行把图持久化在 `output_dir` 下,`result.save(path)` 只是 core `ResultProtocol`
-要求的方法,是显式的 no-op。图件是否改为 Artifact attachment 属后续评审项,上述用法不依赖它。
+要求的方法，调用时不再写入文件。
 
 ## 样式
 

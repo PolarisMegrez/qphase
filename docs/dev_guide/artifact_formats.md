@@ -4,11 +4,8 @@ description: Artifact and resource formats of qphase 2.x
 
 # Artifact Formats
 
-!!! note "Current v4 format"
-    This page describes the approved v4 artifact and NPZ 3.x contracts. The
-    authoritative behavior is the implementation under `qphase.data` and
-    `qphase_sde`. It is the format-level companion of the [Data Product
-    Contract](data_products.md).
+This page describes the on-disk representation of [data products](data_products.md)
+in Artifact v4 and NPZ 3.x.
 
 A qphase 2.x artifact is a **directory**: one `artifact_manifest.json` plus
 payload files written by a registered storage adapter. The reference `npz/3`
@@ -102,9 +99,7 @@ payload path when no validated prior manifest owns it.
 
 The current scheduler treats each Job directory as the root of exactly one
 primary bundle artifact. Job logs, configuration snapshots and exported CSVs
-are not artifact payload unless the manifest references them. A future
-multi-artifact layout may place separate artifact roots below the Job, but it
-must preserve the manifest contracts defined here.
+are part of the artifact payload only when referenced by its manifest.
 
 - `save_products(directory, products, *, provenance=None, parents=(),
   artifact_id=None, shard_target_bytes=..., bundle=None, layout="sharded",
@@ -166,12 +161,10 @@ escapes), `application/json` attachments are returned parsed, and every
 other media type yields raw `bytes`. Reading an undeclared name raises
 `ArtifactNotFoundError`.
 
-Attachments are an evidence channel, not a data channel: they carry
-configuration snapshots, human-readable export tables (CSV/JSON) and
-migration evidence that cannot be typed into the current schema. New
-producers must emit typed products instead of using attachments to evade
-product schemas — grouped peaks, carrier, ridge and similar structured
-results are scheduled as typed products in Phase 5.
+Use attachments for configuration snapshots, human-readable exports
+(CSV or JSON) and migration evidence. Publish structured results such as
+peak groups, carrier estimates and ridges as typed products so consumers
+can validate their schemas.
 
 ## SDE data products
 

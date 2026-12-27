@@ -86,5 +86,4 @@ reproducibility. See [Tags & Catalog](tags.md).
 
 The GUI does not yet provide multi-user authentication, public network serving,
 multi-Execution resource scheduling, plugin hot reload, SDE time-step
-checkpointing, or online FFT. These are explicit
-future capabilities, not hidden behaviors of the current API.
+checkpointing, or online FFT.

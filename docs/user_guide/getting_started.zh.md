@@ -12,12 +12,17 @@ QPhase 需要 Python 3.11 或更高版本。在本 monorepo 中执行：
 git clone https://github.com/PolarisMegrez/qphase.git
 cd qphase
 uv sync
+source .venv/bin/activate  # PowerShell: .\.venv\Scripts\Activate.ps1
 ```
 
 ## 创建 Project
 
+下文示例使用项目插件 `vdp_2mode`。在仓库根目录运行以下命令，把含有
+`.qphase_plugins.yaml` 的模型目录复制到新项目。请使用已激活环境中的 Python 与 CLI。
+
 ```bash
 qphase project init my-research --name "My Research"
+python -c "import shutil; shutil.copytree('models', 'my-research/models', dirs_exist_ok=True)"
 cd my-research
 qphase project show
 ```
@@ -57,6 +62,7 @@ jobs:
         dt: 0.01
         n_traj: 16
         seed: 42
+        trajectory_output: {stride: 1}
         ic: [["1.0+0.0j", "0.0+0.0j"]]
     backend:
       numpy: {float_dtype: float64}

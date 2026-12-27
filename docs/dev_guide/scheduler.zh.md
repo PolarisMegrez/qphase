@@ -54,7 +54,7 @@ scheduler 提供的 context 包含：
 - `progress`：供 engine 报告内部进度的接口。
 - `cancellation`：预留给 CLI/service 客户端的取消令牌。
 - `artifacts`：当前逻辑 job 的 `ArtifactStore`。
-- `checkpoints`：chunk 级 `CheckpointStore`。
+- `checkpoints`：当前作业的 `CheckpointStore`。
 
 推荐的 engine 签名为：
 
@@ -111,21 +111,20 @@ runs/<session-id>/
 `artifact_manifest.json` 记录 product schema、bundle 描述符、provenance、物理布局、payload 文件与存储适配器 id。`per_point` 是解析为按字节目标分块的遗留别名，所有文件仍位于同一个逻辑 job 目录。
 
 checkpoint 兼容性绑定配置 hash、插件版本、backend 与 dtype。最终 dataset 成功
-保存后，除非启用 `keep_on_success`，否则清理 checkpoint。当前 checkpoint 只覆盖
-已完成 scan chunk，不覆盖 SDE 积分器的中间时间状态。
+保存后，除非启用 `keep_on_success`，否则清理 checkpoint。恢复边界由引擎定义。
+逐点执行可按扫描块恢复。批次重放和时间快照的适用条件见 [SDE 引擎](../api/qphase_sde/engine.md)。
 
 ## Plan 与进度
 
 正常 CLI 只显示逻辑 job、scan shape、状态和结果目录。轴与 chunk 细节只在
-`--plan` 或 verbose 输出中展示。service DTO 已提供 scan summary 与内部进度事件，
-供未来客户端使用，本轮不要求 GUI 改动。
+`--plan` 或 verbose 输出中展示。服务接口提供扫描摘要与内部进度事件。
 
 engine 按 stage 报告 `completed`、`total` 和自然工作单位。core 经过短暂
 warm-up 后，仅在当前 `(stage, unit)` 范围内估算速率和剩余时间；stage 切换会
 重置估算器。总量未知时只显示 elapsed，不会根据异构 job 外推 workflow ETA；
 workflow 层只显示已完成逻辑 job 数。
 
-## Phase 2 执行边界
+## 执行边界
 
 Scheduler 执行 `CompiledWorkflow.topological_order`，而不是直接按 YAML 中的 Job
 排列。`input` 与 `depends_on` 都会参与依赖失败传播；上游失败或被跳过时，下游
@@ -136,9 +135,8 @@ Job 标记为 `skipped_dependency`，不会启动 Engine。
 队列前会保存 resolved compiled request，恢复时不重新读取 Project defaults。
 
 Artifact 引用的 materialize 必须显式提供 resolver；执行上下文提供当前 Project 的
-resolver。当前本地插件由应用进程在编译前发现并导入。QPhase 尚未提供独立 worker
-或同进程多 Project 模块隔离，这两项能力留待 Global Phase 6；在此之前，一个应用
-进程应只使用一个 Project 的本地插件集合。
+resolver。应用进程在编译前导入本地插件，各项目共享进程内的模块命名空间。
+请仅打开可信项目，并为使用本地插件的不同项目分别启动进程。
 
 对于 `input.mode=map`，scheduler 只按已完成 view 计数。子 engine 的进度作为
 map stage 的 verbose status 暴露，避免大型 dataset 为每个 point 产生独立终端流。
