@@ -80,10 +80,14 @@ jobs:
       g_ab: 4.0
       g_ac: 0.1
       g_bc: 2.0
+  input_bindings:
+    psd: {signal: input.trajectories}
   analyser:
     psd:
-      modes: [0, 1, 2]
-      kind: complex
+      measurement:
+        complex_field:
+          channels: [0, 1, 2]
+          representation: complex
       convention: symmetric
       expected_freq_max: 9.0
       estimator: {periodogram: {fft_chunk_trajectories: 16}}

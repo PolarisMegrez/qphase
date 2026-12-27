@@ -467,3 +467,20 @@ def test_update_submission_tags_regenerates_assignment_ids(tmp_path) -> None:
         _wait_for_state(manager, execution.execution_id, "completed")
     finally:
         manager.close()
+
+
+def test_submission_owns_loaded_workflow_snapshot():
+    scheduler = _BoundaryScheduler()
+    workflow = scheduler.load_workflow("ignored")
+    scheduler.load_workflow = lambda _: workflow
+    manager = ExecutionManager(scheduler)
+    try:
+        execution = manager.submit("ignored")
+        assert scheduler.first_started.wait(1.0)
+        workflow.jobs[1].plugins["model"]["dummy"]["param"] = 777.0
+        scheduler.release_first.set()
+        _wait_for_state(manager, execution.execution_id, "completed")
+        assert scheduler.second_value == 2.0
+    finally:
+        scheduler.release_first.set()
+        manager.close()

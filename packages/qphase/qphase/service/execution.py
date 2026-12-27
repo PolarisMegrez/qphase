@@ -168,7 +168,9 @@ class ExecutionManager:
         tags: list[str] | None = None,
     ) -> ExecutionSummary:
         del resume_from  # Resume support remains on the synchronous service for now.
-        workflow = self.scheduler.load_workflow(workflow_reference)
+        workflow = self.scheduler.load_workflow(workflow_reference).model_copy(
+            deep=True
+        )
         submission_tags, tag_policy_revision, submission_tag_rules = (
             self._validate_submission_tags(tags)
         )
@@ -318,7 +320,7 @@ class ExecutionManager:
             raise ValueError("pending jobs can only be revised while queued or paused")
         if job_name in record.started_jobs:
             raise ValueError(f"job {job_name!r} has already started")
-        replacement = JobConfig.model_validate(payload)
+        replacement = JobConfig.model_validate(deepcopy(payload))
         if replacement.name != job_name:
             raise ValueError("the revised job must preserve its logical name")
         jobs = [
@@ -607,6 +609,11 @@ class ExecutionManager:
             name: JobConfig.model_validate(job)
             for name, job in dict(payload.get("revisions", {})).items()
         }
+        expected = workflow.model_copy(
+            update={"jobs": [revisions.get(job.name, job) for job in workflow.jobs]}
+        )
+        if compiled_workflow.workflow != expected:
+            raise ValueError("compiled workflow does not match execution revisions")
         record = _ExecutionRecord(
             execution_id=str(payload["execution_id"]),
             workflow=workflow,

@@ -83,12 +83,16 @@ jobs:
       action: record
       check_interval_steps: 2048
       debounce_checks: 2
+  input_bindings:
+    allan_variance: {signal: input.trajectories}
   analyser: &phase_allan_analysers
     allan_variance:
-      modes: [0]
+      measurement:
+        phase_frequency:
+          channels: [0]
+          min_independent_windows: 4
       points: 72
       min_windows: 8
-      min_independent_windows: 4
       transfer_chunk_samples: 65536
       device_chunk_trajectories: 16
     coherence_matrix:

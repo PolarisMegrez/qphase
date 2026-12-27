@@ -8,6 +8,7 @@ Phase 10A are asserted elsewhere and are not repeated here.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -264,7 +265,7 @@ print(basis)
             capture_output=True,
             text=True,
             check=True,
-            env={"PYTHONHASHSEED": seed, "PATH": "", "SYSTEMROOT": ""},
+            env={**os.environ, "PYTHONHASHSEED": seed},
             cwd=Path(__file__).resolve().parents[2],
         )
         outputs.append(completed.stdout)

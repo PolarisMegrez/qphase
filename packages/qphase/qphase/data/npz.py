@@ -667,12 +667,21 @@ class NpzStorageAdapter:
         from .store import ArtifactManifest  # local: avoid an import cycle
 
         manifest = ArtifactManifest.read(directory)
+        if manifest.artifact_id != ref.artifact_id:
+            raise ArtifactNotFoundError(
+                f"artifact reference {ref.artifact_id!r} resolves to "
+                f"different artifact {manifest.artifact_id!r}"
+            )
         try:
             entry = manifest.product_entry(ref.product_name)
         except KeyError:
             raise ArtifactNotFoundError(
                 f"artifact {ref.artifact_id!r} has no product {ref.product_name!r}"
             ) from None
+        if entry.storage.adapter != ref.storage_adapter:
+            raise ArtifactAdapterError(
+                "artifact product adapter does not match the reference"
+            )
         if entry.product_schema != ref.product_schema:
             raise ArtifactCorruptError(
                 f"artifact {ref.artifact_id!r} product schema does not match "

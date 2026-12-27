@@ -317,6 +317,23 @@ class ProductGraphExecutor:
                 f"{node.node_id!r} have different parameter coordinates"
             )
         for coordinate_name in product_coordinates:
+            left = product_coordinates[coordinate_name]
+            right = reference_coordinates[coordinate_name]
+            left_variable = next(
+                v for v in product.variables if v.name == left.variable
+            )
+            right_variable = next(
+                v for v in reference.variables if v.name == right.variable
+            )
+            units = (left.units, right.units, left_variable.units, right_variable.units)
+            if any(not unit for unit in units):
+                raise ValueError(
+                    f"aligned coordinate {coordinate_name!r} has unknown units"
+                )
+            if len(set(units)) != 1:
+                raise ValueError(
+                    f"aligned coordinate {coordinate_name!r} has inconsistent units"
+                )
             product_dims = tuple(product_coordinates[coordinate_name].dims)
             reference_dims = tuple(reference_coordinates[coordinate_name].dims)
             if product_dims != reference_dims:

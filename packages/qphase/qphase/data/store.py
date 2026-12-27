@@ -73,7 +73,14 @@ from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
 from uuid import uuid4
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from ..core.utils import canonical_json
 from .artifact import ArtifactRef
@@ -323,6 +330,15 @@ class ArtifactManifest(BaseModel):
         except (TypeError, ValueError) as exc:
             raise ValueError("manifest provenance must be JSON-serializable") from exc
         return value
+
+    @model_validator(mode="after")
+    def _check_identity(self) -> ArtifactManifest:
+        declared = self.provenance.get("artifact_id")
+        if declared is not None and declared != self.artifact_id:
+            raise ValueError(
+                "provenance artifact_id conflicts with manifest artifact_id"
+            )
+        return self
 
     def product_entry(self, name: str) -> ProductEntry:
         """Return the entry of the product with the given name."""
@@ -659,6 +675,52 @@ def _sanitize(name: str) -> str:
 # -- write/read entry points ----------------------------------------------------
 
 
+def _publication_sources(
+    products: Mapping[str, Dataset], artifact_id: str | None
+) -> tuple[dict[str, Any], list[str]]:
+    """Carry product input identities, never the source's full provenance."""
+    sources: dict[str, Any] = {}
+    parents: list[str] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            identity = value.get("artifact_id")
+            if isinstance(identity, str):
+                if identity not in parents:
+                    parents.append(identity)
+                # A published input is the direct parent. Its own composition
+                # history describes ancestors, not extra direct inputs.
+                return
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for name, product in products.items():
+        if not isinstance(product, Dataset):
+            raise TypeError(
+                f"product {name!r} must be a Dataset, got {type(product).__name__}"
+            )
+        provenance = product.provenance
+        if artifact_id is not None and provenance.get("artifact_id") == artifact_id:
+            # On an unchanged copy, keep the original input mapping. The
+            # artifact being copied cannot be one of its own inputs.
+            prior = provenance.get("product_sources")
+            if isinstance(prior, dict) and name in prior:
+                sources[name] = prior[name]
+            continue
+        source = {
+            key: provenance[key]
+            for key in ("artifact_id", "product", "composition")
+            if key in provenance
+        }
+        if source:
+            sources[name] = source
+            collect(source)
+    return sources, parents
+
+
 def save_products(
     directory: Path | str,
     products: Mapping[str, Dataset],
@@ -690,6 +752,9 @@ def save_products(
     load, never an implicit one); device-resident payloads are copied to
     the host with an explicit ``copy_policy="allow"`` at save time. An
     empty mapping is allowed and produces a manifest with no products.
+    Product input identities and composition trees are retained under
+    ``provenance.product_sources``; their nearest published inputs are added
+    to ``parents``. Source provenance never chooses the new artifact id.
     Without an explicit ``bundle`` descriptor a generic bundle is recorded,
     restoring the products as a
     :class:`~qphase.data.bundle.GenericDataBundle`.
@@ -717,6 +782,8 @@ def save_products(
                 "replace=True to overwrite it"
             )
         old_manifest = ArtifactManifest.read(directory)
+        if artifact_id == old_manifest.artifact_id:
+            raise ArtifactError("replacement requires a new artifact id")
         for old_entry in old_manifest.products:
             old_adapter = _resolve_adapter(old_entry.storage.adapter)
             old_files.update(old_adapter.referenced_files(old_entry))
@@ -730,12 +797,14 @@ def save_products(
     try:
         provenance_dict = dict(provenance or {})
         parent_list = [str(parent) for parent in parents]
+        sources, source_parents = _publication_sources(products, artifact_id)
+        if sources:
+            provenance_dict.setdefault("product_sources", sources)
+        for parent in source_parents:
+            if parent != artifact_id and parent not in parent_list:
+                parent_list.append(parent)
         entries: list[ProductEntry] = []
         for index, (name, dataset) in enumerate(products.items()):
-            if not isinstance(dataset, Dataset):
-                raise TypeError(
-                    f"product {name!r} must be a Dataset, got {type(dataset).__name__}"
-                )
             if dataset.is_artifact_backed:
                 dataset = dataset.materialize()
             if not dataset.schema.is_closed:

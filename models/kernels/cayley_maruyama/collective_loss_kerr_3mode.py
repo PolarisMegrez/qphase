@@ -17,8 +17,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import sympy as sp
-
 from ._schur3 import SCHUR3_DEVICE_SOURCE, SchurHook
 from .qpsgen import (
     QPSGenCayleyCuPyKernel,
@@ -33,6 +31,8 @@ _MODE_COUNT = 3
 
 
 def _complex_pair(expression: Any) -> str:
+    import sympy as sp
+
     value = sp.expand_complex(expression)
     real = _cuda_expression(sp.re(value))
     imag = _cuda_expression(sp.im(value))
@@ -47,6 +47,8 @@ def _constant_blocks(drift: Any, coordinates: tuple[Any, ...]) -> tuple[Any, Any
     remaining entries.  A model whose generated matrix does not have this shape
     is refused here instead of being reduced wrongly.
     """
+    import sympy as sp
+
     state = set(coordinates)
     amplitude = coordinates[0]
     base = sp.Integer(0)
@@ -79,6 +81,8 @@ def _constant_blocks(drift: Any, coordinates: tuple[Any, ...]) -> tuple[Any, Any
 
 def _schur_hook(model: Any) -> SchurHook:
     """Build the hook of this model from its qpsgen drift matrix."""
+    import sympy as sp
+
     if int(model.n_modes) != _MODE_COUNT:
         raise ValueError("the Schur path is written for three modes")
     drift, coordinates, parameters, _ = _qpsgen_symbolic_dynamics(model)

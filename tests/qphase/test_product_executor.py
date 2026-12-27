@@ -57,6 +57,7 @@ def _aligned_product(
             ),
             VariableSchema(
                 name="parameter.x",
+                units="1",
                 dtype="float64",
                 value_domain="real",
                 dims=("scan",),
@@ -68,6 +69,7 @@ def _aligned_product(
                 variable="parameter.x",
                 dims=("scan",),
                 role="parameter",
+                units="1",
             )
         ],
     )
@@ -95,12 +97,14 @@ def _cartesian_product(
             ),
             VariableSchema(
                 name="parameter.x",
+                units="1",
                 dtype="float64",
                 value_domain="real",
                 dims=("scan",),
             ),
             VariableSchema(
                 name="parameter.y",
+                units="1",
                 dtype="float64",
                 value_domain="real",
                 dims=("scan",),
@@ -112,12 +116,14 @@ def _cartesian_product(
                 variable="parameter.x",
                 dims=("scan",),
                 role="parameter",
+                units="1",
             ),
             CoordinateSchema(
                 name="y",
                 variable="parameter.y",
                 dims=("scan",),
                 role="parameter",
+                units="1",
             ),
         ],
     )
@@ -150,6 +156,7 @@ def _dual_axis_product(x_axis: str) -> StatisticsDataset:
             ),
             VariableSchema(
                 name="parameter.x",
+                units="1",
                 dtype="float64",
                 value_domain="real",
                 dims=(x_axis,),
@@ -161,6 +168,7 @@ def _dual_axis_product(x_axis: str) -> StatisticsDataset:
                 variable="parameter.x",
                 dims=(x_axis,),
                 role="parameter",
+                units="1",
             )
         ],
     )
@@ -715,3 +723,22 @@ def test_executor_routes_completed_products_through_remaining_graph():
 
     assert seen == [value]
     assert result == {"consumer": {"output": value}}
+
+
+@pytest.mark.parametrize("units", ["Hz", ""])
+def test_alignment_rejects_coordinate_unit_mismatch_or_unknown(units):
+    from types import SimpleNamespace
+
+    left = _aligned_product([1.0, 2.0])
+    schema = left.schema.model_dump(mode="python")
+    schema["coordinates"][0]["units"] = units
+    schema["variables"][1]["units"] = units
+    right = StatisticsDataset.from_arrays(
+        ProductSchema.model_validate(schema),
+        {v.name: left.handle(v.name).materialize() for v in left.variables},
+        owner="test",
+    )
+    with pytest.raises(ValueError, match="units"):
+        ProductGraphExecutor._check_alignment(
+            SimpleNamespace(node_id="test"), "a", left, "b", right
+        )

@@ -71,18 +71,25 @@ jobs:
       action: record
       check_interval_steps: 2048
       debounce_checks: 2
+  input_bindings:
+    psd: {signal: input.trajectories}
+    allan_variance: {signal: input.trajectories}
   analyser: &control_analysers
     psd:
-      modes: [0, 1, 2]
-      kind: complex
+      measurement:
+        complex_field:
+          channels: [0, 1, 2]
+          representation: complex
       convention: symmetric
       expected_freq_max: 9.0
       estimator: {periodogram: {fft_chunk_trajectories: 8}}
     allan_variance:
-      modes: [0, 1, 2]
+      measurement:
+        phase_frequency:
+          channels: [0, 1, 2]
+          min_independent_windows: 4
       points: 64
       min_windows: 8
-      min_independent_windows: 4
       transfer_chunk_samples: 32768
       device_chunk_trajectories: 8
     coherence_matrix:

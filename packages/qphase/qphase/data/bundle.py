@@ -59,6 +59,12 @@ class GenericDataBundle:
         self._descriptor = descriptor
         self._provenance = dict(provenance or {})
         self._metadata = dict(metadata or {})
+        declared = self._provenance.get("artifact_id")
+        published = self._metadata.get("artifact_id")
+        if declared is not None and published is not None and declared != published:
+            raise ValueError(
+                "provenance artifact_id conflicts with published artifact_id"
+            )
         #: Artifact ids this bundle was derived from; persisted as manifest parents.
         self._parents = tuple(str(value) for value in parents)
 
@@ -119,18 +125,27 @@ class GenericDataBundle:
         self._metadata["label"] = value
 
     def declared_artifact_id(self) -> str | None:
-        """Return the artifact id this bundle states in its provenance, if any.
+        """Return the published manifest id, else the declared in-memory id.
 
         A bundle that was restored from an artifact carries the id the manifest
         published; a bundle an engine built in memory carries the id it will be
         published under, so its evidence can cite the artifact that will hold
         it. Re-persisting either must keep that id instead of minting a new one.
         """
-        declared = self._provenance.get("artifact_id")
+        declared = self._metadata.get(
+            "artifact_id", self._provenance.get("artifact_id")
+        )
         return None if declared is None else str(declared)
+
+    def _validate_publication(self) -> None:
+        if "point_index" in self._metadata and self._descriptor.descriptor:
+            raise ValueError(
+                "cannot publish a derived point with an opaque bundle descriptor"
+            )
 
     def save(self, path: str | Path) -> None:
         """Re-persist the products with the same bundle descriptor."""
+        self._validate_publication()
         save_products(
             Path(path),
             self._products,
@@ -189,6 +204,36 @@ class GenericDataBundle:
                 axis.name for axis in anchor.axes if axis.role == AxisRole.PARAMETER
             ]
             selection = dict(zip(parameter_axes, index, strict=True))
+            anchor_axes = [
+                axis for axis in anchor.axes if axis.role == AxisRole.PARAMETER
+            ]
+            anchor_coordinates = [
+                c for c in anchor.coordinates() if c.role == "parameter"
+            ]
+            for name, product in self._products.items():
+                if product is anchor:
+                    continue
+                axes = [
+                    axis for axis in product.axes if axis.role == AxisRole.PARAMETER
+                ]
+                if not axes:
+                    continue
+                coordinates = [
+                    c for c in product.coordinates() if c.role == "parameter"
+                ]
+                if (
+                    axes != anchor_axes
+                    or coordinates != anchor_coordinates
+                    or any(
+                        not np.array_equal(
+                            anchor.coordinate(c.name), product.coordinate(c.name)
+                        )
+                        for c in anchor_coordinates
+                    )
+                ):
+                    raise ValueError(
+                        f"product {name!r} does not share the bundle parameter grid"
+                    )
         views = {
             name: (
                 product.point_view(**selection)
@@ -198,12 +243,32 @@ class GenericDataBundle:
             )
             for name, product in self._products.items()
         }
+        if not selection:
+            return self
+        source_id = self._metadata.get("artifact_id")
+        provenance = {
+            key: value
+            for key, value in self._provenance.items()
+            if key not in {"artifact_id", "product_sources"}
+        }
+        provenance["selection"] = {
+            "indices": selection,
+            "source_artifact_id": source_id,
+            "source": "artifact" if source_id else "runtime",
+        }
         return GenericDataBundle(
             views,
             self._descriptor,
-            provenance=self._provenance,
-            metadata={**self._metadata, "point_index": tuple(index)},
-            parents=self._parents,
+            provenance=provenance,
+            metadata={
+                key: value
+                for key, value in {
+                    **self._metadata,
+                    "point_index": tuple(index),
+                }.items()
+                if key != "artifact_id"
+            },
+            parents=(source_id,) if source_id else self._parents,
         )
 
     def save_dataset(
@@ -214,6 +279,7 @@ class GenericDataBundle:
         shard_target_bytes: int,
     ) -> DatasetSaveReport:
         """Persist through the current manifest pipeline (DatasetResultProtocol)."""
+        self._validate_publication()
         root = Path(path)
         resolved = "single" if layout == "single" else "sharded"
         manifest = save_products(

@@ -374,7 +374,11 @@ class Scheduler:
             Results for each executed job, in order
 
         """
+        workflow = workflow.model_copy(deep=True)
         if compiled_workflow is not None:
+            compiled_workflow = CompiledWorkflow.from_payload(
+                compiled_workflow.to_payload()
+            )
             if compiled_workflow.project_id != self.project.project_id:
                 raise QPhaseConfigError(
                     "compiled workflow belongs to a different project"
@@ -383,6 +387,7 @@ class Scheduler:
                 raise QPhaseConfigError(
                     "compiled workflow does not match the requested workflow"
                 )
+            workflow = compiled_workflow.workflow
 
         if dry_run:
             self.session_id = None
@@ -398,7 +403,9 @@ class Scheduler:
             effective_jobs = list(logical_jobs)
             for job_idx, original in enumerate(logical_jobs):
                 job = (
-                    self.before_job(original, job_idx, len(logical_jobs))
+                    self.before_job(
+                        original.model_copy(deep=True), job_idx, len(logical_jobs)
+                    )
                     if self.before_job is not None
                     else original
                 )
@@ -459,7 +466,9 @@ class Scheduler:
                     self._cancel_pending_jobs(logical_jobs[job_idx:], job_idx, results)
                     break
                 if self.before_job is not None:
-                    replacement = self.before_job(job, job_idx, len(logical_jobs))
+                    replacement = self.before_job(
+                        job.model_copy(deep=True), job_idx, len(logical_jobs)
+                    )
                     if replacement.name != job.name:
                         raise QPhaseConfigError(
                             "a pending job revision must preserve the logical job name"

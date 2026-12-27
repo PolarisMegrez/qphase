@@ -123,6 +123,16 @@ class SchedulerService:
         submission_tag_rules: dict[str, dict[str, Any]] | None = None,
         execution_id: str | None = None,
     ) -> list[JobResult]:
+        workflow = workflow.model_copy(deep=True)
+        if compiled_workflow is not None:
+            if compiled_workflow.workflow.id != workflow.id:
+                raise ValueError(
+                    "compiled workflow does not match the requested workflow"
+                )
+            compiled_workflow = CompiledWorkflow.from_payload(
+                compiled_workflow.to_payload()
+            )
+            workflow = compiled_workflow.workflow
         scheduler = Scheduler(
             system_config=self.system_config,
             project=self.project,

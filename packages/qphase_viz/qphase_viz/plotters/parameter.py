@@ -93,6 +93,7 @@ class ParameterEvolutionPlotter(PlotterProtocol):
             role="trajectories",
             kind=DataKind.TIME_SERIES,
             quantity="field_amplitude",
+            quantity_field="alpha",
             fields=("alpha",),
         )
         values = np.abs(trajectory_array(product)[..., spec.channel])

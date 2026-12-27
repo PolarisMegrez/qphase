@@ -130,11 +130,15 @@ jobs:
       check_interval_steps: 2048
       debounce_checks: 2
   # Accumulated phase frequency and full-mode Allan products are sufficient here.
+  input_bindings:
+    allan_variance: {signal: input.trajectories}
   analyser:
     allan_variance:
-      modes: [0, 1, 2]
+      measurement:
+        phase_frequency:
+          channels: [0, 1, 2]
+          min_independent_windows: 4
       points: 80
       min_windows: 8
-      min_independent_windows: 4
       transfer_chunk_samples: 65536
       device_chunk_trajectories: 8

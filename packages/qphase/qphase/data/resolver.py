@@ -65,22 +65,34 @@ class DirectoryArtifactResolver:
     """Process-local resolver over explicit artifact-id bindings."""
 
     def __init__(self) -> None:
-        self._bindings: dict[str, Path] = {}
+        self._bindings: dict[str, dict[Path, Path]] = {}
+        self._locations: dict[Path, set[str]] = {}
 
     def register(self, artifact_id: str, directory: Path | str) -> None:
         """Bind one artifact id to its on-disk directory."""
         if not artifact_id:
             raise ValueError("artifact_id must be non-empty")
-        self._bindings[artifact_id] = Path(directory)
+        location = Path(directory)
+        key = location.resolve()
+        # Revoke only identities formerly published at this location. Replica
+        # bindings elsewhere remain available; registration uses one path lookup.
+        for old_id in self._locations.get(key, set()) - {artifact_id}:
+            locations = self._bindings[old_id]
+            locations.pop(key, None)
+            if not locations:
+                del self._bindings[old_id]
+        self._locations[key] = {artifact_id}
+        self._bindings.setdefault(artifact_id, {}).setdefault(key, location)
 
     def clear(self) -> None:
         """Drop all bindings (test/support use)."""
         self._bindings.clear()
+        self._locations.clear()
 
     def resolve(self, ref: ArtifactRef) -> Path:
         """Return the bound directory for ``ref``'s artifact id."""
         try:
-            return self._bindings[ref.artifact_id]
+            return next(iter(self._bindings[ref.artifact_id].values()))
         except KeyError:
             raise ArtifactNotFoundError(
                 f"artifact {ref.artifact_id!r} is not bound in this resolver; "

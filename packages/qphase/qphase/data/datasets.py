@@ -429,8 +429,8 @@ class Dataset:
         device. Handles implementing ``materialize_selection(indexers)``
         (e.g. lazy storage handles) are asked for a partial read instead of
         a full materialization. Sampling bases whose source axis is dropped
-        are dropped as well; uncertainties referencing a dropped basis raise
-        instead of being silently discarded. Artifact-backed datasets must
+        are dropped as well. An uncertainty referencing a changed or dropped
+        sampling basis makes the selection invalid. Artifact-backed datasets must
         be materialized first.
         """
         handles = self._runtime_handles()
@@ -449,6 +449,25 @@ class Dataset:
             raise ValueError(
                 f"selection axes are not spanned by any variable: {sorted(unspanned)}"
             )
+
+        referenced_bases = {u.sampling_basis for u in self._schema.uncertainties}
+        for basis in self._schema.sampling_bases:
+            axis_name = basis.source_axis
+            if basis.name not in referenced_bases or axis_name not in selection:
+                continue
+            selector = selection[axis_name]
+            size = axes_by_name[axis_name].size
+            unchanged = (
+                isinstance(selector, slice)
+                and size is not None
+                and range(*selector.indices(size)) == range(size)
+            )
+            if not unchanged:
+                raise ValueError(
+                    f"selection changes sampling basis {basis.name!r}; "
+                    "drop dependent uncertainties or explicitly "
+                    "recompute statistics first"
+                )
 
         dropped = {
             name for name, selector in selection.items() if _is_int_index(selector)
@@ -519,17 +538,6 @@ class Dataset:
             for basis in self._schema.sampling_bases
             if basis.source_axis is not None and basis.source_axis in dropped
         }
-        orphaned = sorted(
-            uncertainty.target
-            for uncertainty in self._schema.uncertainties
-            if uncertainty.sampling_basis in dropped_basis_names
-        )
-        if orphaned:
-            raise ValueError(
-                "point selection drops the sampling basis of uncertainties on "
-                f"{orphaned}; slice the axis or drop the uncertainties "
-                "explicitly instead"
-            )
         # Coordinates follow the same indexers as data variables; integer
         # selection drops their dims, demoting sub-/super-dimensional
         # coordinates to scalar auxiliary labels.

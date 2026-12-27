@@ -480,3 +480,44 @@ def test_job_save_appears_in_the_progress_stream_and_writes_the_manifest(temp_pr
     assert (closed.completed, closed.total, closed.unit) == (1.0, 1.0, "artifact")
     assert closed.fraction == 1.0
     assert closed.job_name == "table"
+
+
+def test_run_uses_compiled_snapshot_after_source_mutation(temp_project):
+    workflow = WorkflowSpec(
+        schema="qphase.workflow/2",
+        id="snapshot",
+        title="Original",
+        jobs=[JobConfig(name="source", engine={"dummy": {"param": 1.0}})],
+    )
+    scheduler = Scheduler(project=temp_project)
+    compiled = scheduler._validate_jobs(workflow)
+    workflow.title = "Changed"
+    workflow.jobs[0].engine["dummy"]["param"] = 777.0
+    observed = []
+    with patch.object(
+        scheduler, "_run_single", side_effect=lambda job, *a, **kw: observed.append(job)
+    ):
+        scheduler.run(workflow, compiled_workflow=compiled, dry_run=True)
+    assert observed[0].engine["dummy"]["param"] == 1.0
+    assert scheduler._compiled_workflow.workflow.title == "Original"
+
+
+def test_in_place_boundary_revision_recompiles_without_mutating_snapshot(temp_project):
+    workflow = WorkflowSpec(
+        schema="qphase.workflow/2",
+        id="snapshot",
+        title="Original",
+        jobs=[JobConfig(name="source", engine={"dummy": {"param": 1.0}})],
+    )
+
+    def revise(job, index, total):
+        job.engine["dummy"]["param"] = 2.0
+        return job
+
+    scheduler = Scheduler(project=temp_project, before_job=revise)
+    compiled = scheduler._validate_jobs(workflow)
+    with patch.object(scheduler, "_run_single") as run:
+        scheduler.run(workflow, compiled_workflow=compiled, dry_run=True)
+    assert run.call_args.kwargs["compiled_job"].engine_config["param"] == 2.0
+    assert compiled.job("source").engine_config["param"] == 1.0
+    assert workflow.jobs[0].engine["dummy"]["param"] == 1.0

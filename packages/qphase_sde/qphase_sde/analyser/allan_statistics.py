@@ -489,8 +489,16 @@ def calculate_sampled_scalar_allan(
         )
     if np.issubdtype(y.dtype, np.complexfloating):
         raise ValueError("sampled-scalar Allan requires a real-valued series")
-    if dt <= 0.0:
-        raise ValueError("sampled-scalar Allan sample spacing must be positive")
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError(
+            "sampled-scalar Allan sample spacing must be finite and positive"
+        )
+    if taus is not None and (
+        len(taus) == 0 or any(not np.isfinite(tau) or tau <= 0 for tau in taus)
+    ):
+        raise ValueError(
+            "sampled-scalar Allan taus must be nonempty, finite and positive"
+        )
     n_traj, n_time = y.shape
     averaging_samples = _resolve_scalar_averaging_samples(
         n_time,

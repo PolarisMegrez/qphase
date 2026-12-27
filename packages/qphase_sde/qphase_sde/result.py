@@ -122,6 +122,7 @@ class SDEDataBundle:
         product_roles: Mapping[str, str] | None = None,
         parents: Sequence[str] = (),
         artifact_id: str | None = None,
+        published: bool = False,
     ) -> None:
         self._products = dict(products)
         self._provenance = provenance
@@ -130,6 +131,7 @@ class SDEDataBundle:
         #: Artifact id this bundle was restored from (or will be published under);
         #: a derived bundle leaves it unset so it never borrows its source's id.
         self._artifact_id = None if artifact_id is None else str(artifact_id)
+        self._published = published
         self._scan_axes = dict(scan_axes or {})
         self._scan_shape = tuple(scan_shape)
         self._meta = dict(meta or {})
@@ -277,6 +279,11 @@ class SDEDataBundle:
         flat = int(np.ravel_multi_index(tuple(index), self._scan_shape))
         meta = dict(self._meta)
         meta["scan_index"] = flat
+        meta["selection"] = {
+            "source_artifact_id": self._artifact_id if self._published else None,
+            "source": "artifact" if self._published else "runtime",
+            "indices": {_SCAN_AXIS: flat},
+        }
         observer_payloads = meta.get("observer_payloads")
         if isinstance(observer_payloads, dict):
             meta["observer_payloads"] = {
@@ -327,8 +334,9 @@ class SDEDataBundle:
             meta=meta,
             n_traj_per_point=self._n_traj_per_point,
             product_roles=self._product_roles,
-            parents=self._parents,
-            artifact_id=self._artifact_id,
+            parents=(self._artifact_id,)
+            if self._published and self._artifact_id
+            else self._parents,
         )
 
     # -- persistence ---------------------------------------------------------
@@ -383,6 +391,7 @@ class SDEDataBundle:
             parents=self._parents,
             bundle=self.bundle_descriptor,
         )
+        self._published = self._artifact_id is not None
 
     def save_dataset(
         self,
@@ -408,6 +417,7 @@ class SDEDataBundle:
             layout=resolved,
             bundle=self.bundle_descriptor,
         )
+        self._published = self._artifact_id is not None
         files = tuple(sorted(item for item in Path(path).rglob("*") if item.is_file()))
         return DatasetSaveReport(
             resolved,
@@ -772,6 +782,7 @@ def restore_sde_bundle(manifest: Any, products: dict[str, Dataset]) -> SDEDataBu
         product_roles=manifest.bundle.product_roles,
         parents=manifest.parents,
         artifact_id=manifest.artifact_id,
+        published=True,
     )
 
 

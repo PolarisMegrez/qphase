@@ -89,12 +89,20 @@ def select_product(
 
 def trajectory_array(product: Dataset) -> np.ndarray:
     """Materialize trajectory amplitudes as ``(scan, trajectory, time, channel)``."""
+    variable = next(
+        variable for variable in product.variables if variable.name == "alpha"
+    )
+    dims = tuple(variable.dims)
+    expected = ("scan", "trajectory", "time", "channel")
+    required = expected if "scan" in dims else expected[1:]
+    if set(dims) != set(required) or len(dims) != len(required):
+        raise ValueError(
+            "trajectory alpha requires trajectory, time, channel "
+            "and optional scan dimensions"
+        )
     values = np.asarray(product.handle("alpha").materialize())
-    if values.ndim == 3:
-        values = values[None, ...]
-    if values.ndim != 4:
-        raise ValueError("trajectory alpha must have rank 3 or 4")
-    return values
+    values = np.transpose(values, tuple(dims.index(dim) for dim in required))
+    return values if "scan" in dims else values[None, ...]
 
 
 def require_single_scan_point(data: Any, product: Dataset) -> None:
@@ -115,14 +123,35 @@ def require_single_scan_point(data: Any, product: Dataset) -> None:
 
 
 def time_values(product: Dataset) -> np.ndarray:
-    """Return the declared regular time coordinate."""
+    """Return physical time coordinates; never infer missing sample spacing."""
     axis = product.axis("time")
-    size = axis.size
-    if size is None:
+    if axis.size is None:
         raise ValueError("trajectory time axis must be closed")
-    start = 0.0 if axis.start is None else float(axis.start)
-    step = 1.0 if axis.step is None else float(axis.step)
-    return start + step * np.arange(size)
+    if axis.coordinate == "regular":
+        if (
+            axis.start is None
+            or axis.step is None
+            or not np.isfinite(axis.step)
+            or axis.step == 0
+        ):
+            raise ValueError("trajectory time axis requires physical start and step")
+        values = axis.start + axis.step * np.arange(axis.size)
+    else:
+        coordinates = [
+            coordinate
+            for coordinate in product.coordinates()
+            if coordinate.dims == ("time",) and coordinate.role == "dimension"
+        ]
+        if len(coordinates) != 1:
+            raise ValueError(
+                "trajectory time axis requires one explicit physical coordinate"
+            )
+        values = np.asarray(product.coordinate(coordinates[0].name), dtype=float)
+    if values.shape != (axis.size,) or not np.all(np.isfinite(values)):
+        raise ValueError(
+            "trajectory time coordinates must be finite and match the time axis"
+        )
+    return values
 
 
 def scan_values(data: Any, product: Dataset, parameter: str) -> np.ndarray:

@@ -9,8 +9,9 @@ it reads only the artifact manifest (product schemas), never payloads.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
@@ -36,7 +37,7 @@ from .tags import (
     validate_declared_tags,
     workflow_tag_assignment_id,
 )
-from .utils import deep_copy, deep_merge_dicts
+from .utils import canonical_json, deep_copy, deep_merge_dicts
 from .workflow import workflow_revision
 
 if TYPE_CHECKING:
@@ -49,8 +50,13 @@ __all__ = ["CompiledJob", "CompiledWorkflow", "WorkflowCompiler"]
 
 
 def _freeze_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Freeze one compiler-owned mapping without copying payloads."""
-    return MappingProxyType(dict(value))
+    """Own an independent mapping snapshot and protect its top level."""
+    return MappingProxyType(deep_copy(dict(value)))
+
+
+def _compiled_snapshot_revision(payload: Mapping[str, Any]) -> str:
+    """Identify every persisted field without workflow-specific normalization."""
+    return hashlib.sha256(canonical_json(dict(payload)).encode("utf-8")).hexdigest()
 
 
 def _load_dotted_path(dotted_path: str) -> Any:
@@ -96,9 +102,9 @@ class CompiledJob:
         return {
             "job": self.job.model_dump(mode="json", by_alias=True),
             "engine_name": self.engine_name,
-            "engine_config": dict(self.engine_config),
-            "merged_config": dict(self.merged_config),
-            "plugin_config": dict(self.plugin_config),
+            "engine_config": deep_copy(dict(self.engine_config)),
+            "merged_config": deep_copy(dict(self.merged_config)),
+            "plugin_config": deep_copy(dict(self.plugin_config)),
             "required_plugins": list(self.required_plugins),
             "optional_plugins": list(self.optional_plugins),
             "explicit_plugins": list(self.explicit_plugins),
@@ -131,6 +137,7 @@ class CompiledJob:
         from ..data import ProductGraph
         from .task_profile import ResolvedTaskProfile
 
+        payload = deep_copy(dict(payload))
         job = JobConfig.model_validate(payload["job"])
         parameter_grid = job.scan.compile() if job.scan is not None else None
         raw_profile = payload.get("task_profile")
@@ -177,6 +184,17 @@ class CompiledWorkflow:
     revision: str | None = None
     tag_snapshot: Mapping[str, Any] | None = None
 
+    _snapshot_revision: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        """Seal the complete resolved request at construction."""
+        # Keep the public models usable, but reject mutation of a resolved
+        # request before it can be submitted, persisted, or executed.
+        payload = self.to_payload()
+        object.__setattr__(self, "_snapshot_revision", payload["snapshot_revision"])
+
     def job(self, name: str) -> CompiledJob:
         """Return one compiled job by logical name."""
         for item in self.jobs:
@@ -191,7 +209,7 @@ class CompiledWorkflow:
 
     def to_payload(self) -> dict[str, Any]:
         """Serialize the resolved workflow request for execution recovery."""
-        return {
+        payload = {
             "schema": "qphase.compiled_workflow/1",
             "project_id": self.project_id,
             "workflow": self.workflow.model_dump(mode="json", by_alias=True),
@@ -199,17 +217,47 @@ class CompiledWorkflow:
             "topological_order": list(self.topological_order),
             "revision": self.revision,
             "tag_snapshot": (
-                dict(self.tag_snapshot) if self.tag_snapshot is not None else None
+                deep_copy(dict(self.tag_snapshot))
+                if self.tag_snapshot is not None
+                else None
             ),
         }
+
+        revision = _compiled_snapshot_revision(payload)
+        if self._snapshot_revision is not None and revision != self._snapshot_revision:
+            raise ValueError(
+                "compiled workflow snapshot was modified after compilation"
+            )
+        payload["snapshot_revision"] = revision
+        return payload
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> CompiledWorkflow:
         """Restore a resolved workflow request without registry access."""
         if payload.get("schema") != "qphase.compiled_workflow/1":
             raise ValueError("unsupported compiled workflow schema")
+        snapshot = dict(payload)
+        expected_revision = snapshot.pop("snapshot_revision", None)
+        payload = deep_copy(snapshot)
+        if (
+            expected_revision is not None
+            and _compiled_snapshot_revision(payload) != expected_revision
+        ):
+            raise ValueError(
+                "compiled workflow snapshot revision does not match payload"
+            )
         workflow = WorkflowSpec.model_validate(payload["workflow"])
         jobs = tuple(CompiledJob.from_payload(item) for item in payload["jobs"])
+        if tuple(job.job for job in jobs) != tuple(workflow.jobs):
+            raise ValueError("compiled jobs do not match the workflow snapshot")
+        names = tuple(job.name for job in jobs)
+        order = tuple(payload["topological_order"])
+        if (
+            len(set(names)) != len(names)
+            or len(order) != len(names)
+            or set(order) != set(names)
+        ):
+            raise ValueError("compiled job order does not match the workflow snapshot")
         tag_snapshot = payload.get("tag_snapshot")
         return cls(
             workflow=workflow,
@@ -243,6 +291,7 @@ class WorkflowCompiler:
         revision: str | None = None,
     ) -> CompiledWorkflow:
         """Resolve and validate a workflow without instantiating plugins."""
+        workflow = workflow.model_copy(deep=True)
         self._validate_unique_names(workflow)
         tag_snapshot = self._freeze_tags(workflow)
         compiled = tuple(self._compile_job(job, workflow) for job in workflow.jobs)

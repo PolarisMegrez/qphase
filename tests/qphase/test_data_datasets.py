@@ -346,9 +346,12 @@ def test_point_view_sampling_basis_rules():
     with pytest.raises(ValueError, match="sampling basis"):
         dataset.point_view(trajectory=0)
 
-    # Slicing keeps the basis and updates the axis size.
-    view = dataset.slice_view(trajectory=slice(0, 2))
-    assert view.axis("trajectory").size == 2
+    # Subsets cannot retain statistics tied to the parent sampling basis.
+    for selector in (slice(0, 2), slice(None, None, -1), slice(0, 0)):
+        with pytest.raises(ValueError, match="sampling basis"):
+            dataset.slice_view(trajectory=selector)
+    view = dataset.slice_view(trajectory=slice(None))
+    assert view.axis("trajectory").size == 3
     assert [b.name for b in view.schema.sampling_bases] == ["trajectories"]
 
     # Point-selecting an unrelated axis keeps the basis.

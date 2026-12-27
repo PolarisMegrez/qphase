@@ -317,6 +317,7 @@ def test_bundle_save_keeps_the_declared_artifact_id(tmp_path):
         tmp_path / "source",
         {"trajectories": _scan_dataset()},
         provenance={"artifact_id": declared, "task": "solve"},
+        artifact_id=declared,
     )
     bundle = load_bundle(tmp_path / "source")
     assert bundle.declared_artifact_id() == declared
@@ -332,7 +333,8 @@ def test_bundle_save_keeps_the_declared_artifact_id(tmp_path):
         assert load_bundle(root).metadata["artifact_id"] == declared
 
     plain = load_bundle(tmp_path / "source").point_view((0,))
-    assert plain.declared_artifact_id() == declared
+    assert plain.declared_artifact_id() != declared
+    assert plain.parents == (declared,)
     anonymous = load_bundle(tmp_path / "source")
     anonymous = GenericDataBundle(anonymous.products, anonymous.bundle_descriptor)
     assert anonymous.declared_artifact_id() is None

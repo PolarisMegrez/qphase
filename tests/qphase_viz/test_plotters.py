@@ -353,3 +353,95 @@ def test_mean_trajectory_band_is_one_population_standard_deviation(
     # narrower than the population standard deviation drawn here.
     sem = population_std / np.sqrt(3.0)
     assert not np.allclose(upper - lower, 2.0 * sem)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_evolution_uses_explicit_time_and_named_dimensions(
+    tmp_path, monkeypatch, transpose
+):
+    from qphase.data import CoordinateSchema, ProductSchema, VariableSchema
+
+    product = trajectory_dataset().slice_view(time=slice(0, 3))
+    schema = product.schema.model_dump(mode="python")
+    for axis in schema["axes"]:
+        if axis["name"] == "time":
+            axis.update(coordinate="explicit", start=None, step=None)
+    arrays = {v.name: product.handle(v.name).materialize() for v in product.variables}
+    # Equal trajectory/time lengths ensure this detects silent swaps too.
+    alpha = np.arange(18.0).reshape(1, 3, 3, 2).astype(complex)
+    arrays["alpha"] = alpha.transpose(0, 2, 1, 3) if transpose else alpha
+    if transpose:
+        schema["variables"][0]["dims"] = ("scan", "time", "trajectory", "channel")
+    schema["variables"].append(
+        VariableSchema(
+            name="t", dtype="float64", value_domain="real", dims=("time",)
+        ).model_dump()
+    )
+    schema["coordinates"].append(
+        CoordinateSchema(
+            name="t", variable="t", dims=("time",), role="dimension", units="s"
+        ).model_dump()
+    )
+    arrays["t"] = np.array([2.0, 2.2, 4.5])
+    product = TimeSeriesDataset.from_arrays(
+        ProductSchema.model_validate(schema), arrays, owner="test"
+    )
+    captured = []
+
+    def capture(fig, *args, **kwargs):
+        captured.extend(
+            (line.get_xdata(), line.get_ydata()) for line in fig.axes[0].lines
+        )
+        return tmp_path / "plot.png"
+
+    monkeypatch.setattr(evolution_module, "save_figure", capture)
+    TimeSeriesPlotter(
+        plots=[{"channels": [0], "transform": "real", "trajectories": 1}]
+    ).plot(VizTestBundle({"trajectories": product}), tmp_path, "png")
+    np.testing.assert_array_equal(captured[0][0], arrays["t"])
+    np.testing.assert_array_equal(captured[0][1], alpha[0, 1, :, 0].real)
+
+
+def test_evolution_rejects_missing_physical_time(tmp_path):
+    from qphase.data import ProductSchema
+
+    product = trajectory_dataset()
+    schema = product.schema.model_dump(mode="python")
+    for axis in schema["axes"]:
+        if axis["name"] == "time":
+            axis.update(coordinate="explicit", start=None, step=None)
+    product = TimeSeriesDataset.from_arrays(
+        ProductSchema.model_validate(schema),
+        {v.name: product.handle(v.name).materialize() for v in product.variables},
+        owner="test",
+    )
+    with pytest.raises(ValueError, match="physical coordinate"):
+        TimeSeriesPlotter(plots=[{"channels": [0]}]).plot(
+            VizTestBundle({"trajectories": product}), tmp_path, "png"
+        )
+
+
+def test_evolution_rejects_sibling_quantity_impersonation(tmp_path):
+    from qphase.data import ProductSchema, VariableSchema
+
+    product = trajectory_dataset()
+    schema = product.schema.model_dump(mode="python")
+    schema["variables"][0]["quantity"] = "unrelated"
+    schema["variables"].append(
+        VariableSchema(
+            name="beta",
+            dtype="complex128",
+            value_domain="complex",
+            dims=("scan", "trajectory", "time", "channel"),
+            quantity="field_amplitude",
+        ).model_dump()
+    )
+    arrays = {v.name: product.handle(v.name).materialize() for v in product.variables}
+    arrays["beta"] = arrays["alpha"]
+    product = TimeSeriesDataset.from_arrays(
+        ProductSchema.model_validate(schema), arrays, owner="test"
+    )
+    with pytest.raises(ProductNotFoundError):
+        TimeSeriesPlotter(plots=[{"channels": [0]}]).plot(
+            VizTestBundle({"trajectories": product}), tmp_path, "png"
+        )

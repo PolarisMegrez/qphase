@@ -207,8 +207,8 @@ def test_sde_bundle_restores_its_parent_chain_and_artifact_id(tmp_path):
         assert restored.declared_artifact_id() == published, layout
         assert restored.provenance.schema_version == "qphase_sde.provenance/1"
         point = restored.point_view((1,))
-        assert point.parents == (ancestor,), layout
-        assert point.declared_artifact_id() == published, layout
+        assert point.parents == (published,), layout
+        assert point.declared_artifact_id() is None, layout
         assert point.provenance == restored.provenance
 
         # Re-persisting a restored bundle keeps its identity and its chain.

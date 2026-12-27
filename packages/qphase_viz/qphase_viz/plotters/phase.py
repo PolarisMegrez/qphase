@@ -123,6 +123,7 @@ class PhasePlanePlotter(PlotterProtocol):
             role="trajectories",
             kind=DataKind.TIME_SERIES,
             quantity="field_amplitude",
+            quantity_field="alpha",
             fields=("alpha",),
         )
         require_single_scan_point(data, product)

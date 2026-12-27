@@ -911,3 +911,93 @@ def test_analyser_config_expander_is_idempotent_and_optional():
     assert once["analyser"] == twice["analyser"]
     # The caller's mapping is never mutated in place.
     assert "probe" not in selected["analyser"]
+
+def test_compiler_owns_workflow_and_payload_snapshots(tmp_path):
+    project = ProjectContext.create(tmp_path / "project")
+    workflow = _workflow(JobConfig(name="source", engine={"dummy": {"param": 1.0}}))
+    compiled = WorkflowCompiler(project, SystemConfig()).compile(workflow)
+    workflow.jobs[0].engine["dummy"]["param"] = 777.0
+    assert compiled.workflow.jobs[0].engine["dummy"]["param"] == 1.0
+    assert compiled.job("source").job.engine["dummy"]["param"] == 1.0
+    assert compiled.job("source").engine_config["param"] == 1.0
+    payload = compiled.to_payload()
+    restored = CompiledWorkflow.from_payload(payload)
+    payload["jobs"][0]["engine_config"]["param"] = 888.0
+    payload["workflow"]["jobs"][0]["engine"]["dummy"]["param"] = 888.0
+    assert restored.workflow.jobs[0].engine["dummy"]["param"] == 1.0
+    assert restored.job("source").engine_config["param"] == 1.0
+    assert compiled.job("source").engine_config["param"] == 1.0
+
+
+def test_restore_rejects_compiled_job_snapshot_mismatch(tmp_path):
+    project = ProjectContext.create(tmp_path / "project")
+    workflow = _workflow(JobConfig(name="source", engine={"dummy": {"param": 1.0}}))
+    payload = WorkflowCompiler(project, SystemConfig()).compile(workflow).to_payload()
+    payload["jobs"][0]["job"]["engine"]["dummy"]["param"] = 777.0
+    with pytest.raises(ValueError, match="snapshot revision does not match"):
+        CompiledWorkflow.from_payload(payload)
+
+
+@pytest.mark.parametrize("section", ["workflow", "engine_config", "merged_config"])
+def test_compiled_snapshot_rejects_nested_mutation(tmp_path, section):
+    project = ProjectContext.create(tmp_path / "project")
+    workflow = _workflow(JobConfig(name="source", engine={"dummy": {"param": 1.0}}))
+    compiled = WorkflowCompiler(project, SystemConfig()).compile(workflow)
+    if section == "workflow":
+        compiled.workflow.jobs[0].engine["dummy"]["param"] = 777.0
+    elif section == "engine_config":
+        # Restore a payload with a nested resolved engine setting to exercise
+        # the mapping boundary independently of a plugin's config schema.
+        payload = compiled.to_payload()
+        payload.pop("snapshot_revision")
+        payload["jobs"][0]["engine_config"]["nested"] = {"value": 1}
+        compiled = CompiledWorkflow.from_payload(payload)
+        compiled.job("source").engine_config["nested"]["value"] = 777
+    else:
+        payload = compiled.to_payload()
+        payload.pop("snapshot_revision")
+        payload["jobs"][0]["merged_config"]["nested"] = {"value": 1}
+        compiled = CompiledWorkflow.from_payload(payload)
+        compiled.job("source").merged_config["nested"]["value"] = 777
+    with pytest.raises(ValueError, match="modified after compilation"):
+        compiled.to_payload()
+
+
+def test_compiled_snapshot_covers_frozen_tag_policy(tmp_path):
+    project = ProjectContext.create(tmp_path / "project")
+    workflow = _workflow(JobConfig(name="source", engine={"dummy": {}}))
+    compiled = WorkflowCompiler(project, SystemConfig()).compile(workflow)
+    payload = compiled.to_payload()
+    payload["tag_snapshot"]["policy_revision"] = "replaced"
+    with pytest.raises(ValueError, match="snapshot revision does not match"):
+        CompiledWorkflow.from_payload(payload)
+    compiled.tag_snapshot["assignments"]["jobs"]["source"] = ["task:replaced"]
+    with pytest.raises(ValueError, match="modified after compilation"):
+        compiled.to_payload()
+
+
+def test_runtime_grid_restores_from_sealed_scan_declaration(tmp_path):
+    project = ProjectContext.create(tmp_path / "project")
+    workflow = _workflow(
+        JobConfig(
+            name="source",
+            engine={"dummy": {}},
+            model={"dummy": {"param": 1.0}},
+            scan={
+                "axes": {"rate": {"target": "model.dummy.param", "values": [1.0, 2.0]}}
+            },
+        )
+    )
+    compiled = WorkflowCompiler(project, SystemConfig()).compile(workflow)
+    compiled.job("source").parameter_grid.axes["rate"][0] = 777.0
+    restored = CompiledWorkflow.from_payload(compiled.to_payload())
+    assert restored.job("source").parameter_grid.axes["rate"].tolist() == [1.0, 2.0]
+    assert restored.job("source").job.scan.axes["rate"].values == [1.0, 2.0]
+    # Legacy records rebuild the same derived grid and acquire a new seal.
+    legacy_payload = restored.to_payload()
+    legacy_payload.pop("snapshot_revision")
+    legacy = CompiledWorkflow.from_payload(legacy_payload)
+    assert legacy.job("source").parameter_grid.axes["rate"].tolist() == [1.0, 2.0]
+    legacy.job("source").job.scan.axes["rate"].values[0] = 888.0
+    with pytest.raises(ValueError, match="modified after compilation"):
+        legacy.to_payload()

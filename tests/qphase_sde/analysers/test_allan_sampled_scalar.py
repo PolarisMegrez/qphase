@@ -461,3 +461,34 @@ def test_allan_measurement_union_requires_exactly_one_variant():
         )
     with pytest.raises(ValidationError):
         AllanVarianceConfig(measurement={})
+
+
+@pytest.mark.parametrize("dt", [np.nan, np.inf, -np.inf, 0.0, -1.0])
+@pytest.mark.parametrize("taus", [None, [1.0]])
+def test_public_scalar_allan_rejects_invalid_spacing(dt, taus):
+    from qphase_sde.analyser.allan_statistics import calculate_sampled_scalar_allan
+
+    with pytest.raises(ValueError, match="finite and positive"):
+        calculate_sampled_scalar_allan(
+            np.ones((2, 8)),
+            dt,
+            taus=taus,
+            points=3,
+            min_windows=1,
+            min_nonoverlap_pairs=1,
+        )
+
+
+@pytest.mark.parametrize("taus", [[], [np.nan], [np.inf], [0.0], [-1.0], [100.0]])
+def test_public_scalar_allan_rejects_invalid_taus(taus):
+    from qphase_sde.analyser.allan_statistics import calculate_sampled_scalar_allan
+
+    with pytest.raises(ValueError):
+        calculate_sampled_scalar_allan(
+            np.ones((2, 8)),
+            1.0,
+            taus=taus,
+            points=3,
+            min_windows=1,
+            min_nonoverlap_pairs=1,
+        )
