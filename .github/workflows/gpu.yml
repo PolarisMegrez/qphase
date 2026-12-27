@@ -31,6 +31,8 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
+          # Pin the tested uv version for proxy-index support.
+          version: "0.14.0"
           python-version: ${{ matrix.python-version }}
           # Keep downloaded wheels on this runner across jobs and retries.
           # Disable only the GitHub cache upload/restore and its post-job prune.
@@ -43,6 +45,12 @@ jobs:
         # can actually run.  Never switch this lane to `--group dev-cpu` --
         # without CuPy the whole lane would skip and still look green.
         env:
+          # Route both index requests and locked wheel URLs through TUNA.
+          # Preserve the upstream URLs and hashes in the shared uv.lock.
+          UV_PREVIEW_FEATURES: proxy-index
+          UV_PROXY_INDEX: "tuna=https://pypi.tuna.tsinghua.edu.cn/simple/"
+          UV_PROXY_INDEX_TUNA_PROXY_FOR: "https://pypi.org/simple/"
+          UV_PROXY_INDEX_TUNA_ARTIFACT_BASE_URL: "https://pypi.tuna.tsinghua.edu.cn/packages/"
           UV_HTTP_TIMEOUT: "90"
           UV_HTTP_RETRIES: "5"
         run: uv sync --locked
