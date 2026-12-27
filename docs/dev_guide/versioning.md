@@ -44,8 +44,8 @@ uncertainties before publishing statistics for a reduced sample population.
 Trajectory plots require physical time coordinates and the field amplitude
 on the selected variable. The low-level SDE types `State` and `TrajectorySet`
 are developer utilities. Archive results through the Artifact interface.
+
 ## Streaming and checkpoint migration
-### Streaming and restart migration
 
 - Replace `save_stride` with `analysis_stride` for the analysis grid. Replace
   `keep_traj` with `trajectory_output: null` to omit trajectories, or e.g.

@@ -2,6 +2,51 @@
 
 <!-- version list -->
 
+## v2.0.0 (2026-12-27)
+
+QPhase 2.0.0 revises the workflow schema and the format of saved results. It also allows the sampling intervals for analysis and trajectory storage to be specified independently. No migration utility is provided for 1.x artifacts. Reproducing earlier calculations may require the original runtime and input data.
+
+### Execution and data model
+
+Project paths are defined in `qphase.toml`. Each `qphase.workflow/2` document specifies the jobs and their dependencies. A parameter scan remains a single logical job. The command `qphase run <workflow-id> --plan` reports the execution plan and estimated resource requirements.
+
+The stochastic differential equation (SDE) engine supports trajectory batching and partitioning of the parameter grid. Where the analyser and storage backend permit, statistics can be accumulated over successive time intervals without storing full trajectories.
+
+The power spectral density (PSD) and Allan variance estimators both accept sampled scalar signals. For complex fields, the PSD depends on the selected field representation. The phase-based Allan variance is computed from frequencies inferred from phase increments.
+
+An Artifact v4 manifest records the dataset schemas, coordinates, units and sampling metadata. The functions `qphase.data.load_products` and `qphase.data.load_bundle` reopen saved results. A scan point saved separately receives a distinct identifier and a reference to its parent artifact. Trajectory plots use the recorded physical time coordinates.
+
+The local Workbench (`qphase gui`) displays workflows, execution status, session logs and artifacts. Because the application can execute project plugins, it should be used only with trusted projects.
+
+### Configuration and compatibility
+
+| Previous configuration | QPhase 2.0.0 |
+| --- | --- |
+| Unversioned job list | A workflow with a stable `id` and `schema: qphase.workflow/2` |
+| `save_stride` | `analysis_stride` sets the sampling interval for analysis in integration steps. |
+| `keep_traj` | `trajectory_output.stride` sets the output sampling interval independently. Setting `trajectory_output: null` disables trajectory storage. |
+| `stream_analysis` | `time_streaming` selects `"off"`, `"auto"` or `"required"`. |
+| Top-level PSD and Allan channel settings | Channel selection is part of `measurement`. Each analyser requires an explicit binding for its `signal` input. |
+| `source_analyser` in product metadata | `producer_analyser` |
+
+Checkpoint recovery requires matching plugin versions and compatible numerical settings. The CuPy backend replays an interrupted batch from the last committed boundary. Resuming within a batch requires NumPy and exact snapshot support from all participating consumers and observers. Legacy checkpoints require the original runtime.
+
+The [migration guide](https://github.com/PolarisMegrez/qphase/blob/v2.0.0/docs/dev_guide/versioning.md) documents the supported interfaces and provides configuration examples.
+
+### Distribution and installation
+
+The three public packages require Python 3.11 or later.
+
+```bash
+python -m pip install "qphase==2.0.0" "qphase-sde==2.0.0" "qphase-viz==2.0.0"
+```
+
+The optional dependencies for the Workbench and CuPy backend are specified by `qphase[gui]==2.0.0` and `qphase[cupy]==2.0.0`, respectively. CUDA execution also requires a compatible NVIDIA driver and CUDA runtime.
+
+The coherent-amplitude matrix (CAM) engine is available only in the source workspace. Some examples require additional [project models](https://github.com/PolarisMegrez/qphase/tree/v2.0.0/models) or data from a previous calculation.
+
+[Getting started](https://github.com/PolarisMegrez/qphase/blob/v2.0.0/docs/user_guide/getting_started.md) · [SDE execution and recovery](https://github.com/PolarisMegrez/qphase/blob/v2.0.0/docs/api/qphase_sde/engine.md) · [Changes since v1.1.0](https://github.com/PolarisMegrez/qphase/compare/v1.1.0...v2.0.0)
+
 ## v1.1.0 (2026-07-12)
 
 ### Bug Fixes
